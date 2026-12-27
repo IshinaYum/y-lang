@@ -39,9 +39,9 @@ public func greater(a :uint32, b: uint32): uint32 {
 	}
 }
 
-public func loopExample01(a: int32, b: int32) {
+public func loopExample01(a: int32, b: int32): int32 {
 	var i = 0;
-	var ret = 0
+	var ret = 0;
 	while(i < a){
 		++i;
 
