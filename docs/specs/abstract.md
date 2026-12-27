@@ -52,11 +52,12 @@ is as lock
 null true false and or not
 object array
 bool
-int8 int16 int32 int64
-uint8 uint16 uint32 uint64
-char8 char16 char32
+int int8 int16 int32 int64
+uint uint8 uint16 uint32 uint64
+char char8 char16 char32
 float double
 string string8 string16 string32
+handle
 cast
 ```
 
@@ -80,14 +81,14 @@ uint8 | 8bitの符号なし整数（0 〜 255を表す）
 uint16 | 16bitの符号なし整数（0 〜 65,535を表す）
 uint32 | 32bitの符号なし整数（0 〜 4,294,967,295を表す）
 uint64 | 64bitの符号なし整数（0 〜 18,446,744,073,709,551,615を表す）
-uint | int32のエイリアス（オプションによって変更可能）
+uint | uint32のエイリアス（オプションによって変更可能）
 float | 32bitの浮動小数（IEEE 754）
-float | 64bitの浮動小数（IEEE 754）
+double | 64bitの浮動小数（IEEE 754）
 bool | 真偽値（論理値）
 char8 | 8bitの文字型
 char16 | 16bitの文字型
 char32 | 32bitの文字型
-char | charのエイリアス（オプションによって変更可能）
+char | char16のエイリアス（オプションによって変更可能）
 handle | ポインタ型（ポインタ型を引数に持つ外部関数で使用する）
 
 
