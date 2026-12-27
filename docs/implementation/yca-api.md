@@ -58,7 +58,7 @@ analyzer->release();   // result もここで無効になる
 | `IAnalyzer` | 1 つのコンパイル単位の解析。ソースの追加と解析の実行 |
 | `IResult` | 解析結果。診断の一覧、構文木、トークンの一覧 |
 | `Token` | トークン 1 件。種類、修飾、位置（「2.4」参照） |
-| `Options` | `--string-type`、`--string-newline` に当たる指定と、エディター向けの指定（「2.5」参照） |
+| `Options` | `--int-type`、`--char-type`、`--string-type`、`--string-newline` に当たる指定と、エディター向けの指定（「2.5」参照） |
 | `Diagnostic` | 診断 1 件。コード、種類（エラー／警告）、位置、メッセージ |
 | `Status` | 呼び出しが成功したかどうか |
 
