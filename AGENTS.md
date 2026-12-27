@@ -7,6 +7,9 @@ y-lang
 |   +-- specs   仕様
 |   +-- implementation  実装方法（設計と設計判断）
 |
++-- ext
+|   +-- vscode  VSCode拡張機能
+|
 +-- src
 |   +-- yc      コンパイラ本体（実行ファイル用）
 |   +-- yca     構文解析・意味解析をするDLL

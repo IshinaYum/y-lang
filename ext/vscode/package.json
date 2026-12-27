@@ -1,0 +1,38 @@
+{
+  "name": "y-lang",
+  "displayName": "y-lang",
+  "description": "y-lang（.y）のシンタックスハイライト",
+  "version": "0.0.1",
+  "publisher": "y-lang",
+  "private": true,
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "scripts": {
+    "test": "node test/grammar.test.js"
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "y-lang",
+        "aliases": [
+          "y-lang"
+        ],
+        "extensions": [
+          ".y"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "y-lang",
+        "scopeName": "source.y-lang",
+        "path": "./syntaxes/y-lang.tmLanguage.json"
+      }
+    ]
+  }
+}

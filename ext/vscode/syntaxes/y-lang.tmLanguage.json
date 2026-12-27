@@ -1,0 +1,290 @@
+{
+  "name": "y-lang",
+  "scopeName": "source.y-lang",
+  "fileTypes": [
+    "y"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#declarations"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#calls"
+    },
+    {
+      "include": "#identifiers"
+    },
+    {
+      "include": "#operators"
+    },
+    {
+      "include": "#punctuation"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.y-lang",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.y-lang",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "comment": "改行の直前に \\ がない場合は、閉じる \" がなくても行末で終わる。",
+      "name": "string.quoted.double.y-lang",
+      "begin": "\"",
+      "end": "\"(?:(u8|u16|u32)(?![A-Za-z0-9_]))?|(?=\\n)",
+      "endCaptures": {
+        "1": {
+          "name": "storage.type.string.y-lang"
+        }
+      },
+      "patterns": [
+        {
+          "name": "constant.character.escape.y-lang",
+          "match": "\\\\(?:['\"\\\\0nrt]|u[0-9A-Fa-f]{4}|u\\{[0-9A-Fa-f]{1,8}\\}|\\n)"
+        },
+        {
+          "name": "invalid.illegal.escape.y-lang",
+          "match": "\\\\."
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.y-lang",
+          "match": "(?<![A-Za-z0-9_])[0-9]+\\.[0-9]+(?:e[+-]?[0-9]+)?(?:f32|f64)?(?![A-Za-z0-9_])"
+        },
+        {
+          "name": "constant.numeric.float.y-lang",
+          "match": "(?<![A-Za-z0-9_])[0-9]+e[+-]?[0-9]+(?:f32|f64)?(?![A-Za-z0-9_])"
+        },
+        {
+          "name": "constant.numeric.float.y-lang",
+          "match": "(?<![A-Za-z0-9_])[0-9]+(?:f32|f64)(?![A-Za-z0-9_])"
+        },
+        {
+          "name": "constant.numeric.float.y-lang",
+          "match": "(?<![A-Za-z0-9_])[0-9]+\\.(?![A-Za-z0-9_.])"
+        },
+        {
+          "name": "invalid.illegal.numeric.y-lang",
+          "match": "(?<![A-Za-z0-9_])[0-9]+\\.[0-9]+[A-Za-z_][A-Za-z0-9_]*"
+        },
+        {
+          "name": "constant.numeric.integer.y-lang",
+          "match": "(?<![A-Za-z0-9_])[0-9]+(?:[iu](?:8|16|32|64))?(?![A-Za-z0-9_])"
+        },
+        {
+          "name": "invalid.illegal.numeric.y-lang",
+          "match": "(?<![A-Za-z0-9_])[0-9]+[A-Za-z_][A-Za-z0-9_]*"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(func|method)\\s+((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.y-lang"
+            },
+            "2": {
+              "name": "entity.name.function.y-lang"
+            }
+          }
+        },
+        {
+          "match": "\\b(class|struct|interface|enum)\\s+((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.y-lang"
+            },
+            "2": {
+              "name": "entity.name.type.y-lang"
+            }
+          }
+        },
+        {
+          "match": "\\b(prop)\\s+((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.y-lang"
+            },
+            "2": {
+              "name": "variable.other.property.y-lang"
+            }
+          }
+        },
+        {
+          "match": "\\b(package|using)\\s+([A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)",
+          "captures": {
+            "1": {
+              "name": "keyword.control.import.y-lang"
+            },
+            "2": {
+              "name": "entity.name.namespace.y-lang"
+            }
+          }
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "match": "(:)\\s*(?:(const)\\s+)?((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)(?!\\s*\\(|[A-Za-z0-9_.])",
+          "captures": {
+            "1": {
+              "name": "punctuation.separator.type.y-lang"
+            },
+            "2": {
+              "name": "storage.modifier.y-lang"
+            },
+            "3": {
+              "name": "entity.name.type.y-lang"
+            }
+          }
+        },
+        {
+          "match": "\\b(cast)\\s*(<)\\s*((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)\\s*(>)",
+          "captures": {
+            "1": {
+              "name": "keyword.operator.word.y-lang"
+            },
+            "2": {
+              "name": "punctuation.definition.typeparameters.y-lang"
+            },
+            "3": {
+              "name": "entity.name.type.y-lang"
+            },
+            "4": {
+              "name": "punctuation.definition.typeparameters.y-lang"
+            }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.import.y-lang",
+          "match": "\\b(?:using|import|package)\\b"
+        },
+        {
+          "name": "keyword.control.y-lang",
+          "match": "\\b(?:if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock)\\b"
+        },
+        {
+          "name": "storage.modifier.y-lang",
+          "match": "\\b(?:override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const)\\b"
+        },
+        {
+          "name": "storage.type.y-lang",
+          "match": "\\b(?:class|struct|interface|enum|prop|method|func|var)\\b"
+        },
+        {
+          "name": "keyword.operator.word.y-lang",
+          "match": "\\b(?:new|is|as|and|or|not|cast)\\b"
+        },
+        {
+          "name": "constant.language.y-lang",
+          "match": "\\b(?:null|true|false)\\b"
+        },
+        {
+          "name": "variable.language.this.y-lang",
+          "match": "\\b(?:this)\\b"
+        },
+        {
+          "name": "support.type.primitive.y-lang",
+          "match": "\\b(?:object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b"
+        }
+      ]
+    },
+    "calls": {
+      "name": "entity.name.function.call.y-lang",
+      "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?=\\s*\\()"
+    },
+    "identifiers": {
+      "name": "variable.other.y-lang",
+      "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.assignment.y-lang",
+          "match": "&&=|\\|\\|=|\\^\\^=|[-+*/&|^]=|=(?!=)"
+        },
+        {
+          "name": "keyword.operator.shift.y-lang",
+          "match": "<<|>>"
+        },
+        {
+          "name": "keyword.operator.comparison.y-lang",
+          "match": "==|!=|<=|>=|<|>"
+        },
+        {
+          "name": "keyword.operator.logical.y-lang",
+          "match": "&&|\\|\\||\\^\\^|!"
+        },
+        {
+          "name": "keyword.operator.increment.y-lang",
+          "match": "\\+\\+|--"
+        },
+        {
+          "name": "keyword.operator.bitwise.y-lang",
+          "match": "[&|^~]"
+        },
+        {
+          "name": "keyword.operator.arithmetic.y-lang",
+          "match": "[-+*/]"
+        },
+        {
+          "name": "keyword.operator.other.y-lang",
+          "match": "[$?@]"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "name": "punctuation.terminator.y-lang",
+          "match": ";"
+        },
+        {
+          "name": "punctuation.separator.y-lang",
+          "match": "[,:]"
+        },
+        {
+          "name": "punctuation.accessor.y-lang",
+          "match": "\\."
+        },
+        {
+          "name": "punctuation.bracket.y-lang",
+          "match": "[(){}\\[\\]]"
+        }
+      ]
+    }
+  }
+}
