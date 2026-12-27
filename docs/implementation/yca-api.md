@@ -147,7 +147,7 @@ virtual Status getTokens(uint32_t sourceIndex, const Token** tokens, uint32_t* c
 - 意味解析は、エラーノードの型を「不明」として扱います。不明な型を含む式でも処理を続けます。
 - 分類できなかった使用箇所は `Identifier` のままにし、推測で分類しません。
 
-## 3. 所有権と寿命（案）
+## 3. 所有権と寿命
 
 | 対象 | 所有者 | 有効な期間 |
 |------|--------|------------|
@@ -159,7 +159,7 @@ virtual Status getTokens(uint32_t sourceIndex, const Token** tokens, uint32_t* c
 - メモリは、確保したモジュールが解放します。呼び出し側は `delete` を使わず、必ず `release()` を呼びます。そのため、インターフェースのデストラクタは公開しません。
 - `yc` では、`release()` を呼ぶ削除子を付けた `std::unique_ptr` で管理します。
 
-## 4. 文字列（案）
+## 4. 文字列
 
 - 文字列はすべて UTF-8 です。
 - ポインタと長さ（バイト数）の組で渡します。終端の `\0` には頼りません。
