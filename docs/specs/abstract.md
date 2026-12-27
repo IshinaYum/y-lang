@@ -3,6 +3,8 @@
 ## 1. 概要
 
 - ソースファイルの拡張子は `.y`、文字コードは UTF-8。
+- ソースファイルの先頭に UTF-8 の BOM（`EF BB BF`）がある場合は読み飛ばす。BOM の有無でプログラムの意味は変わらない。
+- ソースファイルに UTF-8 として正しくないバイト列がある場合はコンパイルエラー。最初に見つかった 1 か所だけを報告し、そのファイルの字句解析以降の処理は行わない。
 - クラスと、クラスの外に書く関数でプログラムを組み立てる、静的型付けの言語。
 - 文法は C# / Java / C++ に近く、ブロックの最後の式がその値になる点は Rust に近い。
 - プログラムは `entrypoint` という名前の関数から実行を始める。
@@ -36,6 +38,12 @@ digit      = "0".."9" ;
 
 ### 2.4 キーワード
 
+`get`・`set`・`value` はキーワードではありません。プロパティ定義の中でのみ特別な意味を持つ識別子です。プロパティ名には使用できません（`class.md` の「4.2 プロパティ」参照）。
+
+`handle` はキーワードですが、`.` の直後では、配列のメンバーの名前として使えます（`syntax.md` の「6.4 配列」参照）。
+
+`base` もキーワードではありません。コンストラクタの宣言で、基底クラスのコンストラクタを呼び出す `: base(...)` の中でのみ特別な意味を持つ識別子です（`class.md` の「4.3 コンストラクタとデストラクタ」参照）。
+
 ```
 using import package
 class struct interface enum
@@ -52,12 +60,13 @@ is as lock
 null true false and or not
 object array
 bool
-int8 int16 int32 int64
-uint8 uint16 uint32 uint64
-char8 char16 char32
+int int8 int16 int32 int64
+uint uint8 uint16 uint32 uint64
+char char8 char16 char32
 float double
 string string8 string16 string32
-cast
+handle
+cast addressof sizeof
 ```
 
 ### 2.5 その他記号
@@ -80,14 +89,15 @@ uint8 | 8bitの符号なし整数（0 〜 255を表す）
 uint16 | 16bitの符号なし整数（0 〜 65,535を表す）
 uint32 | 32bitの符号なし整数（0 〜 4,294,967,295を表す）
 uint64 | 64bitの符号なし整数（0 〜 18,446,744,073,709,551,615を表す）
-uint | int32のエイリアス（オプションによって変更可能）
+uint | uint32のエイリアス（オプションによって変更可能）
 float | 32bitの浮動小数（IEEE 754）
-float | 64bitの浮動小数（IEEE 754）
+double | 64bitの浮動小数（IEEE 754）
 bool | 真偽値（論理値）
 char8 | 8bitの文字型
 char16 | 16bitの文字型
 char32 | 32bitの文字型
-char | charのエイリアス（オプションによって変更可能）
+char | char16のエイリアス（オプションによって変更可能）
+handle | ポインタ型（ポインタ型を引数に持つ外部関数で使用する）
 
 
 ## 4. パッケージ
@@ -169,3 +179,12 @@ public func myFunction100() {
     example.other.packageName.myFunction();  // 完全修飾名なので呼び分けられる
 }
 ```
+
+### 4.4 別の DLL の定義
+
+- コンパイルオプション `-r` で参照した DLL の `public` な関数は、同じパッケージ名のソースに書かれた関数と同じように使えます（`commandline.md` の「3.4 出力」参照）。
+- 自分のソースと DLL の `public` な定義に、同じパッケージの同じ名前のものがある場合はコンパイルエラーです。
+- 2 つ以上の DLL の `public` な定義に、同じパッケージの同じ名前のものがある場合は、それを使った場所でコンパイルエラーです。使わなければエラーになりません。
+- DLL の `internal` な定義は使えません（コンパイルエラー）。自分のソースに同じ名前の定義があっても、重複にはなりません。
+- DLL の `entrypoint` は無いものとして扱います。呼び出すことはできず、EXE の `entrypoint` にもなりません。
+- `import` で宣言した外部関数は、`public` を付けても、DLL を参照する側からは使えません。

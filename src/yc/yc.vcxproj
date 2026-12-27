@@ -51,6 +51,10 @@
       LLVMFrontendHLSL.lib;LLVMIRReader.lib;LLVMBitReader.lib;LLVMAsmParser.lib;LLVMCore.lib;LLVMRemarks.lib;LLVMBitstreamReader.lib;
       LLVMBinaryFormat.lib;LLVMTargetParser.lib;LLVMSupport.lib;LLVMDemangle.lib
     </YcLLVMLibs>
+    <!-- LLD (COFF driver) and the LLVM libraries that only LLD needs. -->
+    <YcLLDLibs>
+      lldCOFF.lib;lldCommon.lib;LLVMLTO.lib;LLVMDTLTO.lib;LLVMWindowsManifest.lib;LLVMWindowsDriver.lib;LLVMLibDriver.lib;LLVMPlugins.lib
+    </YcLLDLibs>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
@@ -67,16 +71,59 @@
       <AdditionalIncludeDirectories>$(ProjectDir)..\yca;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
-      <AdditionalDependencies>$(YcLLVMLibs);psapi.lib;shell32.lib;ole32.lib;uuid.lib;advapi32.lib;ws2_32.lib;ntdll.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(YcLLDLibs);$(YcLLVMLibs);psapi.lib;shell32.lib;ole32.lib;uuid.lib;advapi32.lib;ws2_32.lib;ntdll.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <!-- LLVM handles long or deeply nested expressions recursively. -->
+      <StackReserveSize>8388608</StackReserveSize>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <!-- Files that use LLVM do not include pch.h: windows.h macros conflict with the LLVM headers. -->
+    <ClCompile Include="code_generator.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="debug_info.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="linker_process.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="object_writer.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="command_line.cpp" />
+    <ClCompile Include="compiler.cpp" />
+    <ClCompile Include="diagnostic_format.cpp" />
+    <ClCompile Include="layout.cpp" />
+    <ClCompile Include="linker.cpp" />
+    <ClCompile Include="main.cpp" />
+    <ClCompile Include="metadata.cpp" />
+    <ClCompile Include="object_cache.cpp" />
+    <ClCompile Include="program.cpp" />
+    <ClCompile Include="reference_files.cpp" />
+    <ClCompile Include="source_files.cpp" />
+    <ClCompile Include="text.cpp" />
     <ClCompile Include="pch.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Create</PrecompiledHeader>
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Create</PrecompiledHeader>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="code_generator.h" />
+    <ClInclude Include="command_line.h" />
+    <ClInclude Include="compiler.h" />
+    <ClInclude Include="errors.h" />
+    <ClInclude Include="debug_info.h" />
+    <ClInclude Include="handle.h" />
+    <ClInclude Include="layout.h" />
+    <ClInclude Include="linker.h" />
+    <ClInclude Include="linker_process.h" />
+    <ClInclude Include="metadata.h" />
+    <ClInclude Include="object_cache.h" />
+    <ClInclude Include="object_writer.h" />
+    <ClInclude Include="program.h" />
+    <ClInclude Include="reference_files.h" />
+    <ClInclude Include="source_files.h" />
+    <ClInclude Include="text.h" />
     <ClInclude Include="pch.h" />
   </ItemGroup>
   <ItemGroup>

@@ -1,0 +1,117 @@
+﻿// reference_files.cpp : 参照する y-lang の DLL（-r）の検査と、メタデータの取り出し
+#include "pch.h"
+#include "reference_files.h"
+
+#include <algorithm>
+#include <filesystem>
+#include <memory>
+
+#include "errors.h"
+#include "source_files.h"
+#include "text.h"
+
+namespace yc {
+namespace {
+
+/// <summary>参照する DLL のエラーを FatalError として投げる。</summary>
+[[noreturn]] void fail(ExitCode exitCode, const std::wstring& path, const std::string& message)
+{
+	throw FatalError(exitCode, "参照する DLL '" + toUtf8(path) + "' " + message);
+}
+
+/// <summary>パスのファイル名を返す。</summary>
+std::wstring fileName(const std::wstring& path)
+{
+	return std::filesystem::path(absolutePath(path)).filename().wstring();
+}
+
+/// <summary>ファイル名が同じかどうかを返す。大文字と小文字は区別しない。</summary>
+bool isSameName(const std::wstring& left, const std::wstring& right)
+{
+	return CompareStringOrdinal(left.data(), static_cast<int>(left.size()), right.data(), static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
+}
+
+/// <summary>EXE に記録した名前から、Windows が DLL を見つけられることを確認する。</summary>
+void checkFileName(const std::wstring& path)
+{
+	const std::wstring name = fileName(path);
+	if (std::any_of(name.begin(), name.end(), [](wchar_t c) { return c < 0x20 || c > 0x7E; })) {
+		fail(ExitCode::CommandLineError, path, "のファイル名に、ASCII 以外の文字は使えません");
+	}
+	// 拡張子が無い名前は、Windows が .dll を付けて探す
+	if (std::filesystem::path(name).extension().wstring().size() < 2) {
+		fail(ExitCode::CommandLineError, path, "のファイル名に、拡張子がありません");
+	}
+}
+
+/// <summary>FreeLibrary で解放する削除子。</summary>
+struct LibraryReleaser {
+	/// <summary>unique_ptr で使うハンドルの型。</summary>
+	using pointer = HMODULE;
+
+	/// <summary>解放する。</summary>
+	void operator()(HMODULE module) const noexcept
+	{
+		FreeLibrary(module);
+	}
+};
+
+/// <summary>x64 の DLL かどうかを返す。</summary>
+/// <param name="module">データとして読み込んだファイル。</param>
+bool isX64Dll(HMODULE module)
+{
+	// データとして読み込んだ場合は、下位 2 ビットに目印が入っている
+	const auto* const base = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(module) & ~uintptr_t{ 3 });
+	const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+	const auto* const headers = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+	return headers->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 && (headers->FileHeader.Characteristics & IMAGE_FILE_DLL) != 0;
+}
+
+} // namespace
+
+std::vector<std::wstring> collectReferences(const CommandLine& commandLine)
+{
+	std::vector<std::wstring> result;
+	for (const std::wstring& path : commandLine.references) {
+		checkFileName(path);
+		const auto same = std::find_if(result.begin(), result.end(),
+			[&](const std::wstring& other) { return isSameName(fileName(path), fileName(other)); });
+		if (same == result.end()) {
+			result.push_back(path);
+		} else if (!isSamePath(path, *same)) {
+			fail(ExitCode::CommandLineError, path, "と同じファイル名の DLL '" + toUtf8(*same) + "' が、既に指定されています");
+		}
+	}
+	return result;
+}
+
+void checkReferenceOutput(const std::vector<std::wstring>& references, const std::wstring& output)
+{
+	for (const std::wstring& path : references) {
+		if (isSameName(fileName(path), fileName(output))) {
+			throw FatalError(ExitCode::CommandLineError, "出力ファイル '" + toUtf8(output) + "' のファイル名が、参照する DLL '" + toUtf8(path) + "' と同じです");
+		}
+	}
+}
+
+std::string readReferenceMetadata(const std::wstring& path)
+{
+	const std::unique_ptr<HMODULE, LibraryReleaser> module(LoadLibraryExW(absolutePath(path).c_str(), nullptr,
+		LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE));
+	if (!module) {
+		const DWORD error = GetLastError();
+		if (error != ERROR_BAD_EXE_FORMAT && error != ERROR_FILE_INVALID) fail(ExitCode::InternalError, path, "を開けません");
+	}
+	if (!module || !isX64Dll(module.get())) fail(ExitCode::CommandLineError, path, "は、x64 の DLL ではありません");
+
+	// 名前と種類、言語は createMetadataResource と同じ。10 は RT_RCDATA
+	const HRSRC resource = FindResourceExW(module.get(), MAKEINTRESOURCEW(10), L"YLANG_METADATA", MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL));
+	if (!resource) fail(ExitCode::CommandLineError, path, "は、y-lang で作成した DLL ではありません（メタデータがありません）");
+	const DWORD size = SizeofResource(module.get(), resource);
+	const HGLOBAL loaded = LoadResource(module.get(), resource);
+	const void* const data = loaded ? LockResource(loaded) : nullptr;
+	if (!data) fail(ExitCode::InternalError, path, "のメタデータを読み込めません");
+	return { static_cast<const char*>(data), size };
+}
+
+} // namespace yc

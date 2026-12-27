@@ -1,0 +1,90 @@
+{
+  "name": "y-lang",
+  "displayName": "y-lang",
+  "description": "y-lang（.y）の構文ハイライト、診断、セマンティックトークン",
+  "version": "0.0.1",
+  "publisher": "IshinaYum",
+	"license": "Apache-2.0",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/IshinaYum/y-lang.git"
+	},
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:y-lang",
+    "onTaskType:y-lang"
+  ],
+  "categories": [
+    "Programming Languages"
+  ],
+  "scripts": {
+    "test": "node test/grammar.test.js && node --test test/client.test.js test/tasks.test.js"
+  },
+  "contributes": {
+    "configuration": {
+      "title": "y-lang",
+      "properties": {
+        "y-lang.compilerPath": {
+          "type": "string",
+          "default": "yc",
+          "description": "ビルドタスクで使う yc.exe のパス。既定では PATH 上の yc を使います。"
+        }
+      }
+    },
+    "taskDefinitions": [
+      {
+        "type": "y-lang",
+        "required": ["kind"],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["workspace", "file"],
+            "description": "ワークスペース全体またはファイル 1 件をビルドします。"
+          },
+          "file": {
+            "type": "string",
+            "description": "kind が file の場合のソースファイル。"
+          }
+        }
+      }
+    ],
+    "problemMatchers": [
+      {
+        "name": "y-lang",
+        "owner": "y-lang",
+        "fileLocation": "autoDetect",
+        "pattern": {
+          "regexp": "^(.+)\\((\\d+),(\\d+)\\): (error|warning) (Y[0-9A-Fa-f]{8}): (.+)$",
+          "file": 1,
+          "line": 2,
+          "column": 3,
+          "severity": 4,
+          "code": 5,
+          "message": 6
+        }
+      }
+    ],
+    "languages": [
+      {
+        "id": "y-lang",
+        "aliases": [
+          "y-lang"
+        ],
+        "extensions": [
+          ".y"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "y-lang",
+        "scopeName": "source.y-lang",
+        "path": "./syntaxes/y-lang.tmLanguage.json"
+      }
+    ]
+  }
+}

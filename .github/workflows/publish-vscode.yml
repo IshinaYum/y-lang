@@ -1,0 +1,35 @@
+name: Publish VS Code extension
+
+on:
+  workflow_dispatch:
+
+jobs:
+  package:
+    uses: ./.github/workflows/package-vscode.yml
+    permissions:
+      contents: read
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    environment: marketplace
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: y-lang-win32-x64-vsix
+          path: ext/vscode/out
+
+      - name: Publish to Marketplace
+        working-directory: ext/vscode
+        run: npx --yes @vscode/vsce@4 publish --oidc --packagePath out/y-lang-win32-x64.vsix
