@@ -1,0 +1,899 @@
+﻿// parser.cpp : 構文解析（再帰下降）
+#include "pch.h"
+#include "parser.h"
+
+namespace yca {
+namespace {
+
+// 再帰の深さの上限。スタックオーバーフローを防ぐ。
+// Debug ビルドでは 1 段に最大で約 2 KB 使うので、既定のスタック（1 MB）に余裕を持って収まる値にする
+constexpr int maxDepth = 256;
+
+/// <summary>構文エラーを報告した後、文や宣言の単位まで戻るための例外。</summary>
+struct SyntaxError {
+};
+
+/// <summary>二項演算子の優先順位を返す（大きいほど強く結合する）。二項演算子でない場合は 0。</summary>
+int binaryPrecedence(const LexToken& token)
+{
+	struct Entry {
+		std::string_view text;
+		int precedence;
+	};
+	constexpr Entry entries[] = {
+		{ "*", 11 }, { "/", 11 },
+		{ "+", 10 }, { "-", 10 },
+		{ "<<", 9 }, { ">>", 9 },
+		{ "<", 8 }, { "<=", 8 }, { ">", 8 }, { ">=", 8 },
+		{ "==", 7 }, { "!=", 7 },
+		{ "&", 6 },
+		{ "^", 5 },
+		{ "|", 4 },
+		{ "&&", 3 },
+		{ "^^", 2 },
+		{ "||", 1 },
+	};
+	if (token.kind != LexKind::Symbol) return 0;
+	for (const Entry& entry : entries) {
+		if (token.text == entry.text) return entry.precedence;
+	}
+	return 0;
+}
+
+/// <summary>トークンが、指定した文字列のどれかかどうかを返す。</summary>
+bool isAny(const LexToken& token, std::initializer_list<std::string_view> texts)
+{
+	for (const std::string_view text : texts) {
+		if (token.is(text)) return true;
+	}
+	return false;
+}
+
+/// <summary>代入演算子かどうかを返す。</summary>
+bool isAssignment(const LexToken& token)
+{
+	return isAny(token, { "=", "+=", "-=", "*=", "/=", "&&=", "||=", "^^=", "&=", "|=", "^=" });
+}
+
+/// <summary>関数に使えないアクセス修飾子かどうかを返す。</summary>
+bool isMemberOnlyAccess(const LexToken& token)
+{
+	return isAny(token, { "publicted", "protected", "intected", "instance", "inside", "private", "owner" });
+}
+
+/// <summary>アクセス修飾子かどうかを返す。</summary>
+bool isAccessModifier(const LexToken& token)
+{
+	return isAny(token, { "public", "internal" }) || isMemberOnlyAccess(token);
+}
+
+/// <summary>クラスなど、まだ構文が決まっていない型の宣言の始まりかどうかを返す。</summary>
+bool isTypeDeclaration(const LexToken& token)
+{
+	return isAny(token, { "class", "struct", "interface", "enum", "abstract", "override", "readonly", "static" });
+}
+
+/// <summary>ファイルの直下に書く宣言の始まりかどうかを返す。</summary>
+bool isDeclarationStart(const LexToken& token)
+{
+	return isAccessModifier(token) || isTypeDeclaration(token) || isAny(token, { "func", "import", "package", "using" });
+}
+
+/// <summary>キーワードで始まる文の始まりかどうかを返す。</summary>
+bool isStatementKeyword(const LexToken& token)
+{
+	return isAny(token, { "const", "var", "if", "while", "loop", "for", "break", "continue", "return" });
+}
+
+/// <summary>構文解析器。</summary>
+class Parser {
+public:
+	/// <summary>解析の対象と、エラーの記録先を指定して作る。</summary>
+	Parser(LexResult& tokens, SourceErrors& errors)
+		: tokens_(tokens.tokens), publicTokens_(tokens.publicTokens), errors_(errors)
+	{
+	}
+
+	/// <summary>最後まで解析する。</summary>
+	Ast run()
+	{
+		const SourcePosition begin = current().begin;
+		ast_.root = ast_.create(NodeKind::CompilationUnit, begin);
+		bool hasPackage = false;
+		bool hasOther = false;
+		bool hasDefinition = false;
+
+		while (!atEnd()) {
+			const size_t start = index_;
+			try {
+				if (current().is("package")) {
+					if (hasPackage) {
+						report(ErrorCode::DuplicatePackage, current().begin, "パッケージ宣言が複数あります");
+					} else if (hasOther) {
+						report(ErrorCode::PackageNotFirst, current().begin, "パッケージ宣言はファイルの先頭に書く必要があります");
+					}
+					hasPackage = true;
+					add(parsePackageOrUsing(NodeKind::PackageDeclaration));
+				} else if (current().is("using")) {
+					hasOther = true;
+					if (hasDefinition) {
+						report(ErrorCode::UsingAfterDefinition, current().begin, "using 宣言は、クラスや関数の定義よりも前に書く必要があります");
+					}
+					add(parsePackageOrUsing(NodeKind::UsingDeclaration));
+				} else {
+					hasOther = true;
+					hasDefinition = true;
+					add(parseDefinition());
+				}
+			} catch (const SyntaxError&) {
+				add(ast_.create(NodeKind::Error, tokens_[start].begin));
+				skipToDeclaration(start);
+			}
+		}
+
+		if (!hasPackage) {
+			errors_.push_back({ ErrorCode::MissingPackage, begin, "パッケージ宣言がありません" });
+		}
+		return std::move(ast_);
+	}
+
+private:
+	/// <summary>再帰の深さを数える。</summary>
+	class DepthGuard {
+	public:
+		/// <summary>深さを 1 増やす。上限を超えた場合は例外を投げる。</summary>
+		explicit DepthGuard(int& depth) : depth_(depth)
+		{
+			if (depth_ >= maxDepth) throw NestingTooDeepError{};
+			++depth_;
+		}
+
+		/// <summary>深さを元に戻す。</summary>
+		~DepthGuard()
+		{
+			--depth_;
+		}
+
+		DepthGuard(const DepthGuard&) = delete;
+		DepthGuard& operator=(const DepthGuard&) = delete;
+
+	private:
+		int& depth_;
+	};
+
+	// ---- トークンの操作 ----
+
+	/// <summary>現在のトークンを返す。</summary>
+	const LexToken& current() const
+	{
+		return tokens_[index_];
+	}
+
+	/// <summary>次のトークンを返す。</summary>
+	const LexToken& next() const
+	{
+		return tokens_[index_ + 1 < tokens_.size() ? index_ + 1 : index_];
+	}
+
+	/// <summary>ファイルの終わりに達したかどうかを返す。</summary>
+	bool atEnd() const
+	{
+		return current().kind == LexKind::EndOfFile;
+	}
+
+	/// <summary>現在のトークンを返して、次に進む。</summary>
+	const LexToken& take()
+	{
+		const LexToken& token = current();
+		if (!atEnd()) ++index_;
+		return token;
+	}
+
+	/// <summary>指定したトークンであれば、次に進む。</summary>
+	bool accept(std::string_view text)
+	{
+		if (!current().is(text)) return false;
+		take();
+		return true;
+	}
+
+	/// <summary>直前のトークンの終わりの位置を返す。</summary>
+	SourcePosition previousEnd() const
+	{
+		return index_ == 0 ? current().begin : tokens_[index_ - 1].end;
+	}
+
+	/// <summary>現在のトークンが、直前のトークンと同じ行にあるかどうかを返す。</summary>
+	bool isOnSameLine() const
+	{
+		return index_ != 0 && !atEnd() && tokens_[index_ - 1].end.line == current().begin.line;
+	}
+
+	/// <summary>公開するトークンの種類と修飾を設定する。</summary>
+	void classify(const LexToken& token, TokenKind kind, uint32_t modifiers)
+	{
+		Token& publicToken = publicTokens_[token.publicIndex];
+		publicToken.kind = kind;
+		publicToken.modifiers = modifiers;
+	}
+
+	/// <summary>根のノードに子を追加する。</summary>
+	void add(Node* node)
+	{
+		ast_.root->children.push_back(node);
+	}
+
+	// ---- エラー ----
+
+	/// <summary>エラーを記録する。字句エラーの影響による場合と、同じ位置で 2 件目以降の場合は記録しない。</summary>
+	void report(ErrorCode code, const SourcePosition& position, std::string message)
+	{
+		if (current().suppressErrors) return;
+		if (hasReported_ && lastErrorOffset_ == position.offset) return;
+		hasReported_ = true;
+		lastErrorOffset_ = position.offset;
+		errors_.push_back({ code, position, std::move(message) });
+	}
+
+	/// <summary>エラーを記録し、文や宣言の単位まで戻る。</summary>
+	[[noreturn]] void fail(ErrorCode code, const SourcePosition& position, std::string message)
+	{
+		report(code, position, std::move(message));
+		throw SyntaxError{};
+	}
+
+	/// <summary>現在のトークンを、その場所に書けないものとして報告する。</summary>
+	[[noreturn]] void failUnexpected()
+	{
+		if (atEnd()) {
+			fail(ErrorCode::UnexpectedToken, current().begin, "ファイルが途中で終わっています");
+		}
+		fail(ErrorCode::UnexpectedToken, current().begin, "'" + std::string(current().text) + "' はここに書けません");
+	}
+
+	/// <summary>仕様が決まっていない構文として報告する。</summary>
+	[[noreturn]] void failUnsupported()
+	{
+		fail(ErrorCode::UnexpectedToken, current().begin,
+			"'" + std::string(current().text) + "' を使う構文には、まだ対応していません");
+	}
+
+	/// <summary>指定したトークンが必要な場所で使う。無い場合は報告して戻る。</summary>
+	void expect(std::string_view text)
+	{
+		if (accept(text)) return;
+		fail(ErrorCode::MissingToken, previousEnd(), "'" + std::string(text) + "' がありません");
+	}
+
+	/// <summary>式の後で、指定したトークンが必要な場所で使う。「1000 i64」のような誤りを区別する。</summary>
+	void expectAfterExpression(std::string_view text)
+	{
+		const LexKind kind = current().kind;
+		if (isOnSameLine() && (kind == LexKind::Identifier || kind == LexKind::Integer || kind == LexKind::Float || kind == LexKind::String)) {
+			failUnexpected();
+		}
+		expect(text);
+	}
+
+	/// <summary>文の終わりの ';' を読む。次の文が続いていると考えられる場合は、報告だけして先に進む。</summary>
+	void expectSemicolon()
+	{
+		if (accept(";")) return;
+		if (isOnSameLine() && current().kind != LexKind::Keyword && !current().is("}")) {
+			failUnexpected();
+		}
+		report(ErrorCode::MissingToken, previousEnd(), "';' がありません");
+	}
+
+	/// <summary>次の宣言の始まりまで読み飛ばす。</summary>
+	void skipToDeclaration(size_t start)
+	{
+		if (index_ == start) take();
+		while (!atEnd() && !isDeclarationStart(current())) {
+			take();
+		}
+	}
+
+	/// <summary>文の終わりまで読み飛ばす。</summary>
+	void skipToStatementEnd(size_t start)
+	{
+		int depth = 0;
+		while (!atEnd() && !isDeclarationStart(current())) {
+			if (depth == 0) {
+				if (current().is("}")) return;
+				if (index_ != start && isStatementKeyword(current())) return;
+				if (accept(";")) return;
+			}
+			if (current().is("{")) {
+				++depth;
+			} else if (current().is("}")) {
+				--depth;
+				if (depth == 0) {
+					take();
+					accept(";");
+					if (!isAny(current(), { "else", "catch", "finally" })) return;
+				}
+			}
+			take();
+		}
+	}
+
+	/// <summary>読んだ '(' に対応する ')' の次まで読み飛ばす。</summary>
+	/// <returns>対応する ')' があった場合は true。</returns>
+	bool skipCloseParenthesis(size_t openIndex)
+	{
+		int depth = 0;
+		for (size_t i = openIndex; i < tokens_.size(); ++i) {
+			const LexToken& token = tokens_[i];
+			if (token.is("{") || token.is("}") || isDeclarationStart(token)) return false;
+			if (token.is("(")) ++depth;
+			if (token.is(")") && --depth == 0) {
+				// 誤りのあった場所より前には戻らない
+				if (i < index_) return false;
+				index_ = i + 1;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// ---- 宣言 ----
+
+	/// <summary>名前を読む。</summary>
+	/// <param name="keywordError">キーワードだった場合のエラー。</param>
+	const LexToken& parseName(ErrorCode keywordError = ErrorCode::KeywordAsName)
+	{
+		if (current().kind == LexKind::Keyword) {
+			report(keywordError, current().begin, "キーワード '" + std::string(current().text) + "' は名前に使えません");
+		} else if (current().kind != LexKind::Identifier) {
+			fail(ErrorCode::MissingIdentifier, current().begin, "識別子が必要です");
+		}
+		return take();
+	}
+
+	/// <summary>宣言の名前を読み、公開するトークンに種類を付ける。</summary>
+	const LexToken& parseDeclaredName(TokenKind kind, uint32_t modifiers = TokenModifierNone)
+	{
+		const LexToken& token = parseName();
+		if (token.kind == LexKind::Identifier) {
+			classify(token, kind, TokenModifierDeclaration | modifiers);
+		}
+		return token;
+	}
+
+	/// <summary>package 宣言または using 宣言を読む。</summary>
+	Node* parsePackageOrUsing(NodeKind kind)
+	{
+		const SourcePosition begin = take().begin;
+		const uint32_t modifiers = kind == NodeKind::PackageDeclaration ? TokenModifierDeclaration : TokenModifierNone;
+		std::string name;
+		do {
+			const LexToken& part = parseName(ErrorCode::KeywordInPackageName);
+			if (part.kind == LexKind::Identifier) {
+				classify(part, TokenKind::Package, modifiers);
+			}
+			if (!name.empty()) name += '.';
+			name += part.text;
+		} while (accept("."));
+		expectSemicolon();
+		return ast_.create(kind, begin, name);
+	}
+
+	/// <summary>外部関数・関数・クラスなどの定義を読む。</summary>
+	Node* parseDefinition()
+	{
+		if (current().is("import")) return parseImport();
+		if (isTypeDeclaration(isAccessModifier(current()) ? next() : current())) {
+			return parseUnsupportedType();
+		}
+		if (!isAccessModifier(current()) && !current().is("func")) {
+			failUnexpected();
+		}
+		return parseFunction(NodeKind::Function);
+	}
+
+	/// <summary>まだ対応していない型の宣言を報告し、本体を含めて読み飛ばす。</summary>
+	Node* parseUnsupportedType()
+	{
+		if (isAccessModifier(current())) take();
+		Node* node = ast_.create(NodeKind::Error, current().begin);
+		report(ErrorCode::UnexpectedToken, current().begin,
+			"'" + std::string(current().text) + "' を使う宣言には、まだ対応していません");
+		int depth = 0;
+		while (!atEnd()) {
+			const LexToken& token = take();
+			if (token.is("{")) ++depth;
+			if (token.is("}") && --depth <= 0) break;
+			if (token.is(";") && depth == 0) break;
+		}
+		return node;
+	}
+
+	/// <summary>import 宣言を読む。</summary>
+	Node* parseImport()
+	{
+		const SourcePosition begin = take().begin;
+		if (current().kind != LexKind::String) {
+			fail(ErrorCode::MissingToken, previousEnd(), "DLL のパスを表す文字列リテラルがありません");
+		}
+		Node* node = ast_.create(NodeKind::ImportDeclaration, begin, parseString()->text);
+		expect("{");
+		while (!atEnd() && !current().is("}")) {
+			const size_t start = index_;
+			if (isAny(current(), { "import", "package", "using" })) break;
+			try {
+				if (!isAccessModifier(current()) && !current().is("func")) failUnexpected();
+				node->children.push_back(parseFunction(NodeKind::ExternFunction));
+			} catch (const SyntaxError&) {
+				node->children.push_back(ast_.create(NodeKind::Error, tokens_[start].begin));
+				if (index_ == start) take();
+				while (!atEnd() && !current().is("}") && !isDeclarationStart(current()) && !accept(";")) {
+					take();
+				}
+			}
+		}
+		if (!accept("}")) {
+			report(ErrorCode::MissingToken, previousEnd(), "'}' がありません");
+		}
+		return node;
+	}
+
+	/// <summary>関数または外部関数の宣言を読む。</summary>
+	Node* parseFunction(NodeKind kind)
+	{
+		const SourcePosition begin = current().begin;
+		Access access = Access::None;
+		if (current().is("func")) {
+			report(ErrorCode::MissingAccessModifier, begin, "関数の宣言には public または internal が必要です");
+		} else {
+			if (isMemberOnlyAccess(current())) {
+				report(ErrorCode::InvalidAccessModifier, begin,
+					"アクセス修飾子 '" + std::string(current().text) + "' は関数に使えません");
+			} else {
+				access = current().is("public") ? Access::Public : Access::Internal;
+			}
+			take();
+		}
+		expect("func");
+
+		Node* node = ast_.create(kind, begin, parseDeclaredName(TokenKind::Function).text);
+		node->access = access;
+		node->children.push_back(parseParameterList());
+		node->children.push_back(accept(":") ? parseType() : nullptr);
+
+		if (kind == NodeKind::Function) {
+			node->children.push_back(parseBlock());
+			return node;
+		}
+		if (accept("as")) {
+			if (current().kind != LexKind::String) {
+				fail(ErrorCode::MissingToken, previousEnd(), "DLL 内の関数名を表す文字列リテラルがありません");
+			}
+			node->detail = parseString()->text;
+		}
+		expectSemicolon();
+		return node;
+	}
+
+	/// <summary>引数の宣言の一覧を読む。</summary>
+	Node* parseParameterList()
+	{
+		Node* list = ast_.create(NodeKind::ParameterList, current().begin);
+		expect("(");
+		if (accept(")")) return list;
+		do {
+			const LexToken& name = parseDeclaredName(TokenKind::Parameter);
+			Node* parameter = ast_.create(NodeKind::Parameter, name.begin, name.text);
+			expect(":");
+			if (accept("const")) {
+				parameter->isConst = true;
+				if (name.kind == LexKind::Identifier) {
+					classify(name, TokenKind::Parameter, TokenModifierDeclaration | TokenModifierReadonly);
+				}
+			}
+			parameter->children.push_back(parseType());
+			list->children.push_back(parameter);
+		} while (accept(","));
+		expect(")");
+		return list;
+	}
+
+	/// <summary>型を読む。</summary>
+	Node* parseType()
+	{
+		const DepthGuard guard(depth_);
+		if (current().kind != LexKind::Identifier && !current().isPrimitiveType) {
+			fail(ErrorCode::MissingType, current().begin, "型が必要です");
+		}
+		const LexToken& name = take();
+		Node* argument = nullptr;
+		if (accept("<")) {
+			argument = parseType();
+			expectTypeClose();
+		}
+		return ast_.create(NodeKind::Type, name.begin, name.text, { argument });
+	}
+
+	/// <summary>型引数を閉じる '>' を読む。'>>' のようなトークンは、先頭の 1 文字だけを読む。</summary>
+	void expectTypeClose()
+	{
+		LexToken& token = tokens_[index_];
+		if (token.kind == LexKind::Symbol && token.text.size() > 1 && token.text.front() == '>') {
+			token.text.remove_prefix(1);
+			++token.begin.offset;
+			++token.begin.column;
+			return;
+		}
+		expect(">");
+	}
+
+	// ---- 文 ----
+
+	/// <summary>ブロックを読む。</summary>
+	Node* parseBlock()
+	{
+		Node* block = ast_.create(NodeKind::Block, current().begin);
+		expect("{");
+		while (!atEnd() && !current().is("}") && !isDeclarationStart(current())) {
+			const size_t start = index_;
+			try {
+				block->children.push_back(parseStatement(false));
+			} catch (const SyntaxError&) {
+				block->children.push_back(ast_.create(NodeKind::Error, tokens_[start].begin));
+				skipToStatementEnd(start);
+			}
+		}
+		if (!accept("}")) {
+			report(ErrorCode::MissingToken, previousEnd(), "'}' がありません");
+		}
+		return block;
+	}
+
+	/// <summary>文を 1 つ読む。セミコロンの無い式で終わる場合は、値として式のノードをそのまま返す。</summary>
+	/// <param name="isIfBody">{ } を省略した if の本体かどうか。</param>
+	Node* parseStatement(bool isIfBody)
+	{
+		const DepthGuard guard(depth_);
+		const LexToken& token = current();
+		if (isAny(token, { "const", "var" })) {
+			Node* node = parseVariable();
+			expectSemicolon();
+			return node;
+		}
+		if (token.is("if")) return parseIfStatement();
+		if (token.is("while")) return parseWhile(take().begin);
+		if (token.is("loop")) return parseLoop();
+		if (token.is("for")) return parseFor();
+		if (isAny(token, { "break", "continue" })) {
+			take();
+			Node* node = ast_.create(token.is("break") ? NodeKind::Break : NodeKind::Continue, token.begin);
+			expectSemicolon();
+			return node;
+		}
+		if (token.is("return")) {
+			take();
+			Node* value = current().is(";") || current().is("}") ? nullptr : parseExpression();
+			Node* node = ast_.create(NodeKind::Return, token.begin, {}, { value });
+			expectSemicolon();
+			return node;
+		}
+		if (isAny(token, { "switch", "foreach", "try", "throw", "lock" })) failUnsupported();
+		if (token.is("{")) failUnexpected();
+
+		Node* expression = parseExpression();
+		if (current().is("}") || (isIfBody && current().is("else"))) return expression;
+		expectSemicolon();
+		return ast_.create(NodeKind::ExpressionStatement, token.begin, {}, { expression });
+	}
+
+	/// <summary>変数宣言を、最後のセミコロンの前まで読む。</summary>
+	Node* parseVariable()
+	{
+		const LexToken& keyword = take();
+		const bool isConst = keyword.is("const");
+		const LexToken& name = parseDeclaredName(TokenKind::Variable, isConst ? TokenModifierReadonly : TokenModifierNone);
+		Node* type = accept(":") ? parseType() : nullptr;
+		Node* initializer = nullptr;
+		if (accept("=")) {
+			initializer = parseExpression();
+		} else {
+			const SourcePosition position = previousEnd();
+			report(ErrorCode::MissingInitializer, position, "変数宣言には初期値が必要です");
+			if (!current().is(";")) throw SyntaxError{};
+			initializer = ast_.create(NodeKind::Error, position);
+		}
+		Node* node = ast_.create(NodeKind::Variable, keyword.begin, name.text, { type, initializer });
+		node->isConst = isConst;
+		return node;
+	}
+
+	/// <summary>かっこで囲まれた条件式を読む。誤りがあっても、かっこが閉じていれば後ろの解析を続ける。</summary>
+	Node* parseCondition()
+	{
+		const size_t open = index_;
+		expect("(");
+		try {
+			Node* condition = parseExpression();
+			expectAfterExpression(")");
+			return condition;
+		} catch (const SyntaxError&) {
+			if (!skipCloseParenthesis(open)) throw;
+			return ast_.create(NodeKind::Error, tokens_[open].begin);
+		}
+	}
+
+	/// <summary>if 文を読む。</summary>
+	Node* parseIfStatement()
+	{
+		const SourcePosition begin = take().begin;
+		Node* condition = parseCondition();
+		Node* thenBody = parseIfBody();
+		Node* elseBody = accept("else") ? parseIfBody() : nullptr;
+		return ast_.create(NodeKind::IfStatement, begin, {}, { condition, thenBody, elseBody });
+	}
+
+	/// <summary>if 文の本体を読む。</summary>
+	Node* parseIfBody()
+	{
+		return current().is("{") ? parseBlock() : parseStatement(true);
+	}
+
+	/// <summary>while 文を、while の次から読む。</summary>
+	Node* parseWhile(const SourcePosition& begin)
+	{
+		Node* condition = parseCondition();
+		Node* body = parseLoopBody();
+		return ast_.create(NodeKind::While, begin, {}, { condition, body });
+	}
+
+	/// <summary>loop 文または loop while 文を読む。</summary>
+	Node* parseLoop()
+	{
+		const SourcePosition begin = take().begin;
+		if (accept("while")) return parseWhile(begin);
+		Node* body = parseLoopBody();
+		Node* condition = nullptr;
+		if (accept("while")) {
+			condition = parseCondition();
+			expectSemicolon();
+		}
+		return ast_.create(NodeKind::Loop, begin, {}, { body, condition });
+	}
+
+	/// <summary>for 文を読む。</summary>
+	Node* parseFor()
+	{
+		const SourcePosition begin = take().begin;
+		const size_t open = index_;
+		Node* node = ast_.create(NodeKind::For, begin);
+		expect("(");
+		try {
+			Node* initializer = nullptr;
+			if (isAny(current(), { "const", "var" })) {
+				initializer = parseVariable();
+			} else if (!current().is(";")) {
+				initializer = parseExpression();
+			}
+			expectAfterExpression(";");
+			Node* condition = current().is(";") ? nullptr : parseExpression();
+			expectAfterExpression(";");
+			Node* update = current().is(")") ? nullptr : parseExpression();
+			expectAfterExpression(")");
+			node->children = { initializer, condition, update };
+		} catch (const SyntaxError&) {
+			if (!skipCloseParenthesis(open)) throw;
+			Node* error = ast_.create(NodeKind::Error, tokens_[open].begin);
+			node->children = { error, error, error };
+		}
+		node->children.push_back(parseLoopBody());
+		return node;
+	}
+
+	/// <summary>繰り返しの本体を読む。</summary>
+	Node* parseLoopBody()
+	{
+		if (current().is("{")) return parseBlock();
+		report(ErrorCode::LoopBodyNotBlock, current().begin, "ループの本体は { } で囲む必要があります");
+		return parseStatement(false);
+	}
+
+	// ---- 式 ----
+
+	/// <summary>式を読む。</summary>
+	Node* parseExpression()
+	{
+		const DepthGuard guard(depth_);
+		Node* left = parseBinary(1);
+		if (!isAssignment(current())) return left;
+		const LexToken& op = take();
+		Node* right = parseExpression();
+		return ast_.create(NodeKind::Assignment, left->position, op.text, { left, right });
+	}
+
+	/// <summary>指定した優先順位以上の二項演算を読む。</summary>
+	Node* parseBinary(int minimum)
+	{
+		const DepthGuard guard(depth_);
+		Node* left = parsePrefix();
+		for (;;) {
+			const int precedence = binaryPrecedence(current());
+			if (precedence < minimum) return left;
+			const LexToken& op = take();
+			Node* right = parseBinary(precedence + 1);
+			left = ast_.create(NodeKind::Binary, left->position, op.text, { left, right });
+		}
+	}
+
+	/// <summary>前置の単項演算を読む。</summary>
+	Node* parsePrefix()
+	{
+		if (!isAny(current(), { "+", "-", "!", "~", "++", "--", "$" })) {
+			return parsePostfix();
+		}
+		const DepthGuard guard(depth_);
+		const LexToken& op = take();
+		Node* operand = parsePrefix();
+		return ast_.create(NodeKind::Prefix, op.begin, op.text, { operand });
+	}
+
+	/// <summary>呼び出し・添え字・メンバーアクセス・後置の単項演算を読む。</summary>
+	Node* parsePostfix()
+	{
+		Node* node = parsePrimary();
+		for (;;) {
+			const LexToken& op = current();
+			if (accept("(")) {
+				node = ast_.create(NodeKind::Call, node->position, {}, { node });
+				parseArguments(*node);
+			} else if (accept("[")) {
+				Node* index = parseExpression();
+				expectAfterExpression("]");
+				node = ast_.create(NodeKind::Index, node->position, {}, { node, index });
+			} else if (accept(".")) {
+				node = ast_.create(NodeKind::Member, node->position, parseName().text, { node });
+			} else if (accept("++") || accept("--")) {
+				node = ast_.create(NodeKind::Postfix, node->position, op.text, { node });
+			} else {
+				return node;
+			}
+		}
+	}
+
+	/// <summary>関数呼び出しの引数を、'(' の次から読む。</summary>
+	void parseArguments(Node& call)
+	{
+		if (accept(")")) return;
+		do {
+			call.children.push_back(parseExpression());
+		} while (accept(","));
+		expectAfterExpression(")");
+	}
+
+	/// <summary>リテラル・名前・かっこなど、式の最小の単位を読む。</summary>
+	Node* parsePrimary()
+	{
+		const LexToken& token = current();
+		switch (token.kind) {
+		case LexKind::Identifier:
+			take();
+			return ast_.create(NodeKind::Name, token.begin, token.text);
+		case LexKind::Integer:
+			take();
+			return ast_.create(NodeKind::IntegerLiteral, token.begin, token.text);
+		case LexKind::Float:
+			take();
+			return ast_.create(NodeKind::FloatLiteral, token.begin, token.text);
+		case LexKind::String:
+			return parseString();
+		case LexKind::Keyword:
+			return parseKeywordExpression();
+		case LexKind::Symbol:
+			if (token.is("(")) return parseParenthesized();
+			if (token.is(".") && isNumberRightAfter(token)) {
+				report(ErrorCode::NumberStartsWithDot, token.begin, "数値は小数点から始められません");
+				take();
+				return ast_.create(NodeKind::FloatLiteral, token.begin, "." + std::string(take().text));
+			}
+			break;
+		case LexKind::EndOfFile:
+		case LexKind::Invalid:
+			break;
+		}
+		failMissingExpression();
+	}
+
+	/// <summary>指定した現在のトークンの直後に、空白を挟まずに数値が続くかどうかを返す。</summary>
+	bool isNumberRightAfter(const LexToken& token) const
+	{
+		const LexToken& following = next();
+		return (following.kind == LexKind::Integer || following.kind == LexKind::Float)
+			&& following.begin.offset == token.end.offset;
+	}
+
+	/// <summary>式が無いことを報告して戻る。</summary>
+	[[noreturn]] void failMissingExpression()
+	{
+		fail(ErrorCode::MissingExpression, current().begin, "式が必要です");
+	}
+
+	/// <summary>かっこで囲まれた式を読む。</summary>
+	Node* parseParenthesized()
+	{
+		const SourcePosition begin = take().begin;
+		Node* inner = parseExpression();
+		expectAfterExpression(")");
+		return ast_.create(NodeKind::Parenthesized, begin, {}, { inner });
+	}
+
+	/// <summary>キーワードで始まる式を読む。</summary>
+	Node* parseKeywordExpression()
+	{
+		const LexToken& token = current();
+		if (isAny(token, { "true", "false" })) {
+			take();
+			return ast_.create(NodeKind::BoolLiteral, token.begin, token.text);
+		}
+		if (token.is("if")) return parseIfExpression();
+		if (token.is("cast")) {
+			take();
+			expect("<");
+			Node* type = parseType();
+			expectTypeClose();
+			expect("(");
+			Node* operand = parseExpression();
+			expectAfterExpression(")");
+			return ast_.create(NodeKind::Cast, token.begin, {}, { type, operand });
+		}
+		if (isAny(token, { "new", "this", "null" })) failUnsupported();
+		failMissingExpression();
+	}
+
+	/// <summary>if 式を読む。else が無い場合は、意味解析でエラーにする。</summary>
+	Node* parseIfExpression()
+	{
+		const SourcePosition begin = take().begin;
+		Node* condition = parseCondition();
+		Node* thenValue = parseIfValue();
+		Node* elseValue = accept("else") ? parseIfValue() : nullptr;
+		return ast_.create(NodeKind::IfExpression, begin, {}, { condition, thenValue, elseValue });
+	}
+
+	/// <summary>if 式の値を読む。</summary>
+	Node* parseIfValue()
+	{
+		return current().is("{") ? parseBlock() : parseExpression();
+	}
+
+	/// <summary>文字列リテラルを読む。空白だけを挟んで続くリテラルは連結する。</summary>
+	Node* parseString()
+	{
+		const LexToken& first = take();
+		Node* node = ast_.create(NodeKind::StringLiteral, first.begin, first.value);
+		node->detail = first.suffix;
+		while (current().kind == LexKind::String && !current().afterComment) {
+			if (current().suffix != first.suffix) {
+				report(ErrorCode::StringSuffixMismatch, current().begin, "接尾辞が異なる文字列リテラルは連結できません");
+			}
+			node->text += take().value;
+		}
+		return node;
+	}
+
+	std::vector<LexToken>& tokens_;
+	std::vector<Token>& publicTokens_;
+	SourceErrors& errors_;
+	Ast ast_;
+	size_t index_ = 0;
+	int depth_ = 0;
+	bool hasReported_ = false;
+	uint32_t lastErrorOffset_ = 0;
+};
+
+} // namespace
+
+Ast parse(LexResult& tokens, SourceErrors& errors)
+{
+	return Parser(tokens, errors).run();
+}
+
+} // namespace yca

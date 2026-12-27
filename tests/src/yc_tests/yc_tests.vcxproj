@@ -54,6 +54,10 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="yc_tests.cpp" />
+    <ClCompile Include="..\..\..\src\yc\command_line.cpp" />
+    <ClCompile Include="..\..\..\src\yc\diagnostic_format.cpp" />
+    <ClCompile Include="..\..\..\src\yc\source_files.cpp" />
+    <ClCompile Include="..\..\..\src\yc\text.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

@@ -1,0 +1,202 @@
+﻿// analyzer.cpp : 公開 API の実装
+#include "pch.h"
+#include "yca.h"
+
+#include <algorithm>
+#include <limits>
+#include <new>
+#include <optional>
+
+#include "lexer.h"
+#include "parser.h"
+
+namespace yca {
+namespace {
+
+/// <summary>処理を実行し、例外を Status に変換する。例外を DLL の外に出さないために使う。</summary>
+template <typename Function>
+Status guarded(Function&& function) noexcept
+{
+	try {
+		return function();
+	} catch (const NestingTooDeepError&) {
+		return Status::NestingTooDeep;
+	} catch (const std::bad_alloc&) {
+		return Status::OutOfMemory;
+	} catch (...) {
+		return Status::InternalError;
+	}
+}
+
+/// <summary>1 つのソースと、その解析結果。</summary>
+struct Source {
+	/// <summary>名前（診断の表示用）。</summary>
+	std::string name;
+	/// <summary>内容。</summary>
+	std::string text;
+	/// <summary>エラー。</summary>
+	SourceErrors errors;
+	/// <summary>公開するトークン。</summary>
+	std::vector<Token> tokens;
+	/// <summary>構文木。</summary>
+	Ast ast;
+	/// <summary>構文木を文字列にしたもの。最初に要求されたときに作る。</summary>
+	mutable std::optional<std::string> astDump;
+};
+
+/// <summary>IResult の実装。</summary>
+class Result final : public IResult {
+public:
+	/// <summary>解析対象のソースを指定して作る。</summary>
+	explicit Result(const std::vector<Source>& sources) : sources_(sources)
+	{
+	}
+
+	/// <summary>ソースごとのエラーから、公開する診断の一覧を作る。</summary>
+	void collectDiagnostics()
+	{
+		for (size_t i = 0; i < sources_.size(); ++i) {
+			for (const SourceError& error : sources_[i].errors) {
+				diagnostics_.push_back({
+					static_cast<uint32_t>(i),
+					static_cast<uint32_t>(error.code),
+					Severity::Error,
+					error.position.line,
+					error.position.column,
+					static_cast<uint32_t>(error.message.size()),
+					error.message.data(),
+				});
+			}
+		}
+	}
+
+	/// <summary>IResult::getDiagnostics の実装。</summary>
+	Status getDiagnostics(const Diagnostic** diagnostics, uint32_t* count) const noexcept override
+	{
+		if (!diagnostics || !count) return Status::InvalidArgument;
+		*diagnostics = diagnostics_.data();
+		*count = static_cast<uint32_t>(diagnostics_.size());
+		return Status::Ok;
+	}
+
+	/// <summary>IResult::getTokens の実装。</summary>
+	Status getTokens(uint32_t sourceIndex, const Token** tokens, uint32_t* count) const noexcept override
+	{
+		if (!tokens || !count || sourceIndex >= sources_.size()) return Status::InvalidArgument;
+		*tokens = sources_[sourceIndex].tokens.data();
+		*count = static_cast<uint32_t>(sources_[sourceIndex].tokens.size());
+		return Status::Ok;
+	}
+
+	/// <summary>IResult::getAstDump の実装。</summary>
+	Status getAstDump(uint32_t sourceIndex, const char** text, uint64_t* length) const noexcept override
+	{
+		if (!text || !length || sourceIndex >= sources_.size()) return Status::InvalidArgument;
+		return guarded([&] {
+			const Source& source = sources_[sourceIndex];
+			if (!source.astDump) source.astDump = source.ast.dump();
+			*text = source.astDump->data();
+			*length = source.astDump->size();
+			return Status::Ok;
+		});
+	}
+
+	/// <summary>IResult::getCompletedStage の実装。</summary>
+	AnalysisStage getCompletedStage() const noexcept override
+	{
+		// 意味解析は未実装
+		return AnalysisStage::Syntax;
+	}
+
+private:
+	const std::vector<Source>& sources_;
+	std::vector<Diagnostic> diagnostics_;
+};
+
+/// <summary>IAnalyzer の実装。</summary>
+class Analyzer final : public IAnalyzer {
+public:
+	/// <summary>解析の指定を渡して作る。</summary>
+	explicit Analyzer(const Options& options) : options_(options), result_(sources_)
+	{
+	}
+
+	/// <summary>IAnalyzer::release の実装。</summary>
+	void release() noexcept override
+	{
+		delete this;
+	}
+
+	/// <summary>IAnalyzer::addSource の実装。</summary>
+	Status addSource(const char* name, uint32_t nameLength, const char* text, uint32_t textLength) noexcept override
+	{
+		if ((!name && nameLength != 0) || (!text && textLength != 0)) return Status::InvalidArgument;
+		if (analyzed_) return Status::InvalidState;
+		return guarded([&] {
+			Source source;
+			if (nameLength != 0) source.name.assign(name, nameLength);
+			if (textLength != 0) source.text.assign(text, textLength);
+			sources_.push_back(std::move(source));
+			return Status::Ok;
+		});
+	}
+
+	/// <summary>IAnalyzer::analyze の実装。</summary>
+	Status analyze(const IResult** result) noexcept override
+	{
+		if (!result) return Status::InvalidArgument;
+		*result = nullptr;
+		if (analyzed_) return Status::InvalidState;
+		analyzed_ = true;
+		return guarded([&] {
+			for (Source& source : sources_) {
+				analyzeSource(source);
+			}
+			result_.collectDiagnostics();
+			*result = &result_;
+			return Status::Ok;
+		});
+	}
+
+private:
+	/// <summary>1 つのソースの字句解析と構文解析を行う。</summary>
+	void analyzeSource(Source& source) const
+	{
+		if (!validateUtf8(source.text, source.errors)) return;
+		LexResult tokens = tokenize(source.text, options_.stringNewline, source.errors);
+		source.ast = parse(tokens, source.errors);
+		source.tokens = std::move(tokens.publicTokens);
+		std::stable_sort(source.errors.begin(), source.errors.end(), [](const SourceError& left, const SourceError& right) {
+			return left.position.offset < right.position.offset;
+		});
+	}
+
+	Options options_;
+	std::vector<Source> sources_;
+	Result result_;
+	bool analyzed_ = false;
+};
+
+/// <summary>解析の指定の値が、定義された範囲にあるかどうかを返す。</summary>
+bool isValid(const Options& options)
+{
+	return options.intType <= IntType::Int64
+		&& options.charType <= CharType::Char32
+		&& options.stringType <= StringType::String32
+		&& options.stringNewline <= StringNewline::CrLf;
+}
+
+} // namespace
+} // namespace yca
+
+yca::Status ycaCreateAnalyzer(uint32_t apiVersion, const yca::Options* options, yca::IAnalyzer** analyzer) noexcept
+{
+	if (!analyzer) return yca::Status::InvalidArgument;
+	*analyzer = nullptr;
+	if (apiVersion != YCA_API_VERSION) return yca::Status::UnsupportedVersion;
+	if (!options || options->size < sizeof(yca::Options) || !yca::isValid(*options)) return yca::Status::InvalidArgument;
+	return yca::guarded([&] {
+		*analyzer = new yca::Analyzer(*options);
+		return yca::Status::Ok;
+	});
+}
