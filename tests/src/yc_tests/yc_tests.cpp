@@ -314,15 +314,45 @@ public:
 		Assert::IsTrue(result.error.starts_with("yc: error: "));
 	}
 
-	/// <summary>構文木を標準出力に表示すること。意味解析が未実装の間は、成功として扱わないこと。</summary>
+	/// <summary>構文木を標準出力に表示すること。</summary>
 	TEST_METHOD(DumpAst)
 	{
 		const TemporaryDirectory directory;
 		directory.write(L"a.y", "package p;");
 		const ProcessResult result = runCompiler(L"--check --dump-ast a.y", directory);
 		Assert::AreEqual(std::string("// a.y\nCompilationUnit (1,1)\n  Package p (1,1)\n"), result.output);
+		Assert::AreEqual(1, result.exitCode);
+		Assert::IsTrue(result.error.starts_with("a.y(1,1): error Y00030002: "));
+	}
+
+	/// <summary>--check は、エラーがなければ成功し、警告は表示だけすること。</summary>
+	TEST_METHOD(CheckSucceeds)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"a.y", "package p; public func entrypoint(): int32 { f(); 0 }");
+		directory.write(L"b.y", "package p; internal func f() { var a = if (true) 1 else 2i64; }");
+		const ProcessResult result = runCompiler(L"--check a.y b.y", directory);
+		Assert::AreEqual(0, result.exitCode);
+		Assert::IsTrue(result.error.starts_with("b.y(1,40): warning Y00040001: "));
+		Assert::IsTrue(result.output.empty());
+	}
+
+	/// <summary>オプションが意味解析に反映されること。</summary>
+	TEST_METHOD(TypeOptions)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"a.y", "package p; public func entrypoint(): int32 { 0 }");
+		Assert::AreEqual(1, runCompiler(L"--check --int-type=int64 a.y", directory).exitCode);
+	}
+
+	/// <summary>コード生成が未実装の間は、--check が無い場合を成功として扱わないこと。</summary>
+	TEST_METHOD(CodeGenerationIsNotImplemented)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"a.y", "package p; public func entrypoint(): int32 { 0 }");
+		const ProcessResult result = runCompiler(L"a.y", directory);
 		Assert::AreEqual(3, result.exitCode);
-		Assert::IsTrue(result.error.find("意味解析はまだ実装されていません") != std::string::npos);
+		Assert::IsTrue(result.error.find("コード生成はまだ実装されていません") != std::string::npos);
 	}
 };
 

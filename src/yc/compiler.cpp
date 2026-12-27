@@ -67,8 +67,11 @@ bool showDiagnostics(const yca::IResult& result, const std::vector<std::string>&
 /// <summary>コンパイルする。</summary>
 ExitCode compile(const CommandLine& commandLine)
 {
+	yca::Options options = commandLine.analysis;
+	// --target は未実装なので、常に既定の exe として扱う
+	options.requireEntrypoint = 1;
 	yca::IAnalyzer* created = nullptr;
-	check(ycaCreateAnalyzer(YCA_API_VERSION, &commandLine.analysis, &created));
+	check(ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
 	const std::unique_ptr<yca::IAnalyzer, AnalyzerReleaser> analyzer(created);
 
 	std::vector<std::string> names;
@@ -83,10 +86,6 @@ ExitCode compile(const CommandLine& commandLine)
 	if (commandLine.dumpAst) dumpAst(*result, names);
 	if (showDiagnostics(*result, names)) return ExitCode::CompileError;
 
-	// 検査していないものを成功として扱わない
-	if (result->getCompletedStage() < yca::AnalysisStage::Semantic) {
-		throw FatalError(ExitCode::InternalError, "構文エラーはありませんが、意味解析はまだ実装されていません");
-	}
 	if (!commandLine.checkOnly) {
 		throw FatalError(ExitCode::InternalError, "コード生成はまだ実装されていません");
 	}

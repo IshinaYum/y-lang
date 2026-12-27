@@ -223,6 +223,14 @@ private:
 		ast_.root->children.push_back(node);
 	}
 
+	/// <summary>ノードに、名前または演算子のトークンを記録する。</summary>
+	static Node* setName(Node* node, const LexToken& token)
+	{
+		node->namePosition = token.begin;
+		node->nameToken = token.publicIndex;
+		return node;
+	}
+
 	// ---- エラー ----
 
 	/// <summary>エラーを記録する。字句エラーの影響による場合と、同じ位置で 2 件目以降の場合は記録しない。</summary>
@@ -254,7 +262,14 @@ private:
 	/// <summary>仕様が決まっていない構文として報告する。</summary>
 	[[noreturn]] void failUnsupported()
 	{
-		fail(ErrorCode::UnexpectedToken, current().begin,
+		reportUnsupported();
+		throw SyntaxError{};
+	}
+
+	/// <summary>規則が決まっていない構文として報告する。構文は分かるので、解析は続ける。</summary>
+	void reportUnsupported()
+	{
+		report(ErrorCode::UnexpectedToken, current().begin,
 			"'" + std::string(current().text) + "' を使う構文には、まだ対応していません");
 	}
 
@@ -456,7 +471,8 @@ private:
 		}
 		expect("func");
 
-		Node* node = ast_.create(kind, begin, parseDeclaredName(TokenKind::Function).text);
+		const LexToken& name = parseDeclaredName(TokenKind::Function);
+		Node* node = setName(ast_.create(kind, begin, name.text), name);
 		node->access = access;
 		node->children.push_back(parseParameterList());
 		node->children.push_back(accept(":") ? parseType() : nullptr);
@@ -483,7 +499,7 @@ private:
 		if (accept(")")) return list;
 		do {
 			const LexToken& name = parseDeclaredName(TokenKind::Parameter);
-			Node* parameter = ast_.create(NodeKind::Parameter, name.begin, name.text);
+			Node* parameter = setName(ast_.create(NodeKind::Parameter, name.begin, name.text), name);
 			expect(":");
 			if (accept("const")) {
 				parameter->isConst = true;
@@ -543,6 +559,7 @@ private:
 				skipToStatementEnd(start);
 			}
 		}
+		block->namePosition = current().begin;
 		if (!accept("}")) {
 			report(ErrorCode::MissingToken, previousEnd(), "'}' がありません");
 		}
@@ -602,7 +619,7 @@ private:
 			if (!current().is(";")) throw SyntaxError{};
 			initializer = ast_.create(NodeKind::Error, position);
 		}
-		Node* node = ast_.create(NodeKind::Variable, keyword.begin, name.text, { type, initializer });
+		Node* node = setName(ast_.create(NodeKind::Variable, keyword.begin, name.text, { type, initializer }), name);
 		node->isConst = isConst;
 		return node;
 	}
@@ -707,7 +724,7 @@ private:
 		if (!isAssignment(current())) return left;
 		const LexToken& op = take();
 		Node* right = parseExpression();
-		return ast_.create(NodeKind::Assignment, left->position, op.text, { left, right });
+		return setName(ast_.create(NodeKind::Assignment, left->position, op.text, { left, right }), op);
 	}
 
 	/// <summary>指定した優先順位以上の二項演算を読む。</summary>
@@ -720,7 +737,7 @@ private:
 			if (precedence < minimum) return left;
 			const LexToken& op = take();
 			Node* right = parseBinary(precedence + 1);
-			left = ast_.create(NodeKind::Binary, left->position, op.text, { left, right });
+			left = setName(ast_.create(NodeKind::Binary, left->position, op.text, { left, right }), op);
 		}
 	}
 
@@ -731,6 +748,7 @@ private:
 			return parsePostfix();
 		}
 		const DepthGuard guard(depth_);
+		if (current().is("$")) reportUnsupported();
 		const LexToken& op = take();
 		Node* operand = parsePrefix();
 		return ast_.create(NodeKind::Prefix, op.begin, op.text, { operand });
@@ -742,17 +760,19 @@ private:
 		Node* node = parsePrimary();
 		for (;;) {
 			const LexToken& op = current();
+			if (op.is("[")) reportUnsupported();
 			if (accept("(")) {
 				node = ast_.create(NodeKind::Call, node->position, {}, { node });
 				parseArguments(*node);
 			} else if (accept("[")) {
 				Node* index = parseExpression();
 				expectAfterExpression("]");
-				node = ast_.create(NodeKind::Index, node->position, {}, { node, index });
+				node = setName(ast_.create(NodeKind::Index, node->position, {}, { node, index }), op);
 			} else if (accept(".")) {
-				node = ast_.create(NodeKind::Member, node->position, parseName().text, { node });
+				const LexToken& name = parseName();
+				node = setName(ast_.create(NodeKind::Member, node->position, name.text, { node }), name);
 			} else if (accept("++") || accept("--")) {
-				node = ast_.create(NodeKind::Postfix, node->position, op.text, { node });
+				node = setName(ast_.create(NodeKind::Postfix, node->position, op.text, { node }), op);
 			} else {
 				return node;
 			}
@@ -776,7 +796,7 @@ private:
 		switch (token.kind) {
 		case LexKind::Identifier:
 			take();
-			return ast_.create(NodeKind::Name, token.begin, token.text);
+			return setName(ast_.create(NodeKind::Name, token.begin, token.text), token);
 		case LexKind::Integer:
 			take();
 			return ast_.create(NodeKind::IntegerLiteral, token.begin, token.text);

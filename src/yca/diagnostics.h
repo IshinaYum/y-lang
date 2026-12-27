@@ -38,6 +38,63 @@ enum class ErrorCode : uint32_t {
 	NumberStartsWithDot = 0x0002000f,
 	StringSuffixMismatch = 0x00020010,
 	LoopBodyNotBlock = 0x00020011,
+
+	// 0x00030009（参照できる範囲の外）は、別の DLL を参照できるようになるまで発生しない
+	DuplicateEntrypoint = 0x00030001,
+	MissingEntrypoint = 0x00030002,
+	EntrypointParameter = 0x00030003,
+	EntrypointReturnType = 0x00030004,
+	DuplicateDefinition = 0x00030005,
+	TypeNotFound = 0x00030006,
+	NameNotFound = 0x00030007,
+	AmbiguousName = 0x00030008,
+	IntegerOutOfRange = 0x0003000a,
+	FloatOutOfRange = 0x0003000b,
+	AssignmentTypeMismatch = 0x0003000c,
+	ArgumentTypeMismatch = 0x0003000d,
+	ReturnTypeMismatch = 0x0003000e,
+	ArgumentCountMismatch = 0x0003000f,
+	NotFunction = 0x00030010,
+	MissingReturnValue = 0x00030011,
+	NoValue = 0x00030012,
+	ConstVariableModified = 0x00030013,
+	ConstParameterModified = 0x00030014,
+	NotAssignable = 0x00030015,
+	ConditionNotBool = 0x00030016,
+	JumpOutsideLoop = 0x00030017,
+	ArithmeticTypeMismatch = 0x00030018,
+	ComparisonTypeMismatch = 0x00030019,
+	EqualityTypeMismatch = 0x0003001a,
+	LogicalOperand = 0x0003001b,
+	BitOperand = 0x0003001c,
+	BitTypeMismatch = 0x0003001d,
+	ShiftAmountType = 0x0003001e,
+	ShiftAmountTooLarge = 0x0003001f,
+	CompoundAssignmentTypeMismatch = 0x00030020,
+	IfWithoutElse = 0x00030021,
+	IfValueMissing = 0x00030022,
+	IfTypeMismatch = 0x00030023,
+	IfExpressionWithoutValue = 0x00030024,
+	UnexpectedReturnValue = 0x00030025,
+	UsedBeforeDeclaration = 0x00030026,
+	DuplicateVariable = 0x00030027,
+	InvalidCast = 0x00030028,
+	ArithmeticOperand = 0x00030029,
+	IncrementOperand = 0x0003002a,
+	ComparisonOperand = 0x0003002b,
+	UniformIfExit = 0x0003002c,
+
+	IfTypeConverted = 0x00040001,
+};
+
+/// <summary>警告のコードかどうかを返す。</summary>
+constexpr bool isWarning(ErrorCode code)
+{
+	return static_cast<uint32_t>(code) >= 0x00040001;
+}
+
+/// <summary>入れ子が解析できる深さを超えた場合に投げる例外。yca の外には出さない。</summary>
+struct NestingTooDeepError {
 };
 
 /// <summary>ソース内の位置。</summary>
@@ -50,7 +107,7 @@ struct SourcePosition {
 	uint32_t column = 1;
 };
 
-/// <summary>1 つのソースで見つかったエラー 1 件。</summary>
+/// <summary>1 つのソースで見つかったエラーまたは警告 1 件。</summary>
 struct SourceError {
 	/// <summary>診断コード。</summary>
 	ErrorCode code;
@@ -60,7 +117,7 @@ struct SourceError {
 	std::string message;
 };
 
-/// <summary>1 つのソースで見つかったエラーの一覧。</summary>
+/// <summary>1 つのソースで見つかったエラーと警告の一覧。</summary>
 using SourceErrors = std::vector<SourceError>;
 
 } // namespace yca

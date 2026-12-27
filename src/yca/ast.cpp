@@ -103,6 +103,10 @@ void appendNode(std::string& out, const Node& node)
 		}
 	}
 	out += " (" + std::to_string(node.position.line) + "," + std::to_string(node.position.column) + ")";
+	if (node.type != ValueType::None) {
+		out += " : ";
+		out += typeName(node.type);
+	}
 }
 
 } // namespace
@@ -112,6 +116,7 @@ Node* Ast::create(NodeKind kind, const SourcePosition& position, std::string_vie
 	Node& node = nodes_.emplace_back();
 	node.kind = kind;
 	node.position = position;
+	node.namePosition = position;
 	node.text = text;
 	node.children = children;
 	return &node;

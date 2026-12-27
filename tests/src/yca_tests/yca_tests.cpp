@@ -1,5 +1,6 @@
 ﻿// yca_tests.cpp : yca の公開 API のテスト
 #include <algorithm>
+#include <cstddef>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -46,7 +47,31 @@ public:
 	}
 
 	/// <summary>診断を「ソース番号:コード(行,列)」を空白で区切った形にする。</summary>
-	std::string errors() const
+	/// <param name="maxCode">対象にするコードの最大値。</param>
+	std::string errors(uint32_t maxCode = UINT32_MAX) const
+	{
+		const yca::Diagnostic* items = nullptr;
+		uint32_t count = 0;
+		assertStatus(yca::Status::Ok, result_->getDiagnostics(&items, &count));
+		std::string text;
+		for (uint32_t i = 0; i < count; ++i) {
+			if (items[i].code > maxCode) continue;
+			char buffer[64];
+			sprintf_s(buffer, "%s%u:%x(%u,%u)", text.empty() ? "" : " ", items[i].sourceIndex, items[i].code, items[i].line, items[i].column);
+			text += buffer;
+			Assert::AreNotEqual(0u, items[i].messageLength);
+		}
+		return text;
+	}
+
+	/// <summary>字句エラーと構文エラーだけを、errors と同じ形にする。</summary>
+	std::string syntaxErrors() const
+	{
+		return errors(0x0002ffff);
+	}
+
+	/// <summary>最初のソースの診断を「コード@行」を空白で区切った形にする。</summary>
+	std::string codes() const
 	{
 		const yca::Diagnostic* items = nullptr;
 		uint32_t count = 0;
@@ -54,9 +79,8 @@ public:
 		std::string text;
 		for (uint32_t i = 0; i < count; ++i) {
 			char buffer[64];
-			sprintf_s(buffer, "%s%u:%x(%u,%u)", i == 0 ? "" : " ", items[i].sourceIndex, items[i].code, items[i].line, items[i].column);
+			sprintf_s(buffer, "%s%x@%u", i == 0 ? "" : " ", items[i].code, items[i].line);
 			text += buffer;
-			Assert::AreNotEqual(0u, items[i].messageLength);
 		}
 		return text;
 	}
@@ -112,10 +136,10 @@ std::string inFunction(std::string_view body)
 	return "package p; public func f() {\n" + std::string(body) + "\n}";
 }
 
-/// <summary>関数の本体を解析し、診断を比べる。</summary>
+/// <summary>関数の本体を解析し、字句エラーと構文エラーを比べる。</summary>
 void assertBody(std::string_view expected, std::string_view body)
 {
-	Assert::AreEqual(std::string(expected), Analysis({ inFunction(body) }).errors(), std::wstring(body.begin(), body.end()).c_str());
+	Assert::AreEqual(std::string(expected), Analysis({ inFunction(body) }).syntaxErrors(), std::wstring(body.begin(), body.end()).c_str());
 }
 
 /// <summary>ソース全体を解析し、診断を比べる。</summary>
@@ -124,11 +148,19 @@ void assertSource(std::string_view expected, std::string_view source)
 	Assert::AreEqual(std::string(expected), Analysis({ std::string(source) }).errors());
 }
 
+/// <summary>引数 n（int32）と k（const int32）を持つ関数の本体を解析し、診断を「コード@行」の形で比べる。本体は 2 行目から始まる。</summary>
+void assertSemantic(std::string_view expected, std::string_view body)
+{
+	const std::string source = "package p; public func nothing() { } public func take(a: int32) { } public func f(n: int32, k: const int32) {\n"
+		+ std::string(body) + "\n}";
+	Assert::AreEqual(std::string(expected), Analysis({ source }).codes(), std::wstring(body.begin(), body.end()).c_str());
+}
+
 /// <summary>構文木から位置と字下げを除き、本体の文だけを 1 行にする。</summary>
-std::string compactBody(std::string_view body, const yca::Options& options = {})
+std::string compactBody(std::string_view body, const yca::Options& options = {}, std::string_view errors = "")
 {
 	const Analysis analysis({ inFunction(body) }, options);
-	Assert::AreEqual(std::string(), analysis.errors());
+	Assert::AreEqual(std::string(errors), analysis.syntaxErrors());
 	const std::string dump = analysis.ast();
 
 	// 子ノードをかっこで囲んで、木の形が分かるようにする
@@ -227,10 +259,11 @@ public:
 		Assert::AreEqual(size_t{ 0 }, analysis.tokens().size());
 	}
 
-	/// <summary>意味解析が未実装の間は、完了した段階が構文解析であること。</summary>
+	/// <summary>完了した段階。</summary>
 	TEST_METHOD(CompletedStage)
 	{
-		Assert::IsTrue(Analysis({ "package p;" }).result().getCompletedStage() == yca::AnalysisStage::Syntax);
+		Assert::IsTrue(Analysis({ "package p;" }).result().getCompletedStage() == yca::AnalysisStage::Semantic);
+		Assert::IsTrue(Analysis({ "package p;", "" }).result().getCompletedStage() == yca::AnalysisStage::Syntax);
 	}
 
 	/// <summary>入れ子が深すぎる場合に、異常終了せずに失敗を返すこと。</summary>
@@ -242,9 +275,11 @@ public:
 		for (int i = 0; i < 5000; ++i) elseIf += "if (a) { } else ";
 		std::string blocks;
 		for (int i = 0; i < 5000; ++i) blocks += "loop {";
+		std::string calls = "a";
+		for (int i = 0; i < 5000; ++i) calls += "()";
 		std::string types = "var a: ";
 		for (int i = 0; i < 5000; ++i) types += "array<";
-		for (const std::string& body : { std::string(5000, '('), std::string(5000, '-') + "1", mixed, elseIf, blocks, types,
+		for (const std::string& body : { std::string(5000, '('), std::string(5000, '-') + "1", mixed, elseIf, blocks, calls, types,
 			"var a = " + elseIf }) {
 			const std::string source = inFunction(body);
 			const yca::Options options;
@@ -270,8 +305,9 @@ public:
 	/// <summary>長い式は、入れ子の深さの制限を受けないこと。</summary>
 	TEST_METHOD(LongExpression)
 	{
-		std::string body = "a";
+		std::string body = "var a = 1; a";
 		for (int i = 0; i < 5000; ++i) body += " + a";
+		body += ";";
 		const Analysis analysis({ inFunction(body) });
 		Assert::AreEqual(std::string(), analysis.errors());
 		Assert::IsFalse(analysis.ast().empty());
@@ -386,7 +422,7 @@ public:
 		const Analysis analysis({
 			"package a.b; using c;\n"
 			"public func foo(x: const int32, y: T) { const v = x + 1; var w = \"s\"; }" });
-		Assert::AreEqual(std::string(), analysis.errors());
+		Assert::AreEqual(std::string(), analysis.syntaxErrors());
 
 		const auto check = [&](std::string_view text, yca::TokenKind kind, uint32_t modifiers, size_t occurrence = 0) {
 			const yca::Token token = analysis.token(text, occurrence);
@@ -403,7 +439,7 @@ public:
 		check("T", yca::TokenKind::Identifier, 0);
 		check("v", yca::TokenKind::Variable, yca::TokenModifierDeclaration | yca::TokenModifierReadonly);
 		check("w", yca::TokenKind::Variable, yca::TokenModifierDeclaration);
-		check("x", yca::TokenKind::Identifier, 0, 1);
+		check("x", yca::TokenKind::Parameter, yca::TokenModifierReadonly, 1);
 		check("1", yca::TokenKind::Number, 0);
 		check("\"s\"", yca::TokenKind::String, 0);
 		check("+", yca::TokenKind::Operator, 0);
@@ -435,8 +471,10 @@ public:
 		assertExpression("Binary ||[Name a, Binary &&[Name b, Binary ==[Name c, Binary +[Name d, Binary *[Name e, Name f]]]]]",
 			"a || b && c == d + e * f");
 		assertExpression("Assignment =[Name a, Assignment +=[Name b, Integer 1]]", "a = b += 1");
-		assertExpression("Prefix -[Postfix ++[Index[Call[Member y[Name x], Integer 1], Integer 0]]]", "-x.y(1)[0]++");
-		assertExpression("Prefix $[Member p[Name o]]", "$o.p");
+		// [ ] と $ は規則が決まっていないため、エラーにするが、構文木は作る
+		Assert::AreEqual(std::string("Prefix -[Postfix ++[Index[Call[Member y[Name x], Integer 1], Integer 0]]]"),
+			compactBody("-x.y(1)[0]++", {}, "0:20002(2,8)"));
+		Assert::AreEqual(std::string("Prefix $[Member p[Name o]]"), compactBody("$o.p", {}, "0:20002(2,1)"));
 		assertExpression("Binary -[Binary -[Name a, Name b], Name c]", "a - b - c");
 		assertExpression("Binary ||[Name a, Binary ^^[Name b, Binary &&[Name c, Binary |[Name d, Binary ^[Name e, Binary &[Name f, "
 			"Binary !=[Name g, Binary <[Name h, Binary <<[Name i, Name j]]]]]]]]]",
@@ -501,23 +539,23 @@ public:
 			"  Import \"x.dll\" (3,1)\n"
 			"    ExternFunction public g as \"G\" (3,18)\n"
 			"      ParameterList (3,31)\n"
-			"        Parameter h (3,32)\n"
-			"          Type handle (3,35)\n"
+			"        Parameter h (3,32) : handle\n"
+			"          Type handle (3,35) : handle\n"
 			"            (none)\n"
-			"      Type int32 (3,44)\n"
+			"      Type int32 (3,44) : int32\n"
 			"        (none)\n"
 			"    ExternFunction internal i (3,58)\n"
 			"      ParameterList (3,73)\n"
 			"      (none)\n"
 			"  Function internal f (4,1)\n"
 			"    ParameterList (4,16)\n"
-			"      Parameter const a (4,17)\n"
-			"        Type int32 (4,26)\n"
+			"      Parameter const a (4,17) : int32\n"
+			"        Type int32 (4,26) : int32\n"
 			"          (none)\n"
-			"    Type int32 (4,34)\n"
+			"    Type int32 (4,34) : int32\n"
 			"      (none)\n"
 			"    Block (4,40)\n"
-			"      Name a (4,42)\n"), analysis.ast());
+			"      Name a (4,42) : int32\n"), analysis.ast());
 	}
 
 	/// <summary>ファイルの直下の誤り。</summary>
@@ -567,6 +605,293 @@ public:
 		const Analysis analysis({ "package p; public func f() { loop {\npublic func g() { }" });
 		Assert::AreEqual(std::string("0:20001(1,36)"), analysis.errors());
 		Assert::IsTrue(analysis.ast().find("Function public g") != std::string::npos);
+	}
+};
+
+/// <summary>意味解析のテスト。</summary>
+TEST_CLASS(SemanticTests)
+{
+public:
+	/// <summary>entrypoint の数と宣言。</summary>
+	TEST_METHOD(Entrypoint)
+	{
+		yca::Options options;
+		Assert::AreEqual(std::string(), Analysis({ "package p;" }, options).errors());
+		options.requireEntrypoint = 1;
+		Assert::AreEqual(std::string("0:30002(1,1)"), Analysis({ "package p;" }, options).errors());
+		Assert::AreEqual(std::string(), Analysis({ "package p;", "package q; public func entrypoint(): int { 0 }" }, options).errors());
+		options.intType = yca::IntType::Int64;
+		Assert::AreEqual(std::string("0:30004(1,38)"), Analysis({ "package p; public func entrypoint(): int { 0 }" }, options).errors());
+
+		// サイズに requireEntrypoint を含まない構造体では、既定値を使う
+		options = {};
+		options.requireEntrypoint = 1;
+		options.size = offsetof(yca::Options, requireEntrypoint);
+		Assert::AreEqual(std::string(), Analysis({ "package p;" }, options).errors());
+
+		const std::string entrypoint = "public func entrypoint(): int32 { 0 }";
+		Assert::AreEqual(std::string("1:30001(1,24)"), Analysis({ "package p; " + entrypoint, "package q; " + entrypoint }).errors());
+		assertSource("0:30001(1,61)", "package p; " + entrypoint + entrypoint);
+		assertSource("0:30004(1,24) 0:30003(1,35)", "package p; public func entrypoint(a: int32) { }");
+	}
+
+	/// <summary>複数のソースにまたがる定義の重複と参照。</summary>
+	TEST_METHOD(Packages)
+	{
+		const std::string a = "package a.b; public func f() { g(); } internal func g() { }";
+		Assert::AreEqual(std::string("1:30005(1,26)"), Analysis({ a, "package a.b; public func f() { }" }).errors());
+		// 後ろのソースの定義も参照できる
+		Assert::AreEqual(std::string(), Analysis({ "package a.b; public func h() { f(); }", a }).errors());
+		// 他のパッケージの定義は、using するか完全修飾名で書く
+		Assert::AreEqual(std::string("1:30007(1,30)"), Analysis({ a, "package c; public func h() { f(); }" }).errors());
+		Assert::AreEqual(std::string(), Analysis({ a, "package c; using a.b; public func h() { f(); }" }).errors());
+		Assert::AreEqual(std::string(), Analysis({ a, "package c; public func h() { a.b.f(); }" }).errors());
+		Assert::AreEqual(std::string("1:30008(3,1)"), Analysis({ a,
+			"package c; using a.b; using a.b; public func f() { }\npublic func h() {\nf(); a.b.f(); c.f(); }" }).errors());
+		// 存在しないパッケージの using はエラーにしない（扱いは未確定）
+		assertSource("", "package p; using none;");
+		assertSource("0:30005(1,54)", "package p; import \"x\" { public func f(); public func f(); }");
+	}
+
+	/// <summary>型の名前とエイリアス。</summary>
+	TEST_METHOD(Types)
+	{
+		assertSemantic("30006@2 30006@3", "var a: T = 1;\nvar b: int32<int32> = 1;");
+		assertSource("0:30006(1,29) 0:30006(1,33)", "package p; public func f(a: T): U { a }");
+
+		yca::Options options;
+		options.intType = yca::IntType::Int64;
+		options.charType = yca::CharType::Char8;
+		options.stringType = yca::StringType::String32;
+		// commandline.md の --int-type の例
+		Assert::AreEqual(std::string("0:3000c(5,16)"), Analysis({ inFunction(
+			"var a: int = 1; var b = 1; a = b;\nvar c: uint = 1u32;\nvar x: uint64 = c;\nvar d: int32 = 1;\nvar e: int32 = 1i32;\n"
+			"var s: string = \"a\"; var t: string32 = s; var u: char8 = cast<char>(1);") }, options).errors());
+	}
+
+	/// <summary>リテラルの型と範囲。</summary>
+	TEST_METHOD(Literals)
+	{
+		assertSemantic("", "var a: int32 = 2147483647; a = -2147483648; var b: int8 = -128i8; var c: uint64 = 18446744073709551615u64; var d = -0u8;");
+		assertSemantic("", "var a: float = 3.14f32; var b: double = 1e308; var c: double = 123.; var d = 1e-400; var e = 300f32;");
+		assertSemantic("", "var a: string16 = \"a\"; var b: string8 = \"a\"u8; var c: string32 = \"a\"u32; var d: bool = true;");
+		for (const char* literal : { "2147483648", "-2147483649", "256u8", "128i8", "-129i8", "-1u8", "18446744073709551616u64", "99999999999999999999" }) {
+			assertSemantic("3000a@2", std::string("var a = ") + literal + ";");
+		}
+		assertSemantic("3000b@2 3000b@3", "var a = 1e39f32;\nvar b = 1e309;");
+	}
+
+	/// <summary>暗黙変換の表のすべての組み合わせ。</summary>
+	TEST_METHOD(ImplicitConversions)
+	{
+		const std::vector<std::string> types = { "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float", "double",
+			"bool", "char8", "char16", "char32", "string8", "string16", "string32", "handle" };
+		const std::vector<std::pair<std::string, std::string>> table = {
+			{ "int64", " int8 int16 int32 uint8 uint16 uint32 " },
+			{ "int32", " int8 int16 uint8 uint16 " },
+			{ "int16", " int8 uint8 " },
+			{ "uint64", " uint8 uint16 uint32 " },
+			{ "uint32", " uint8 uint16 " },
+			{ "uint16", " uint8 " },
+			{ "double", " int8 int16 int32 uint8 uint16 uint32 float " },
+			{ "float", " int8 int16 uint8 uint16 " },
+		};
+		for (const std::string& to : types) {
+			for (const std::string& from : types) {
+				bool expected = from == to;
+				for (const auto& [target, sources] : table) {
+					if (target == to && sources.find(" " + from + " ") != std::string::npos) expected = true;
+				}
+				const std::string source = "package p; public func f(a: " + from + ") { var b: " + to + " = a; }";
+				Assert::AreEqual(expected, Analysis({ source }).errors().empty(), std::wstring(source.begin(), source.end()).c_str());
+			}
+		}
+	}
+
+	/// <summary>代入・引数・戻り値の型。</summary>
+	TEST_METHOD(ConversionErrors)
+	{
+		assertSemantic("3000c@2 3000c@3", "var b: int32 = 1i64;\nvar c: bool = 1;");
+		assertSemantic("3000d@3 3000f@4 3000f@5", "take(1i16);\ntake(1.5);\ntake();\ntake(1, 2);");
+		assertSource("", "package p; public func f(): int64 { 1 }");
+		assertSource("0:3000e(1,37)", "package p; public func f(): int32 { 1.5 }");
+		// syntax.md の returnSample3 と returnSample4
+		assertSource("0:3000e(3,20) 0:30011(4,13)",
+			"package p; public func f(a: int32): int64 {\nif (a < 0) return 0;\nif (a == 0) return 1.5;\nif (a == 1) return;\n1 }");
+		assertSemantic("30025@2 30012@3", "if (n < 0) return 0;\nreturn nothing();");
+		assertSemantic("30025@2", "n + 1");
+		assertSemantic("", "nothing()");
+	}
+
+	/// <summary>cast の表。</summary>
+	TEST_METHOD(Casts)
+	{
+		assertSemantic("", "var a: handle = cast<handle>(-1); var b: uint8 = cast<uint8>(258); var c: int32 = cast<int32>(2.9);"
+			"var d: char16 = cast<char16>(65); var e: int32 = cast<int32>(d); var f: char8 = cast<char8>(d); var g: int8 = cast<int8>(a);"
+			"var h: float = cast<float>(1.1); var i: bool = cast<bool>(true); var j: string16 = cast<string>(\"a\");");
+		for (const char* expression : { "cast<int32>(\"123\")", "cast<int32>(true)", "cast<bool>(1)", "cast<string16>(\"a\"u8)", "cast<char8>(1.0)",
+			"cast<handle>(1.0)", "cast<double>(cast<handle>(0))", "cast<float>(cast<char8>(0))", "cast<handle>(cast<char8>(0))" }) {
+			assertSemantic("30028@2", std::string(expression) + ";");
+		}
+	}
+
+	/// <summary>名前の検索と、値にならない名前。</summary>
+	TEST_METHOD(Names)
+	{
+		assertSemantic("30007@2 30007@3 30007@4 30007@5", "none;\nnone();\nnone.x();\nn.x;");
+		assertSemantic("30010@2 30010@3 30012@4 30007@5", "n();\n1();\nvar a = nothing();\nvar b = take;");
+	}
+
+	/// <summary>変数の有効範囲（syntax.md の scopeSample）。</summary>
+	TEST_METHOD(Scopes)
+	{
+		assertSemantic("30026@2 30026@4 30007@9 30007@13",
+			"x = 1;\nvar x: int32 = 0;\nvar y: int32 = y + 1;\nif (n > 0) {\nvar z: int32 = x;\n}\n\nx = z;\n"
+			"for (var i: int32 = 0; i < n; ++i) {\nx += i;\n}\nx = i;");
+		assertSemantic("30027@3 30027@4 30027@6", "var a = 0;\nvar a = 1;\nvar n = 2;\nif (n > 0) {\nvar a = 3;\nvar b = 4;\n} else {\nvar b = 5;\n}");
+		assertSource("0:30027(1,36)", "package p; public func f(a: int32, a: int32) { }");
+		// 内側の変数の有効範囲が終わった後なら、同じ名前を宣言できる
+		assertSemantic("", "if (n > 0) { var a = 1; }\nvar a = 2;");
+	}
+
+	/// <summary>変更できないものの変更。</summary>
+	TEST_METHOD(Constants)
+	{
+		assertSemantic("30013@3 30013@4 30014@5 30015@6 30015@7 30015@8", "const a = 1;\na = 2;\n++a;\nk += 1;\n1 = n;\n(n + 1)++;\ntake = 1;");
+		assertSemantic("", "n = 1; (n) = 2; n++; --n;");
+	}
+
+	/// <summary>算術演算子と比較演算子。</summary>
+	TEST_METHOD(ArithmeticOperators)
+	{
+		assertSemantic("", "var a: int64 = 1 + 1i64; var b: double = 1 / 2.0; var c: bool = 1i8 < 2i16; var d = -n; var e = +1.5;");
+		assertSemantic("30018@2 30018@3 30018@4", "1i64 + 1u64;\n1i8 * 1u8;\n1 + 1f32;");
+		assertSemantic("30029@2 30029@3 30029@4", "true + 1;\n\"a\" + \"b\";\n-true;");
+		assertSemantic("30019@2 3002b@3", "1i64 < 1u64;\ntrue < false;");
+		assertSemantic("3001a@2 3001a@3", "1 == 1i64;\n1 != true;");
+		assertSemantic("", "\"a\" == \"b\"; true != false;");
+		assertSemantic("3002a@3 3002a@4", "var d = 1.0;\nd++;\n--d;");
+		// エラーは 1 件だけで、外側の演算には広がらない
+		assertSemantic("30029@2", "var a: string = (true + 1) * 2 - 3;");
+	}
+
+	/// <summary>論理演算子と bit 演算子。</summary>
+	TEST_METHOD(LogicalAndBitOperators)
+	{
+		assertSemantic("", "true && false || true ^^ !false; 1 & 2 | 3 ^ ~4;");
+		assertSemantic("3001b@2 3001b@3", "1 && true;\n!1;");
+		assertSemantic("3001c@2 3001c@3 3001c@4 3001d@5", "true & false;\n~1.0;\ntrue << 1u8;\n1 & 1i64;");
+		// operators.md のシフトの例
+		assertSemantic("3001e@3 3001f@5", "n << 3u8;\nn << 3;\nn << 32u8;\nn << 33u8;");
+	}
+
+	/// <summary>複合代入。</summary>
+	TEST_METHOD(CompoundAssignments)
+	{
+		assertSemantic("30020@4 30018@6 30029@7", "var l = 1i64;\nl += n;\nn += l;\nvar u = 1u8;\nu -= 1i8;\nn *= true;");
+		assertSemantic("3001b@2 3001c@4 3001d@5", "n &&= true;\nvar b = true; b ||= false;\nb &= true;\nn |= 1i64;");
+	}
+
+	/// <summary>条件式と、繰り返しの外の break・continue。</summary>
+	TEST_METHOD(ConditionsAndJumps)
+	{
+		assertSemantic("30016@2 30016@3 30016@4 30016@5", "if (1) { }\nwhile (1) { }\nloop { } while (1);\nfor (; 1; ) { }");
+		assertSemantic("30017@2 30017@3", "break;\nif (n > 0) continue;");
+	}
+
+	/// <summary>if の値（syntax.md の 4.2 と 5.1）。</summary>
+	TEST_METHOD(IfValues)
+	{
+		const std::string head = "package p; public func f(a: int32, b: int64, c: bool): int32 {\n";
+		assertSource("0:40001(2,1)", "package p; public func f(a: int32, b: int64): int64 {\nif (a > b) a else b }");
+		assertSource("0:30023(2,1)", head + "if (c) a else c }");
+		assertSource("0:30022(2,15)", head + "if (c) a else a; }");
+		assertSource("0:30021(2,1)", head + "if (c) a }");
+		assertSource("", head + "if (a < 0) { return 0; } else { a } }");
+		assertSource("", head + "var s = 0; loop { s += if (a == 3) { continue; } else { a }; } }");
+		assertSource("0:30022(2,19)", head + "if (a > 0) 1 else if (a == 0) { return 0; } else { return -1; } }");
+		assertSemantic("30024@2 30012@3", "var z = if (n > 0) { nothing(); } else { nothing(); };\nvar y = 1 + nothing();");
+	}
+
+	/// <summary>すべての分岐が同じ文で終わる if。</summary>
+	TEST_METHOD(UniformIfExits)
+	{
+		assertSemantic("3002c@3", "loop {\nif (n > 1) { nothing(); break; } else if (n == 1) { break; } else break;\n}");
+		assertSemantic("", "loop { if (n > 1) break; else continue; }");
+		assertSemantic("", "loop { if (n > 1) break; else if (n > 2) continue; else break; }");
+		assertSource("0:3002c(2,1)", "package p; public func f(a: int32): int32 {\nif (a > 0) return a; else return 1; }");
+	}
+
+	/// <summary>末尾の値を省略できる場合（syntax.md の 5.6）。</summary>
+	TEST_METHOD(MissingReturnValues)
+	{
+		const std::string head = "package p; public func f(a: int32): int32 {\n";
+		assertSource("0:30011(2,1)", head + "}");
+		assertSource("", head + "return 0; }");
+		assertSource("", head + "loop { if (a > 1) return a; while (a > 3) { break; } loop { break; } } }");
+		assertSource("0:30011(2,1)", head + "loop { if (a > 1) break; }\n}");
+		assertSource("0:30011(2,1)", head + "while (true) { return 0; }\n}");
+		assertSource("0:30011(2,1)", head + "loop { return 0; } while (true);\n}");
+		assertSource("0:30011(2,1)", head + "if (a > 0) { return 0; }\n}");
+	}
+
+	/// <summary>警告は、エラーと区別して報告すること。</summary>
+	TEST_METHOD(WarningSeverity)
+	{
+		const Analysis analysis({ inFunction("var a = if (true) 1 else 1i64;") });
+		const yca::Diagnostic* items = nullptr;
+		uint32_t count = 0;
+		assertStatus(yca::Status::Ok, analysis.result().getDiagnostics(&items, &count));
+		Assert::AreEqual(1u, count);
+		Assert::IsTrue(items[0].severity == yca::Severity::Warning);
+		Assert::IsTrue(analysis.result().getCompletedStage() == yca::AnalysisStage::Semantic);
+	}
+
+	/// <summary>式の型を構文木に書き込むこと。</summary>
+	TEST_METHOD(TypedAst)
+	{
+		const std::string dump = Analysis({ inFunction("var a = 1 + 2 * 3i64;") }).ast();
+		Assert::IsTrue(dump.find("Variable a (2,1) : int64") != std::string::npos);
+		Assert::IsTrue(dump.find("Binary + (2,9) : int64") != std::string::npos);
+		Assert::IsTrue(dump.find("Integer 1 (2,9) : int32") != std::string::npos);
+	}
+
+	/// <summary>使用箇所のトークンの種類。</summary>
+	TEST_METHOD(UsageTokens)
+	{
+		const Analysis analysis({ "package p.q; public func f(a: const int32) { const b = a; p.q.f(b); none; }" });
+		const auto check = [&](std::string_view text, size_t occurrence, yca::TokenKind kind, uint32_t modifiers) {
+			const yca::Token token = analysis.token(text, occurrence);
+			Assert::AreEqual(static_cast<uint32_t>(kind), static_cast<uint32_t>(token.kind), std::wstring(text.begin(), text.end()).c_str());
+			Assert::AreEqual(modifiers, token.modifiers);
+		};
+		check("a", 1, yca::TokenKind::Parameter, yca::TokenModifierReadonly);
+		check("b", 1, yca::TokenKind::Variable, yca::TokenModifierReadonly);
+		check("p", 1, yca::TokenKind::Package, 0);
+		check("q", 1, yca::TokenKind::Package, 0);
+		check("f", 1, yca::TokenKind::Function, 0);
+		check("none", 0, yca::TokenKind::Identifier, 0);
+	}
+
+	/// <summary>continueOnSyntaxError は、診断を変えずに使用箇所の分類だけを続けること。</summary>
+	TEST_METHOD(ContinueOnSyntaxError)
+	{
+		const std::vector<std::string> sources = { "package p; public func f(a: int32) { a; none; a = ; f(a); }", "package p; public func g() { 1 = true; }" };
+		yca::Options options;
+		const Analysis disabled(sources, options);
+		options.continueOnSyntaxError = 1;
+		const Analysis enabled(sources, options);
+		Assert::AreEqual(std::string("0:20005(1,51)"), disabled.errors());
+		Assert::AreEqual(disabled.errors(), enabled.errors());
+		Assert::IsTrue(disabled.token("a", 1).kind == yca::TokenKind::Identifier);
+		Assert::IsTrue(enabled.token("a", 1).kind == yca::TokenKind::Parameter);
+		Assert::IsTrue(enabled.token("f", 1).kind == yca::TokenKind::Function);
+		Assert::IsTrue(enabled.token("none").kind == yca::TokenKind::Identifier);
+		Assert::IsTrue(enabled.result().getCompletedStage() == yca::AnalysisStage::Syntax);
+
+		// UTF-8 として正しくないソースがある場合は行わない
+		const Analysis invalid({ sources[0], "\xFF" }, options);
+		Assert::IsTrue(invalid.token("a", 1).kind == yca::TokenKind::Identifier);
 	}
 };
 

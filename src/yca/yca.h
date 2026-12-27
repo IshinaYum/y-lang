@@ -65,8 +65,10 @@ struct Options {
 	StringType stringType = StringType::String16;
 	/// <summary>文字列リテラルに含める改行。</summary>
 	StringNewline stringNewline = StringNewline::Lf;
-	/// <summary>0 以外の場合、字句エラーや構文エラーがあっても意味解析を続ける（意味解析の実装までは効果がない）。</summary>
+	/// <summary>0 以外の場合、字句エラーや構文エラーがあっても意味解析を続ける。意味エラーは報告しない。</summary>
 	uint32_t continueOnSyntaxError = 0;
+	/// <summary>0 以外の場合、entrypoint 関数がないことをエラーにする（--target=exe）。</summary>
+	uint32_t requireEntrypoint = 0;
 };
 
 /// <summary>診断の種類。</summary>
@@ -139,7 +141,7 @@ struct Token {
 /// <summary>解析がどこまで終わったか。</summary>
 enum class AnalysisStage : uint32_t {
 	Syntax = 0,   // 構文解析まで
-	Semantic = 1, // 意味解析まで
+	Semantic = 1, // 意味解析まで（字句エラーと構文エラーがない場合だけ）
 };
 
 /// <summary>解析結果。IAnalyzer が所有し、IAnalyzer::release() まで有効。</summary>

@@ -3,12 +3,15 @@
 #include "yca.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <optional>
 
 #include "lexer.h"
 #include "parser.h"
+#include "semantic.h"
 
 namespace yca {
 namespace {
@@ -34,7 +37,7 @@ struct Source {
 	std::string name;
 	/// <summary>内容。</summary>
 	std::string text;
-	/// <summary>エラー。</summary>
+	/// <summary>エラーと警告。</summary>
 	SourceErrors errors;
 	/// <summary>公開するトークン。</summary>
 	std::vector<Token> tokens;
@@ -52,15 +55,16 @@ public:
 	{
 	}
 
-	/// <summary>ソースごとのエラーから、公開する診断の一覧を作る。</summary>
-	void collectDiagnostics()
+	/// <summary>解析の後で、ソースごとのエラーと警告から、公開する診断の一覧を作る。</summary>
+	void complete(AnalysisStage stage)
 	{
+		stage_ = stage;
 		for (size_t i = 0; i < sources_.size(); ++i) {
 			for (const SourceError& error : sources_[i].errors) {
 				diagnostics_.push_back({
 					static_cast<uint32_t>(i),
 					static_cast<uint32_t>(error.code),
-					Severity::Error,
+					isWarning(error.code) ? Severity::Warning : Severity::Error,
 					error.position.line,
 					error.position.column,
 					static_cast<uint32_t>(error.message.size()),
@@ -104,13 +108,13 @@ public:
 	/// <summary>IResult::getCompletedStage の実装。</summary>
 	AnalysisStage getCompletedStage() const noexcept override
 	{
-		// 意味解析は未実装
-		return AnalysisStage::Syntax;
+		return stage_;
 	}
 
 private:
 	const std::vector<Source>& sources_;
 	std::vector<Diagnostic> diagnostics_;
+	AnalysisStage stage_ = AnalysisStage::Syntax;
 };
 
 /// <summary>IAnalyzer の実装。</summary>
@@ -152,7 +156,7 @@ public:
 			for (Source& source : sources_) {
 				analyzeSource(source);
 			}
-			result_.collectDiagnostics();
+			result_.complete(analyzeAllSemantics());
 			*result = &result_;
 			return Status::Ok;
 		});
@@ -166,9 +170,41 @@ private:
 		LexResult tokens = tokenize(source.text, options_.stringNewline, source.errors);
 		source.ast = parse(tokens, source.errors);
 		source.tokens = std::move(tokens.publicTokens);
-		std::stable_sort(source.errors.begin(), source.errors.end(), [](const SourceError& left, const SourceError& right) {
+		sortErrors(source.errors);
+	}
+
+	/// <summary>エラーと警告を位置の順に並べる。</summary>
+	static void sortErrors(SourceErrors& errors)
+	{
+		std::stable_sort(errors.begin(), errors.end(), [](const SourceError& left, const SourceError& right) {
 			return left.position.offset < right.position.offset;
 		});
+	}
+
+	/// <summary>必要な場合に、コンパイル単位全体の意味解析を行う。</summary>
+	/// <returns>解析が終わった段階。</returns>
+	AnalysisStage analyzeAllSemantics()
+	{
+		// UTF-8 として正しくないソースは、構文木が無い
+		if (std::any_of(sources_.begin(), sources_.end(), [](const Source& source) { return !source.ast.root; })) {
+			return AnalysisStage::Syntax;
+		}
+		const bool hasErrors = std::any_of(sources_.begin(), sources_.end(), [](const Source& source) { return !source.errors.empty(); });
+		if (hasErrors && options_.continueOnSyntaxError == 0) return AnalysisStage::Syntax;
+
+		// 誤った構文木から出た意味エラーは信頼できないので、別の場所に記録して捨てる
+		std::vector<SourceErrors> discarded(sources_.size());
+		std::vector<SemanticSource> targets;
+		for (size_t i = 0; i < sources_.size(); ++i) {
+			Source& source = sources_[i];
+			targets.push_back({ source.ast, source.tokens, hasErrors ? discarded[i] : source.errors });
+		}
+		analyzeSemantics(targets, options_);
+		if (hasErrors) return AnalysisStage::Syntax;
+		for (Source& source : sources_) {
+			sortErrors(source.errors);
+		}
+		return AnalysisStage::Semantic;
 	}
 
 	Options options_;
@@ -194,9 +230,14 @@ yca::Status ycaCreateAnalyzer(uint32_t apiVersion, const yca::Options* options, 
 	if (!analyzer) return yca::Status::InvalidArgument;
 	*analyzer = nullptr;
 	if (apiVersion != YCA_API_VERSION) return yca::Status::UnsupportedVersion;
-	if (!options || options->size < sizeof(yca::Options) || !yca::isValid(*options)) return yca::Status::InvalidArgument;
+	// requireEntrypoint が無い構造体を渡された場合は、既定値を使う
+	if (!options || options->size < offsetof(yca::Options, requireEntrypoint)) return yca::Status::InvalidArgument;
+	yca::Options copied;
+	std::memcpy(&copied, options, options->size < sizeof(copied) ? options->size : sizeof(copied));
+	copied.size = sizeof(copied);
+	if (!yca::isValid(copied)) return yca::Status::InvalidArgument;
 	return yca::guarded([&] {
-		*analyzer = new yca::Analyzer(*options);
+		*analyzer = new yca::Analyzer(copied);
 		return yca::Status::Ok;
 	});
 }

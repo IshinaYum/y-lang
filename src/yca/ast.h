@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "diagnostics.h"
+#include "types.h"
 
 namespace yca {
 
@@ -66,6 +67,10 @@ struct Node {
 	NodeKind kind = NodeKind::Error;
 	/// <summary>開始位置。</summary>
 	SourcePosition position;
+	/// <summary>名前または演算子の位置。Block の場合は、閉じかっこの位置。</summary>
+	SourcePosition namePosition;
+	/// <summary>公開するトークンの一覧での、名前の番号。名前が無い場合は UINT32_MAX。</summary>
+	uint32_t nameToken = UINT32_MAX;
 	/// <summary>名前・演算子・リテラルなど。意味は NodeKind を参照。</summary>
 	std::string text;
 	/// <summary>追加の文字列。意味は NodeKind を参照。</summary>
@@ -74,6 +79,8 @@ struct Node {
 	Access access = Access::None;
 	/// <summary>const の変数または引数かどうか。</summary>
 	bool isConst = false;
+	/// <summary>意味解析で決めた型。型の無いノードと、意味解析をしていない場合は None。</summary>
+	ValueType type = ValueType::None;
 	/// <summary>子ノード。</summary>
 	std::vector<Node*> children;
 };

@@ -93,6 +93,8 @@
     <ClInclude Include="diagnostics.h" />
     <ClInclude Include="lexer.h" />
     <ClInclude Include="parser.h" />
+    <ClInclude Include="semantic.h" />
+    <ClInclude Include="types.h" />
     <ClInclude Include="yca.h" />
     <ClInclude Include="pch.h" />
   </ItemGroup>
@@ -102,6 +104,8 @@
     <ClCompile Include="ast.cpp" />
     <ClCompile Include="lexer.cpp" />
     <ClCompile Include="parser.cpp" />
+    <ClCompile Include="semantic.cpp" />
+    <ClCompile Include="types.cpp" />
     <ClCompile Include="pch.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Create</PrecompiledHeader>
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Create</PrecompiledHeader>
