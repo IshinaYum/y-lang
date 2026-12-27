@@ -84,12 +84,47 @@ MessageBox(cast<handle>(0), "メッセージ", "AAAA", 0u32);
 
 引数はコンマで区切ります。
 
+### 4.2 `if` 式
+
+```ebnf
+if_expression = "if" "(" expression ")" if_value "else" if_value ;
+if_value      = block | expression ;
+```
+
+`if` は、変数の初期値・引数・演算子の対象など、式を書ける場所に書けます。
+
+```y
+var m = if (a > b) a else b;
+addInt(if (a > b) a else b, 1);
+
+var sign = if (a > 0) {
+    1
+} else if (a == 0) {
+    0
+} else {
+    -1
+};
+```
+
+- 値の規則は「5.1 `if` 文」の「`if` の値」と同じです。値を返さない `if` を式の中に書いた場合はコンパイルエラーです。
+- 式の中の `if` では、`{ }` を省略した部分に書けるのは式だけです。最後のセミコロンは、`if` ではなく全体の文の終わりを表します。
+- `{ }` を省略した `else` の式は、できるだけ長く続くものとして扱います。`if` の値に続けて演算する場合は、`if` 全体をかっこで囲みます。
+- 文の先頭にある `if` は、`if` 式ではなく `if` 文（「5.1 `if` 文」）として扱います。
+
+```y
+var x = if (a > b) a else b + 1;    // if (a > b) a else (b + 1)
+var y = (if (a > b) a else b) + 1;  // if の値に 1 を足す
+var z = if (a > b) { foo(); } else { bar(); };  // エラー：if が値を返さない
+```
+
 ## 5. 制御文
 
 ### 5.1 `if` 文
 
 ```ebnf
-if_statement = "if" "(" expression ")" block [ "else" ( if_statement | block ) ] ;
+if_statement = "if" "(" expression ")" if_body [ "else" if_body ] ;
+if_body      = block | statement | expression ;
+statement    = ? 1 つの文（「; で終わる文」または「制御文」） ? ;
 ```
 
 ```y
@@ -98,9 +133,53 @@ if (a > b) {
 } else {
     b
 }
+
+// ブロックの代わりに、文を 1 つだけ書いた形
+if (i >= a) break;
+
+if (a > b) k = a;
+else if (a == b) k = 0;
+else k = b;
 ```
 
-条件式の実行結果が真の場合は `if` のブロックを、偽の場合は省略可能な `else` のブロックまたは文を実行します。
+```y
+// ブロックの代わりに、値になる式を書いた形
+public func max(a: int32, b: int32): int32 {
+    if (a > b) a else b
+}
+```
+
+- 条件式の実行結果が真の場合は `if` のブロック・文・式を、偽の場合は省略可能な `else` のブロック・文・式を実行します。
+- 文または式が 1 つだけの場合は、`if` と `else` の `{ }` を省略できます。
+- `{ }` を省略した場合も、`if` は値を返します。ブロックの末尾と同じく、セミコロンを付けずに書いた式の値が `if` の値になります。セミコロンを付けた場合は文になり、値を返しません。
+- `else` は、対応する `else` がまだない、最も近い `if` に対応します。
+
+#### `if` の値
+
+`if` が値を返す場合は、次の規則に従います。`{ }` の有無による違いはありません。
+
+- `else` が必要です。`else` がない場合はコンパイルエラーです。
+- `if` と `else` の両方が値を返さなければなりません。一方だけが値を返す場合はコンパイルエラーです。
+- `if` と `else` の値の型が異なる場合は、算術演算子と同じ規則で型を揃え、警告を出します（`operators.md` の「算術演算子」参照）。揃えられない場合はコンパイルエラーです。
+- `else if` を続けた場合は、後ろの `if` から順にこの規則を適用します。
+
+```y
+public func sample1(a: int32, b: int64): int64 {
+    if (a > b) a else b         // 警告：a を int64 に変換して揃える
+}
+
+public func sample2(a: int32, b: bool): int32 {
+    if (b) a else b             // エラー：int32 と bool は揃えられない
+}
+
+public func sample3(a: int32, b: int32): int32 {
+    if (a > b) a else b;        // エラー：if だけが値を返している（b; は文）
+}
+
+public func sample4(a: int32, b: int32): int32 {
+    if (a > b) a                // エラー：else がない
+}
+```
 
 ### 5.2 `while` 文
 
@@ -120,6 +199,8 @@ while (i < a) {
 ```
 
 `loop while` は条件式が真である間、ブロックを繰り返します。先頭の `loop` は省略でき、省略した場合も動作は同じです。
+
+ループの本体の `{ }` は、文が 1 つだけの場合も省略できません（コンパイルエラー）。
 
 ### 5.3 `loop` 文
 
@@ -142,6 +223,8 @@ loop {
 
 `while` をブロックの後に置いた形式では、ブロックを実行した後に条件式を評価し、真である間繰り返します。
 
+ループの本体の `{ }` は、文が 1 つだけの場合も省略できません（コンパイルエラー）。
+
 ### 5.4 `for` 文
 
 ```ebnf
@@ -157,6 +240,8 @@ for (var i: int32 = arg01; i < arg02; i += 3) {
 ```
 
 `for` 文は、初期化、繰り返し条件、更新式の順に記述します。各部はセミコロンで区切ります。
+
+ループの本体の `{ }` は、文が 1 つだけの場合も省略できません（コンパイルエラー）。
 
 ### 5.5 `continue` と `break`
 
