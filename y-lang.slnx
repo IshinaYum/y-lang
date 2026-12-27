@@ -1,0 +1,9 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+  </Configurations>
+  <Project Path="src/yc/yc.vcxproj" Id="65b52581-ad9b-4081-8a64-203fa570b2ff" />
+  <Project Path="src/yca/yca.vcxproj" Id="5cda58f9-3faf-41da-b674-ab1a9d090b29" />
+  <Project Path="tests/src/yc_tests/yc_tests.vcxproj" Id="e1408138-8e5a-4d90-a977-54c9cc6f9b9b" />
+  <Project Path="tests/src/yca_tests/yca_tests.vcxproj" Id="7ba7fe37-52fc-48d2-ae72-b0c52af842cd" />
+</Solution>

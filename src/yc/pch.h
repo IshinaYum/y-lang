@@ -1,0 +1,11 @@
+#pragma once
+#include <exception>
+#include <filesystem>
+#include <iostream>
+#include <string_view>
+#include <string>
+#include <memory>
+#include <vector>
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
