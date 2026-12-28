@@ -70,7 +70,7 @@ public class MyWindow {
     // メソッド
     private method registerClass(hInstance: handle) {
         const wce: WNDCLASSEXW = {
-            cbSize = sizeof(WNDCLASSEXW),
+            cbSize = cast<uint32>(sizeof(WNDCLASSEXW)),
             lpfnWndProc = cast<handle>(addressof(WndProc)),   // addressofは関数のアドレスを取得する
             hInstance = hInstance,
         };
