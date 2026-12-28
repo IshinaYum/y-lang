@@ -68,8 +68,8 @@ public:
 		const yc::CommandLine exe = yc::parseCommandLine({ L"--src-dir=x", L"-o", L"out\\a b.exe", L"--obj-dir=tmp", L"--subsystem=windows", L"-O2" });
 		Assert::IsTrue(exe.output == L"out\\a b.exe" && exe.objectDirectory == L"tmp");
 		Assert::IsTrue(exe.subsystem == yc::Subsystem::Windows && exe.optimize);
-		const yc::CommandLine dll = yc::parseCommandLine({ L"a.y", L"--target=dll", L"-O0" });
-		Assert::IsTrue(dll.target == yc::Target::Dll && !dll.optimize);
+		const yc::CommandLine dll = yc::parseCommandLine({ L"a.y", L"--target=dll", L"-O0", L"-g" });
+		Assert::IsTrue(dll.target == yc::Target::Dll && !dll.optimize && dll.debug && !exe.debug);
 		// --check の場合は出力しないので、-o を省略できる
 		Assert::IsTrue(yc::parseCommandLine({ L"--src-dir=x", L"--check" }).checkOnly);
 	}
@@ -115,7 +115,7 @@ public:
 			{ L"a.y", L"-O0", L"-O2" },
 			{ L"a.y", L"-O2", L"-O2" },
 			{ L"a.y", L"-r", L"b.dll" },
-			{ L"a.y", L"-g" },
+			{ L"a.y", L"-g", L"-g" },
 			{ L"a.y", L"--warn=all" },
 		};
 		for (const auto& arguments : cases) {

@@ -1,0 +1,375 @@
+﻿// debug_tests.cpp : デバッグ情報のテスト
+#include "pch.h"
+
+#include <cstring>
+#include <map>
+#include <set>
+
+#include <dbghelp.h>
+
+#include <CppUnitTest.h>
+
+#include "test_support.h"
+
+#pragma comment(lib, "dbghelp.lib")
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+namespace yc_tests {
+namespace {
+
+// PDB で RSP を表す番号（cvconst.h の CV_AMD64_RSP）
+constexpr ULONG rspRegister = 335;
+
+// 7 行目の除算で異常終了する。ソースの行番号をテストで使う
+constexpr std::string_view trapProgram =
+	"package t;\n"
+	"internal func divide(a: int32, b: int32, text: string8): int32 {\n"
+	"	var big: int64 = 5000000000i64;\n"
+	"	if (a > 0) {\n"
+	"		var inner: double = 2.5;\n"
+	"		big += a;\n"
+	"		return a\n"
+	"			/ b;\n"
+	"	} else {\n"
+	"		var other = 1;\n"
+	"	}\n"
+	"	0\n"
+	"}\n"
+	"public func entrypoint(): int32 {\n"
+	"	var unused: handle = cast<handle>(1);\n"
+	"	const result =\n"
+	"		divide(7, 0, \"hi\"u8);\n"
+	"	result\n"
+	"}\n";
+
+/// <summary>コンパイルし、成功することを確認する。</summary>
+void compile(const std::wstring& arguments, const TemporaryDirectory& directory)
+{
+	const ProcessResult result = runCompiler(arguments, directory);
+	Assert::AreEqual(std::string(), result.error);
+	Assert::AreEqual(0, result.exitCode);
+}
+
+/// <summary>DbgHelp で読み込んだ PDB。</summary>
+class Symbols {
+public:
+	/// <summary>EXE または DLL と、その PDB を読み込む。</summary>
+	/// <param name="process">プロセスのハンドル。実行していない場合は、他と重ならない値。</param>
+	/// <param name="image">EXE または DLL のパス。</param>
+	/// <param name="base">読み込まれたアドレス。</param>
+	Symbols(HANDLE process, const std::filesystem::path& image, DWORD64 base) : process_(process), base_(base)
+	{
+		SymSetOptions(SYMOPT_LOAD_LINES);
+		Assert::IsTrue(SymInitializeW(process_, image.parent_path().c_str(), FALSE));
+		Assert::AreEqual(base, SymLoadModuleExW(process_, nullptr, image.c_str(), nullptr, base, 0, nullptr, 0));
+	}
+
+	/// <summary>解放する。</summary>
+	~Symbols()
+	{
+		SymCleanup(process_);
+	}
+
+	Symbols(const Symbols&) = delete;
+	Symbols& operator=(const Symbols&) = delete;
+
+	/// <summary>PDB の情報を返す。</summary>
+	IMAGEHLP_MODULEW64 module() const
+	{
+		IMAGEHLP_MODULEW64 result{};
+		result.SizeOfStruct = sizeof(result);
+		Assert::IsTrue(SymGetModuleInfoW64(process_, base_, &result));
+		return result;
+	}
+
+	/// <summary>命令のある行を、「ファイル名:行」の形で返す。</summary>
+	std::set<std::wstring> lines() const
+	{
+		std::set<std::wstring> result;
+		SymEnumLinesW(process_, base_, nullptr, nullptr, [](PSRCCODEINFOW line, PVOID context) -> BOOL {
+			static_cast<std::set<std::wstring>*>(context)->insert(
+				std::filesystem::path(line->FileName).filename().wstring() + L":" + std::to_wstring(line->LineNumber));
+			return TRUE;
+		}, &result);
+		return result;
+	}
+
+	/// <summary>アドレスを含む関数の名前を返す。</summary>
+	std::wstring functionAt(DWORD64 address) const
+	{
+		SYMBOL_INFO_PACKAGEW symbol{};
+		symbol.si.SizeOfStruct = sizeof(symbol.si);
+		symbol.si.MaxNameLen = MAX_SYM_NAME;
+		return SymFromAddrW(process_, address, nullptr, &symbol.si) ? symbol.si.Name : L"";
+	}
+
+	/// <summary>アドレスの行を返す。</summary>
+	DWORD lineAt(DWORD64 address) const
+	{
+		IMAGEHLP_LINEW64 line{};
+		line.SizeOfStruct = sizeof(line);
+		DWORD displacement = 0;
+		return SymGetLineFromAddrW64(process_, address, &displacement, &line) ? line.LineNumber : 0;
+	}
+
+	/// <summary>命令の位置で有効な変数と引数の、名前と情報を返す。</summary>
+	std::map<std::wstring, SYMBOL_INFOW> variablesAt(DWORD64 address) const
+	{
+		IMAGEHLP_STACK_FRAME frame{};
+		frame.InstructionOffset = address;
+		SymSetContext(process_, &frame, nullptr);
+		std::map<std::wstring, SYMBOL_INFOW> result;
+		SymEnumSymbolsW(process_, 0, L"*", [](PSYMBOL_INFOW symbol, ULONG, PVOID context) -> BOOL {
+			static_cast<std::map<std::wstring, SYMBOL_INFOW>*>(context)->emplace(symbol->Name, *symbol);
+			return TRUE;
+		}, &result);
+		return result;
+	}
+
+	/// <summary>ソースのファイルのハッシュ値の、種類と長さを返す。</summary>
+	std::pair<DWORD, DWORD> checksum(const std::filesystem::path& source) const
+	{
+		DWORD type = 0;
+		DWORD length = 0;
+		BYTE buffer[64];
+		SymGetSourceFileChecksumW(process_, base_, source.c_str(), &type, buffer, sizeof(buffer), &length);
+		return { type, length };
+	}
+
+private:
+	HANDLE process_;
+	DWORD64 base_;
+};
+
+/// <summary>プログラムをデバッガーとして起動し、不正な命令で止まったときに処理を呼ぶ。</summary>
+template <typename Function>
+void debugUntilTrap(const std::filesystem::path& executable, Function&& function)
+{
+	STARTUPINFOW startup{};
+	startup.cb = sizeof(startup);
+	PROCESS_INFORMATION process{};
+	Assert::IsTrue(CreateProcessW(executable.c_str(), nullptr, nullptr, nullptr, FALSE, DEBUG_ONLY_THIS_PROCESS | CREATE_NO_WINDOW,
+		nullptr, executable.parent_path().c_str(), &startup, &process));
+	DWORD64 base = 0;
+	bool hasTrapped = false;
+	bool hasExited = false;
+	DEBUG_EVENT event{};
+	while (!hasExited && WaitForDebugEvent(&event, 30000)) {
+		DWORD status = DBG_CONTINUE;
+		switch (event.dwDebugEventCode) {
+		case CREATE_PROCESS_DEBUG_EVENT:
+			base = reinterpret_cast<DWORD64>(event.u.CreateProcessInfo.lpBaseOfImage);
+			CloseHandle(event.u.CreateProcessInfo.hFile);
+			break;
+		case LOAD_DLL_DEBUG_EVENT:
+			CloseHandle(event.u.LoadDll.hFile);
+			break;
+		case EXIT_PROCESS_DEBUG_EVENT:
+			hasExited = true;
+			break;
+		case EXCEPTION_DEBUG_EVENT:
+			if (event.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION) {
+				hasTrapped = true;
+				function(process.hProcess, process.hThread, base);
+				TerminateProcess(process.hProcess, 1);
+			} else if (event.u.Exception.ExceptionRecord.ExceptionCode != EXCEPTION_BREAKPOINT) {
+				status = DBG_EXCEPTION_NOT_HANDLED;
+			}
+			break;
+		default:
+			break;
+		}
+		ContinueDebugEvent(event.dwProcessId, event.dwThreadId, status);
+	}
+	CloseHandle(process.hThread);
+	CloseHandle(process.hProcess);
+	Assert::IsTrue(hasTrapped, L"不正な命令で止まらない");
+}
+
+/// <summary>止まった関数の、変数の値を読む。</summary>
+template <typename Value>
+Value readVariable(HANDLE process, const CONTEXT& context, const std::map<std::wstring, SYMBOL_INFOW>& variables, const wchar_t* name)
+{
+	const auto found = variables.find(name);
+	Assert::IsTrue(found != variables.end(), name);
+	const SYMBOL_INFOW& symbol = found->second;
+	ULONG64 length = 0;
+	Assert::IsTrue(SymGetTypeInfo(process, symbol.ModBase, symbol.TypeIndex, TI_GET_LENGTH, &length), name);
+	Assert::AreEqual(ULONG64{ sizeof(Value) }, length, name);
+	Assert::IsTrue((symbol.Flags & SYMFLAG_REGREL) != 0 && symbol.Register == rspRegister, name);
+	Value value{};
+	Assert::IsTrue(ReadProcessMemory(process, reinterpret_cast<const void*>(context.Rsp + symbol.Address), &value, sizeof(value), nullptr), name);
+	return value;
+}
+
+} // namespace
+
+/// <summary>-g のテスト。</summary>
+TEST_CLASS(DebugTests)
+{
+public:
+	/// <summary>異常終了した場所で、行・呼び出し元・変数の値が分かること。</summary>
+	TEST_METHOD(StopAtTrap)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"main.y", trapProgram);
+		compile(L"-g main.y", directory);
+		const std::filesystem::path executable = directory.path() / L"main.exe";
+
+		CONTEXT context{};
+		std::vector<std::pair<std::wstring, DWORD>> stack;
+		std::set<std::wstring> names;
+		int32_t a = 0;
+		int32_t b = -1;
+		int64_t big = 0;
+		double inner = 0;
+		char text[3]{};
+		debugUntilTrap(executable, [&](HANDLE process, HANDLE thread, DWORD64 base) {
+			const Symbols symbols(process, executable, base);
+			context.ContextFlags = CONTEXT_FULL;
+			Assert::IsTrue(GetThreadContext(thread, &context));
+			const auto variables = symbols.variablesAt(context.Rip);
+			for (const auto& [name, symbol] : variables) names.insert(name);
+			a = readVariable<int32_t>(process, context, variables, L"a");
+			b = readVariable<int32_t>(process, context, variables, L"b");
+			big = readVariable<int64_t>(process, context, variables, L"big");
+			inner = readVariable<double>(process, context, variables, L"inner");
+			const DWORD64 pointer = readVariable<DWORD64>(process, context, variables, L"text");
+			ReadProcessMemory(process, reinterpret_cast<const void*>(pointer), text, sizeof(text), nullptr);
+
+			CONTEXT walked = context;
+			STACKFRAME64 frame{};
+			frame.AddrPC = { walked.Rip, 0, AddrModeFlat };
+			frame.AddrStack = { walked.Rsp, 0, AddrModeFlat };
+			frame.AddrFrame = { walked.Rbp, 0, AddrModeFlat };
+			while (stack.size() < 3 && StackWalk64(IMAGE_FILE_MACHINE_AMD64, process, thread, &frame, &walked, nullptr,
+				SymFunctionTableAccess64, SymGetModuleBase64, nullptr)) {
+				// 呼び出し元は戻り先のアドレスなので、1 つ前の命令の行を調べる
+				const DWORD64 address = frame.AddrPC.Offset - (stack.empty() ? 0 : 1);
+				stack.emplace_back(symbols.functionAt(address), symbols.lineAt(address));
+			}
+		});
+		Assert::AreEqual(size_t{ 3 }, stack.size());
+		Assert::AreEqual(std::wstring(L"t.divide"), stack[0].first);
+		Assert::AreEqual(DWORD{ 7 }, stack[0].second);
+		Assert::AreEqual(std::wstring(L"t.entrypoint"), stack[1].first);
+		Assert::AreEqual(DWORD{ 17 }, stack[1].second);
+		Assert::AreEqual(std::wstring(L"$yc.start"), stack[2].first);
+		// 別のブロックの変数（other）は見えない
+		Assert::IsTrue(names == std::set<std::wstring>{ L"a", L"b", L"text", L"big", L"inner" });
+		Assert::IsTrue(a == 7 && b == 0 && big == 5000000007 && inner == 2.5);
+		Assert::AreEqual("hi", text);
+	}
+
+	/// <summary>文のある行と、関数の末尾の行に命令があること。PDB の場所とソースのハッシュ値が記録されること。</summary>
+	TEST_METHOD(LinesAndFiles)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"src\\日本 語.y", "package p;\n"
+			"internal func loops(n: int32) {\n"
+			"	for (var i = 0; i < n; ++i) {\n"
+			"		if (i == 2) {\n"
+			"			continue;\n"
+			"		}\n"
+			"		g();\n"
+			"	}\n"
+			"	while (false) {\n"
+			"		break;\n"
+			"	}\n"
+			"\n"
+			"}\n");
+		directory.write(L"src\\b.y", "package p; internal func g() {\n}\npublic func h(value: handle, c: char16, d: float, e: bool): bool {\n\te\n}");
+		compile(L"-g --target=dll --src-dir=src -o \"出力\\lib.dll\"", directory);
+		const std::filesystem::path image = directory.path() / L"出力" / L"lib.dll";
+		Assert::IsTrue(std::filesystem::exists(directory.path() / L"出力" / L"lib.pdb"));
+
+		const Symbols symbols(reinterpret_cast<HANDLE>(this), image, 0x180000000);
+		const IMAGEHLP_MODULEW64 module = symbols.module();
+		Assert::IsTrue(module.SymType == SymPdb && module.LineNumbers && !module.PdbUnmatched);
+		Assert::AreEqual((directory.path() / L"出力" / L"lib.pdb").wstring(), std::wstring(module.CVData));
+		const std::set<std::wstring> lines = symbols.lines();
+		for (const wchar_t* expected : { L"日本 語.y:2", L"日本 語.y:3", L"日本 語.y:4", L"日本 語.y:5", L"日本 語.y:7", L"日本 語.y:9", L"日本 語.y:10",
+			L"日本 語.y:13", L"b.y:2", L"b.y:3", L"b.y:4", L"b.y:5" }) {
+			Assert::IsTrue(lines.contains(expected), expected);
+		}
+		for (const wchar_t* unexpected : { L"日本 語.y:6", L"日本 語.y:8", L"日本 語.y:12" }) {
+			Assert::IsFalse(lines.contains(unexpected), unexpected);
+		}
+		// 3 は SHA-256
+		Assert::IsTrue(std::pair<DWORD, DWORD>{ 3, 32 } == symbols.checksum(directory.path() / L"src" / L"b.y"));
+	}
+
+	/// <summary>-O2 と同時に指定でき、動作が変わらないこと。</summary>
+	TEST_METHOD(Optimized)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"a.y", "package p;\nimport \"kernel32.dll\" { internal func MulDiv(a: int32, b: int32, c: int32): int32; }\n"
+			"public func entrypoint(): int32 {\n	var s = 0;\n	for (var i = 0; i < 10; i++) {\n		s += f(i);\n	}\n	s\n}\n");
+		directory.write(L"b.y", "package p;\ninternal func f(n: int32): int32 {\n	if (n > 5) { return MulDiv(n, 2, 1); }\n	n\n}\n"
+			"import \"kernel32.dll\" { internal func MulDiv2(a: int32, b: int32, c: int32): int32 as \"MulDiv\"; }\n");
+		compile(L"-g -O2 a.y b.y", directory);
+		Assert::AreEqual(75, runProcess(directory.path() / L"a.exe", L"", directory).exitCode);
+		const Symbols symbols(reinterpret_cast<HANDLE>(this), directory.path() / L"a.exe", 0x140000000);
+		Assert::IsTrue(symbols.module().SymType == SymPdb && !symbols.lines().empty());
+	}
+
+	/// <summary>-g が無い場合は PDB を出力しないこと。-g がある場合だけ、行の変更で作り直すこと。</summary>
+	TEST_METHOD(Incremental)
+	{
+		const TemporaryDirectory directory;
+		const auto objectCount = [&] {
+			size_t count = 0;
+			for (const auto& item : std::filesystem::directory_iterator(directory.path() / L"obj" / L"a.exe")) {
+				if (item.path().extension() == L".obj") ++count;
+			}
+			return count;
+		};
+		const auto objectName = [&] {
+			for (const auto& item : std::filesystem::directory_iterator(directory.path() / L"obj" / L"a.exe")) {
+				const std::wstring name = item.path().filename().wstring();
+				if (name.starts_with(L"a.y.") && name.ends_with(L".obj")) return name;
+			}
+			return std::wstring();
+		};
+		directory.write(L"a.y", "package p; public func entrypoint(): int32 { 7 }");
+		compile(L"a.y", directory);
+		Assert::IsFalse(std::filesystem::exists(directory.path() / L"a.pdb"));
+		const std::wstring plain = objectName();
+		compile(L"-g a.y", directory);
+		const std::wstring debug = objectName();
+		compile(L"-g a.y", directory);
+		Assert::IsTrue(plain != debug && debug == objectName());
+		directory.write(L"a.y", "package p;\npublic func entrypoint(): int32 { 7 }");
+		compile(L"-g a.y", directory);
+		Assert::IsTrue(debug != objectName());
+		compile(L"a.y", directory);
+		Assert::IsTrue(plain == objectName());
+		Assert::AreEqual(size_t{ 2 }, objectCount());
+	}
+
+	/// <summary>EXE と PDB の一方に書けない場合は、両方とも前回のものを残すこと。</summary>
+	TEST_METHOD(OutputInUse)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"a.y", "package p; public func entrypoint(): int32 { 7 }");
+		compile(L"-g a.y", directory);
+		directory.write(L"a.y", "package p; public func entrypoint(): int32 { 8 }");
+		for (const wchar_t* name : { L"a.exe", L"a.pdb" }) {
+			const HANDLE lock = CreateFileW((directory.path() / name).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+			const ProcessResult result = runCompiler(L"-g a.y", directory);
+			CloseHandle(lock);
+			Assert::AreEqual(3, result.exitCode, name);
+			Assert::IsTrue(result.error.starts_with("yc: error: "), name);
+			Assert::AreEqual(7, runProcess(directory.path() / L"a.exe", L"", directory).exitCode, name);
+			const Symbols symbols(reinterpret_cast<HANDLE>(this), directory.path() / L"a.exe", 0x140000000);
+			Assert::IsTrue(symbols.module().SymType == SymPdb && !symbols.module().PdbUnmatched, name);
+		}
+		compile(L"-g a.y", directory);
+		Assert::AreEqual(8, runProcess(directory.path() / L"a.exe", L"", directory).exitCode);
+		// PDB と同じ名前には出力できない
+		Assert::AreEqual(2, runCompiler(L"-g a.y -o a.pdb", directory).exitCode);
+	}
+};
+
+} // namespace yc_tests

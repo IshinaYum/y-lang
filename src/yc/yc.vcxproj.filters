@@ -12,6 +12,9 @@
     <ClCompile Include="code_generator.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="debug_info.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="linker.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -54,6 +57,9 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="code_generator.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="debug_info.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="handle.h">

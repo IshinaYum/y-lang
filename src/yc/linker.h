@@ -17,6 +17,10 @@ struct LinkRequest {
 	std::wstring responseFile;
 	/// <summary>EXE または DLL の出力先。</summary>
 	std::wstring output;
+	/// <summary>PDB の出力先。空の場合は、デバッグ情報を出力しない。</summary>
+	std::wstring pdb;
+	/// <summary>EXE または DLL に記録する、PDB の最終的なパス。</summary>
+	std::wstring recordedPdb;
 	/// <summary>DLL を作る場合は true。</summary>
 	bool isDll = false;
 	/// <summary>GUI アプリケーションを作る場合は true。</summary>

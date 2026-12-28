@@ -77,6 +77,12 @@ std::wstring outputPath(const CommandLine& commandLine)
 		.replace_extension(commandLine.target == Target::Dll ? L".dll" : L".exe").wstring();
 }
 
+/// <summary>出力ファイルに対応する PDB のパスを返す。</summary>
+std::wstring pdbPath(const std::wstring& output)
+{
+	return std::filesystem::path(output).replace_extension(L".pdb").wstring();
+}
+
 /// <summary>ソースの内容を、誤って出力ファイルで上書きしないことを確認する。</summary>
 void checkOutputPath(const std::wstring& output, const std::vector<std::wstring>& sources)
 {
@@ -94,11 +100,49 @@ void compileModule(ObjectModule& module, ObjectCache& cache, std::wstring_view n
 	if (!ObjectCache::isReusable(path)) ObjectCache::store(path, module.compile());
 }
 
+/// <summary>ファイルを移動する。移動先にファイルがある場合は置き換える。失敗した場合は FatalError を投げる。</summary>
+void moveFile(const std::filesystem::path& from, const std::filesystem::path& to, const std::filesystem::path& output)
+{
+	if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) return;
+	throw FatalError(ExitCode::InternalError, "出力ファイル '" + toUtf8(output.wstring()) + "' に書き込めません。実行中またはデバッグ中の場合は終了してください");
+}
+
+/// <summary>リンクの結果を出力先へ移動する。一方でも書けない場合は、両方とも前回のものを残す。</summary>
+/// <param name="linked">中間フォルダの EXE または DLL。</param>
+/// <param name="output">EXE または DLL の出力先。</param>
+/// <param name="debug">PDB も移動する場合は true。</param>
+void moveOutputs(const std::filesystem::path& linked, const std::filesystem::path& output, bool debug)
+{
+	if (!debug) {
+		moveFile(linked, output, output);
+		return;
+	}
+	const std::filesystem::path linkedPdb = pdbPath(linked.wstring());
+	const std::filesystem::path pdb = pdbPath(output.wstring());
+	const std::filesystem::path previous = linkedPdb.wstring() + L".previous";
+	std::error_code error;
+	if (std::filesystem::is_directory(pdb, error)) {
+		throw FatalError(ExitCode::InternalError, "出力ファイル '" + toUtf8(pdb.wstring()) + "' と同じ名前のディレクトリがあります");
+	}
+	const bool hasPrevious = std::filesystem::exists(pdb, error);
+	if (hasPrevious) moveFile(pdb, previous, pdb);
+	try {
+		moveFile(linkedPdb, pdb, pdb);
+		moveFile(linked, output, output);
+	} catch (const FatalError&) {
+		DeleteFileW(pdb.c_str());
+		if (hasPrevious) MoveFileExW(previous.c_str(), pdb.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED);
+		throw;
+	}
+	if (hasPrevious) DeleteFileW(previous.c_str());
+}
+
 /// <summary>解析の終わったソースから、EXE または DLL を作る。</summary>
 /// <param name="commandLine">コマンドラインの指定。</param>
 /// <param name="sources">ソースファイルのパス。</param>
+/// <param name="debugSources">デバッグ情報に使う、ソースごとのパスと内容。-g が無い場合は空。</param>
 /// <param name="result">エラーの無い解析結果。</param>
-void build(const CommandLine& commandLine, const std::vector<std::wstring>& sources, const yca::IResult& result)
+void build(const CommandLine& commandLine, const std::vector<std::wstring>& sources, const std::vector<DebugSource>& debugSources, const yca::IResult& result)
 {
 	std::vector<const yca::INode*> roots(sources.size());
 	for (size_t i = 0; i < sources.size(); ++i) {
@@ -113,18 +157,19 @@ void build(const CommandLine& commandLine, const std::vector<std::wstring>& sour
 	ObjectCache cache(commandLine.objectDirectory.empty()
 		? (outputDirectory / L"obj" / output.filename()).wstring() : absolutePath(commandLine.objectDirectory));
 
+	const auto debugSourceOf = [&](size_t index) { return commandLine.debug ? &debugSources[index] : nullptr; };
 	const CodeOptions options{ .isDll = commandLine.target == Target::Dll, .isWholeProgram = commandLine.optimize };
 	if (options.isWholeProgram) {
 		ObjectModule module(commandLine.optimize);
 		for (size_t i = 0; i < sources.size(); ++i) {
-			generateSource(module.module(), program, i, options);
+			generateSource(module.module(), program, i, options, debugSourceOf(i));
 		}
 		generateRuntime(module.module(), program, options);
 		compileModule(module, cache, L"$program");
 	} else {
 		for (size_t i = 0; i < sources.size(); ++i) {
 			ObjectModule module(commandLine.optimize);
-			generateSource(module.module(), program, i, options);
+			generateSource(module.module(), program, i, options, debugSourceOf(i));
 			compileModule(module, cache, std::filesystem::path(sources[i]).filename().wstring());
 		}
 		ObjectModule module(commandLine.optimize);
@@ -148,12 +193,14 @@ void build(const CommandLine& commandLine, const std::vector<std::wstring>& sour
 	createDirectories(linked.parent_path().wstring());
 	request.responseFile = cache.pathOf(L"link.rsp");
 	request.output = linked.wstring();
+	if (commandLine.debug) {
+		request.pdb = pdbPath(request.output);
+		request.recordedPdb = pdbPath(output.wstring());
+	}
 	request.isDll = options.isDll;
 	request.isWindowsSubsystem = commandLine.subsystem == Subsystem::Windows;
 	link(request);
-	if (!MoveFileExW(linked.c_str(), output.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
-		throw FatalError(ExitCode::InternalError, "出力ファイル '" + toUtf8(output.wstring()) + "' に書き込めません。実行中の場合は終了してください");
-	}
+	moveOutputs(linked, output, commandLine.debug);
 	cache.removeUnused();
 }
 
@@ -167,13 +214,25 @@ ExitCode compile(const CommandLine& commandLine)
 	const std::unique_ptr<yca::IAnalyzer, AnalyzerReleaser> analyzer(created);
 
 	const std::vector<std::wstring> sources = collectSourceFiles(commandLine);
-	if (!commandLine.checkOnly) checkOutputPath(outputPath(commandLine), sources);
+	const bool debug = commandLine.debug && !commandLine.checkOnly;
+	if (!commandLine.checkOnly) {
+		const std::wstring output = outputPath(commandLine);
+		checkOutputPath(output, sources);
+		if (debug) {
+			checkOutputPath(pdbPath(output), sources);
+			if (isSamePath(output, pdbPath(output))) {
+				throw FatalError(ExitCode::CommandLineError, "出力ファイル '" + toUtf8(output) + "' が、デバッグ情報の PDB ファイルと同じです");
+			}
+		}
+	}
 
 	std::vector<std::string> names;
+	std::vector<DebugSource> debugSources;
 	for (const std::wstring& path : sources) {
-		const std::string text = readSourceFile(path);
+		std::string text = readSourceFile(path);
 		const std::string& name = names.emplace_back(toUtf8(path));
 		check(analyzer->addSource(name.data(), static_cast<uint32_t>(name.size()), text.data(), static_cast<uint32_t>(text.size())));
+		if (debug) debugSources.push_back({ toUtf8(absolutePath(path)), std::move(text) });
 	}
 
 	const yca::IResult* result = nullptr;
@@ -181,7 +240,7 @@ ExitCode compile(const CommandLine& commandLine)
 	if (commandLine.dumpAst) dumpAst(*result, names);
 	if (showDiagnostics(*result, names)) return ExitCode::CompileError;
 
-	if (!commandLine.checkOnly) build(commandLine, sources, *result);
+	if (!commandLine.checkOnly) build(commandLine, sources, debugSources, *result);
 	return ExitCode::Success;
 }
 

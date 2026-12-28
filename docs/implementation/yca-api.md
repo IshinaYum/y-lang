@@ -85,6 +85,7 @@ public:
     virtual const INode* getDeclaration() const noexcept = 0;  // 名前が指す宣言
     virtual uint32_t getChildCount() const noexcept = 0;
     virtual const INode* getChild(uint32_t index) const noexcept = 0;  // 省略された場合は nullptr
+    virtual Location getEndLocation() const noexcept = 0;      // Block の閉じかっこの位置
 protected:
     ~INode() = default;
 };

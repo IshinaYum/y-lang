@@ -36,6 +36,8 @@ struct CommandLine {
 	Subsystem subsystem = Subsystem::Console;
 	/// <summary>最適化する（-O2）。</summary>
 	bool optimize = false;
+	/// <summary>デバッグ情報を出力する（-g）。</summary>
+	bool debug = false;
 	/// <summary>出力ファイルのパス（-o）。指定が無い場合は空。</summary>
 	std::wstring output;
 	/// <summary>中間フォルダ（--obj-dir）。指定が無い場合は空。</summary>

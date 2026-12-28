@@ -21,7 +21,7 @@ namespace {
 
 // 仕様にあるが、まだ実装していないオプション（docs/specs/commandline.md の段階 2 と 3）
 constexpr std::wstring_view unimplementedOptions[] = {
-	L"-r", L"-g",
+	L"-r",
 	L"--warn", L"--warn-as-error", L"--no-warn",
 };
 
@@ -165,6 +165,8 @@ CommandLine parseCommandLine(const std::vector<std::wstring>& arguments)
 			result.subsystem = choose(option, subsystems);
 		} else if (option.name == L"-O0" || option.name == L"-O2") {
 			result.optimize = option.name == L"-O2";
+		} else if (option.name == L"-g") {
+			result.debug = true;
 		} else if (option.name == L"--int-type") {
 			result.analysis.intType = choose(option, intTypes);
 		} else if (option.name == L"--char-type") {
@@ -211,6 +213,7 @@ std::string_view helpText()
 		"  --target=<種類>           出力ファイルの種類: exe（既定）、dll\n"
 		"  --subsystem=<種類>        EXE のサブシステム: console（既定）、windows\n"
 		"  -O0、-O2                  最適化しない（既定）、最適化する\n"
+		"  -g                        デバッグ情報（PDB ファイル）を出力する\n"
 		"  --check                   エラーの検査だけを行う\n"
 		"  --dump-ast                構文木を表示する\n"
 		"  --int-type=<型>           int の型: int32（既定）、int64\n"

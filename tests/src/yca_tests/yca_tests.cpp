@@ -925,6 +925,12 @@ public:
 		Assert::AreEqual(static_cast<double>(0.1f), block->getChild(3)->getFloatValue());
 		Assert::AreEqual(1u, block->getLocation().line);
 
+		const Analysis lines({ "package p; internal func g() {\n	g();\n  }" });
+		assertStatus(yca::Status::Ok, lines.result().getRoot(0, &root));
+		const yca::INode* body = root->getChild(1)->getChild(2);
+		Assert::IsTrue(body->getEndLocation().line == 3 && body->getEndLocation().column == 3);
+		Assert::IsTrue(body->getChild(0)->getEndLocation().line == 2 && body->getChild(0)->getEndLocation().column == 2);
+
 		assertStatus(yca::Status::InvalidArgument, analysis.result().getRoot(1, &root));
 		assertStatus(yca::Status::InvalidState, Analysis({ "" }).result().getRoot(0, &root));
 	}

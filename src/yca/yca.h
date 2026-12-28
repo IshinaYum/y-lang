@@ -268,6 +268,9 @@ public:
 	/// <summary>子ノードを返す。省略された場合と、番号が範囲の外の場合は nullptr。</summary>
 	virtual const INode* getChild(uint32_t index) const noexcept = 0;
 
+	/// <summary>Block の、閉じかっこの位置を返す。それ以外は getLocation と同じ。</summary>
+	virtual Location getEndLocation() const noexcept = 0;
+
 protected:
 	~INode() = default;
 };

@@ -182,6 +182,12 @@ const INode* Node::getChild(uint32_t index) const noexcept
 	return index < children.size() ? children[index] : nullptr;
 }
 
+Location Node::getEndLocation() const noexcept
+{
+	const SourcePosition& end = kind == NodeKind::Block ? namePosition : position;
+	return { end.line, end.column };
+}
+
 Node* Ast::create(NodeKind kind, const SourcePosition& position, std::string_view text, std::initializer_list<Node*> children)
 {
 	Node& node = nodes_.emplace_back();

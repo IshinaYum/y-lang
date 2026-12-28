@@ -81,6 +81,9 @@
     <ClCompile Include="code_generator.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="debug_info.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="linker_process.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
@@ -107,6 +110,7 @@
     <ClInclude Include="command_line.h" />
     <ClInclude Include="compiler.h" />
     <ClInclude Include="errors.h" />
+    <ClInclude Include="debug_info.h" />
     <ClInclude Include="handle.h" />
     <ClInclude Include="linker.h" />
     <ClInclude Include="linker_process.h" />

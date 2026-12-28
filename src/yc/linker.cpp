@@ -33,6 +33,9 @@ std::string createArguments(const LinkRequest& request)
 		result += request.isWindowsSubsystem ? "/subsystem:windows\n" : "/subsystem:console\n";
 	}
 	result += "/out:" + quoted(request.output) + "\n";
+	if (!request.pdb.empty()) {
+		result += "/debug\n/pdb:" + quoted(request.pdb) + "\n/pdbaltpath:" + quoted(request.recordedPdb) + "\n";
+	}
 	for (const std::wstring& input : request.inputs) {
 		result += quoted(input) + "\n";
 	}

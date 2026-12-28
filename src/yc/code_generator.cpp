@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -17,6 +18,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
 
+#include "debug_info.h"
 #include "errors.h"
 
 namespace yc {
@@ -244,8 +246,9 @@ private:
 class FunctionGenerator {
 public:
 	/// <summary>生成する関数を指定して作る。</summary>
-	FunctionGenerator(ModuleGenerator& module, const INode& node)
-		: module_(module), node_(node), function_(module.functionOf(node)),
+	/// <param name="debug">デバッグ情報。付けない場合は nullptr。</param>
+	FunctionGenerator(ModuleGenerator& module, const INode& node, DebugInfo* debug)
+		: module_(module), node_(node), debug_(debug), function_(module.functionOf(node)),
 		entry_(llvm::BasicBlock::Create(module.context(), "entry", function_)), builder_(module.context())
 	{
 	}
@@ -259,16 +262,21 @@ public:
 			function_->setLinkage(llvm::GlobalValue::InternalLinkage);
 		}
 
+		if (debug_) scope_ = debug_->addFunction(node_, *function_);
+
 		// entry には変数の領域だけを置く。先頭にまとめると、LLVM がレジスターに割り当てられる
 		llvm::BasicBlock* const body = createBlock("body");
 		builder_.SetInsertPoint(body);
 		const INode& parameters = *node_.getChild(0);
 		for (uint32_t i = 0; i < parameters.getChildCount(); ++i) {
 			const INode& parameter = *parameters.getChild(i);
-			declareVariable(parameter, fromAbi(function_->getArg(i), parameter.getType()));
+			declareVariable(parameter, fromAbi(function_->getArg(i), parameter.getType()), i + 1);
 		}
 
-		llvm::Value* const value = emitBlock(*node_.getChild(2));
+		const INode& block = *node_.getChild(2);
+		setLocation(block.getLocation());
+		llvm::Value* const value = emitStatements(block);
+		setLocation(block.getEndLocation());
 		if (!node_.getChild(1)) {
 			builder_.CreateRetVoid();
 		} else if (value) {
@@ -289,7 +297,52 @@ private:
 		llvm::BasicBlock* continueTarget;
 	};
 
+	/// <summary>命令に付ける位置と有効範囲を変え、解放するときに元へ戻す。</summary>
+	class LocationGuard {
+	public:
+		/// <summary>位置をノードの先頭にする。</summary>
+		LocationGuard(FunctionGenerator& generator, const INode& node)
+			: generator_(generator), scope_(generator.scope_), location_(generator.builder_.getCurrentDebugLocation())
+		{
+			generator_.setLocation(node.getLocation());
+		}
+
+		/// <summary>元に戻す。</summary>
+		~LocationGuard()
+		{
+			generator_.scope_ = scope_;
+			generator_.builder_.SetCurrentDebugLocation(location_);
+		}
+
+		LocationGuard(const LocationGuard&) = delete;
+		LocationGuard& operator=(const LocationGuard&) = delete;
+
+	private:
+		FunctionGenerator& generator_;
+		llvm::DIScope* scope_;
+		llvm::DebugLoc location_;
+	};
+
 	// ---- 共通の処理 ----
+
+	/// <summary>これから作る命令の位置を決める。</summary>
+	void setLocation(yca::Location location)
+	{
+		if (debug_) builder_.SetCurrentDebugLocation(debug_->locationOf(location, scope_));
+	}
+
+	/// <summary>変数の有効範囲を始める。LocationGuard がある間だけ有効。</summary>
+	void beginScope(const INode& node)
+	{
+		if (debug_) scope_ = debug_->addBlock(node, scope_);
+	}
+
+	/// <summary>文の終わりで、次に実行する場所へ移動する。</summary>
+	void emitBranch(llvm::BasicBlock* target)
+	{
+		// ソースに対応する文が無いので、位置を付けない。付けると、デバッガーで前の行へ戻って見える
+		builder_.CreateBr(target)->setDebugLoc(llvm::DebugLoc());
+	}
 
 	/// <summary>基本ブロックを作る。</summary>
 	llvm::BasicBlock* createBlock(const char* name)
@@ -304,9 +357,11 @@ private:
 	}
 
 	/// <summary>Variable または Parameter の領域を作り、最初の値を入れる。</summary>
-	void declareVariable(const INode& declaration, llvm::Value* value)
+	/// <param name="argumentNumber">引数の番号（1 から）。変数の場合は 0。</param>
+	void declareVariable(const INode& declaration, llvm::Value* value, uint32_t argumentNumber = 0)
 	{
 		llvm::AllocaInst* const slot = createSlot(declaration.getType());
+		if (debug_) debug_->addVariable(declaration, argumentNumber, scope_, slot, builder_);
 		builder_.CreateStore(value, slot);
 		variables_.emplace(&declaration, slot);
 	}
@@ -350,9 +405,18 @@ private:
 
 	// ---- 文 ----
 
-	/// <summary>ブロックを生成する。</summary>
+	/// <summary>有効範囲を持つブロックを生成する。</summary>
 	/// <returns>ブロックの値。値が無い場合は nullptr。</returns>
 	llvm::Value* emitBlock(const INode& block)
+	{
+		const LocationGuard guard(*this, block);
+		beginScope(block);
+		return emitStatements(block);
+	}
+
+	/// <summary>ブロックの中の文を生成する。</summary>
+	/// <returns>最後の文の値。値が無い場合は nullptr。</returns>
+	llvm::Value* emitStatements(const INode& block)
 	{
 		llvm::Value* value = nullptr;
 		for (uint32_t i = 0; i < block.getChildCount(); ++i) {
@@ -365,6 +429,7 @@ private:
 	/// <returns>文の値。値が無い場合は nullptr。</returns>
 	llvm::Value* emitStatement(const INode& node)
 	{
+		const LocationGuard guard(*this, node);
 		switch (node.getKind()) {
 		case NodeKind::Block:
 			return emitBlock(node);
@@ -381,6 +446,7 @@ private:
 			emitPostConditionLoop(node);
 			return nullptr;
 		case NodeKind::For:
+			beginScope(node);
 			if (node.getChild(0)) emitStatement(*node.getChild(0));
 			emitLoop(node.getChild(1), node.getChild(2), *node.getChild(3));
 			return nullptr;
@@ -432,11 +498,11 @@ private:
 		loops_.push_back({ endBlock, updateBlock });
 		emitBlock(body);
 		loops_.pop_back();
-		builder_.CreateBr(updateBlock);
+		emitBranch(updateBlock);
 		if (update) {
 			builder_.SetInsertPoint(updateBlock);
 			emitValue(*update);
-			builder_.CreateBr(conditionBlock);
+			emitBranch(conditionBlock);
 		}
 		builder_.SetInsertPoint(endBlock);
 	}
@@ -454,8 +520,9 @@ private:
 		loops_.push_back({ endBlock, conditionBlock });
 		emitBlock(*node.getChild(0));
 		loops_.pop_back();
-		builder_.CreateBr(conditionBlock);
+		emitBranch(conditionBlock);
 		if (condition) {
+			const LocationGuard guard(*this, *condition);
 			builder_.SetInsertPoint(conditionBlock);
 			builder_.CreateCondBr(emitValue(*condition), bodyBlock, endBlock);
 		}
@@ -475,14 +542,14 @@ private:
 		llvm::AllocaInst* const slot = node.getType() == ValueType::None ? nullptr : createSlot(node.getType());
 
 		builder_.CreateCondBr(condition, thenBlock, elseBlock ? elseBlock : endBlock);
-		const auto emitBranch = [&](llvm::BasicBlock* block, const INode& body) {
+		const auto emitBody = [&](llvm::BasicBlock* block, const INode& body) {
 			builder_.SetInsertPoint(block);
 			llvm::Value* const value = emitStatement(body);
 			if (slot && value) builder_.CreateStore(value, slot);
-			builder_.CreateBr(endBlock);
+			emitBranch(endBlock);
 		};
-		emitBranch(thenBlock, *node.getChild(1));
-		if (elseBody) emitBranch(elseBlock, *elseBody);
+		emitBody(thenBlock, *node.getChild(1));
+		if (elseBody) emitBody(elseBlock, *elseBody);
 		builder_.SetInsertPoint(endBlock);
 		return slot ? builder_.CreateLoad(slot->getAllocatedType(), slot) : nullptr;
 	}
@@ -500,6 +567,7 @@ private:
 	/// <summary>式を生成する。値は暗黙変換する前のもの。</summary>
 	llvm::Value* emitExpression(const INode& node)
 	{
+		const LocationGuard guard(*this, node);
 		llvm::Type* const type = module_.typeOf(node.getType());
 		switch (node.getKind()) {
 		case NodeKind::IntegerLiteral:
@@ -741,6 +809,8 @@ private:
 
 	ModuleGenerator& module_;
 	const INode& node_;
+	DebugInfo* debug_;
+	llvm::DIScope* scope_ = nullptr;
 	llvm::Function* function_;
 	llvm::BasicBlock* entry_;
 	llvm::IRBuilder<> builder_;
@@ -839,7 +909,7 @@ __chkstk:
 
 } // namespace
 
-void generateSource(llvm::Module& module, const Program& program, size_t sourceIndex, const CodeOptions& options)
+void generateSource(llvm::Module& module, const Program& program, size_t sourceIndex, const CodeOptions& options, const DebugSource* debugSource)
 {
 	ModuleGenerator generator(module, program, options);
 	const INode& root = *program.sources()[sourceIndex];
@@ -850,9 +920,13 @@ void generateSource(llvm::Module& module, const Program& program, size_t sourceI
 		functions.push_back(child);
 		generator.functionOf(*child);
 	}
+	// 関数の無いソースには、行も変数も無い
+	std::optional<DebugInfo> debug;
+	if (debugSource && !functions.empty()) debug.emplace(module, *debugSource, options.isWholeProgram);
 	for (const INode* function : functions) {
-		FunctionGenerator(generator, *function).run();
+		FunctionGenerator(generator, *function, debug ? &*debug : nullptr).run();
 	}
+	if (debug) debug->finish();
 }
 
 void generateRuntime(llvm::Module& module, const Program& program, const CodeOptions& options)

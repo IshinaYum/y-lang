@@ -70,6 +70,8 @@ struct Node final : INode {
 	uint32_t getChildCount() const noexcept override;
 	/// <summary>INode::getChild の実装。</summary>
 	const INode* getChild(uint32_t index) const noexcept override;
+	/// <summary>INode::getEndLocation の実装。</summary>
+	Location getEndLocation() const noexcept override;
 };
 
 /// <summary>1 つのソースの構文木。すべてのノードを所有する。</summary>
