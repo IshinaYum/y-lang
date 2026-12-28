@@ -39,7 +39,7 @@ internal struct WNDCLASSEXW {
 ```
 
 - フィールドは、名前、コロン、型の順に宣言し、セミコロンで終えます。
-- フィールドにアクセス修飾子は付けません。
+- フィールドの宣言に、`var`・`const`・`readonly` やアクセス修飾子は付けられません（コンパイルエラー）。フィールドを個別に不可視にしたり、書き込みを禁止したりすることはできません。
 - 構造体の変数のアドレスは、`addressof`（「7.2」参照）で取得して外部関数に渡せます。
 - 【推定】フィールドは宣言した順にメモリに並べ、配置は C 言語の構造体（Windows x64 の既定のアラインメント）と同じです。
 
@@ -47,7 +47,7 @@ internal struct WNDCLASSEXW {
 
 ```ebnf
 struct_variable_declaration =
-    "const" identifier ":" type "=" "{" field_initializer { "," field_initializer } [ "," ] "}" ";" ;
+    ( "const" | "var" ) identifier ":" type "=" "{" field_initializer { "," field_initializer } [ "," ] "}" ";" ;
 field_initializer = identifier "=" expression ;
 ```
 
@@ -63,6 +63,32 @@ const wce: WNDCLASSEXW = {
 - 各フィールドは `フィールド名 = 値` の形で書き、コンマで区切ります。最後のフィールドの後にもコンマを書けます。
 - すべてのフィールドを指定する必要はありません。
 - 【推定】指定しなかったフィールドの値は 0（すべてのビットが 0）になります。
+
+### 2.3 フィールドの読み書き
+
+```ebnf
+field_access = expression "." identifier ;
+```
+
+```y
+var wce: WNDCLASSEXW = {
+    lpfnWndProc = addressof(WndProc),
+};
+wce.cbSize = sizeof(WNDCLASSEXW);   // OK：var なので書き込める
+const size = wce.cbSize;            // OK：読み取り
+
+const wce2: WNDCLASSEXW = {
+    cbSize = sizeof(WNDCLASSEXW),
+};
+const size2 = wce2.cbSize;          // OK：const でも読み取れる
+wce2.style = 0u32;                  // エラー：const なので書き込めない
+```
+
+- 構造体の変数に続けて `.` とフィールド名を書くと、フィールドを参照できます。
+- `var` で宣言した変数のフィールドは、読み書きできます。
+- `const` で宣言した変数のフィールドは、読み取りだけができます。書き込んだ場合はコンパイルエラーです。
+- `const` を付けた引数のフィールドにも書き込めません。
+- 構造体を参照できる場所からは、すべてのフィールドを参照できます。
 
 ## 3. 関数ポインタ
 
@@ -272,8 +298,8 @@ RegisterClassEx(addressof(wce));        // 変数のアドレス
 
 ### 構造体
 
-- 構造体の変数を `var` で宣言できるか。中括弧による初期化を、変数宣言以外の式（引数や戻り値など）でも書けるか。
-- フィールドの読み書きの書き方（`wce.cbSize` など）と、構造体を代入したり引数に渡したりするときの扱い（複製か参照か）。
+- 中括弧による初期化を、変数宣言以外の式（引数や戻り値など）でも書けるか。
+- 構造体を代入したり引数に渡したりするときの扱い（複製か参照か）。
 - 配置（パッキング、アラインメント）を指定する方法。
 
 ### 関数ポインタ
