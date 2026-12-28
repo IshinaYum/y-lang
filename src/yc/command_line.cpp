@@ -21,7 +21,7 @@ namespace {
 
 // 仕様にあるが、まだ実装していないオプション（docs/specs/commandline.md の段階 2 と 3）
 constexpr std::wstring_view unimplementedOptions[] = {
-	L"-o", L"--target", L"--subsystem", L"-r", L"-O0", L"-O2", L"-g",
+	L"-r", L"-g",
 	L"--warn", L"--warn-as-error", L"--no-warn",
 };
 
@@ -54,6 +54,16 @@ constexpr Choice<yca::StringType> stringTypes[] = {
 constexpr Choice<yca::StringNewline> stringNewlines[] = {
 	{ L"lf", yca::StringNewline::Lf },
 	{ L"crlf", yca::StringNewline::CrLf },
+};
+
+constexpr Choice<Target> targets[] = {
+	{ L"exe", Target::Exe },
+	{ L"dll", Target::Dll },
+};
+
+constexpr Choice<Subsystem> subsystems[] = {
+	{ L"console", Subsystem::Console },
+	{ L"windows", Subsystem::Windows },
 };
 
 /// <summary>コマンドラインの引数 1 つを、オプション名と値に分けたもの。</summary>
@@ -108,7 +118,8 @@ CommandLine parseCommandLine(const std::vector<std::wstring>& arguments)
 	CommandLine result;
 	std::set<std::wstring> specified;
 
-	for (const std::wstring& argument : arguments) {
+	for (size_t i = 0; i < arguments.size(); ++i) {
+		const std::wstring& argument = arguments[i];
 		if (!argument.starts_with(L'-')) {
 			if (argument.empty()) fail("空のソースファイル名が指定されています");
 			result.sourceFiles.push_back(argument);
@@ -137,6 +148,23 @@ CommandLine parseCommandLine(const std::vector<std::wstring>& arguments)
 		} else if (option.name == L"--dump-ast") {
 			requireNoValue(option);
 			result.dumpAst = true;
+		} else if (option.name == L"-o") {
+			// 短い形のオプションの値は、次の引数に書く
+			if (i + 1 >= arguments.size() || arguments[i + 1].empty() || arguments[i + 1].starts_with(L'-')) {
+				fail("オプション '-o' には値が必要です（例：-o app.exe）");
+			}
+			result.output = arguments[++i];
+			if (!std::filesystem::path(result.output).has_filename()) {
+				fail("出力ファイルのパス '" + toUtf8(result.output) + "' に、ファイル名がありません");
+			}
+		} else if (option.name == L"--obj-dir") {
+			result.objectDirectory = requireValue(option);
+		} else if (option.name == L"--target") {
+			result.target = choose(option, targets);
+		} else if (option.name == L"--subsystem") {
+			result.subsystem = choose(option, subsystems);
+		} else if (option.name == L"-O0" || option.name == L"-O2") {
+			result.optimize = option.name == L"-O2";
 		} else if (option.name == L"--int-type") {
 			result.analysis.intType = choose(option, intTypes);
 		} else if (option.name == L"--char-type") {
@@ -155,8 +183,16 @@ CommandLine parseCommandLine(const std::vector<std::wstring>& arguments)
 		}
 	}
 
-	if (!result.showHelp && !result.showVersion && result.sourceFiles.empty() && result.sourceDirectories.empty()) {
-		fail("ソースファイルが指定されていません（使い方は 'yc --help' で表示できます）");
+	if (specified.contains(L"-O0") && specified.contains(L"-O2")) fail("オプション '-O0' と '-O2' は同時に指定できません");
+	if (result.target == Target::Dll && specified.contains(L"--subsystem")) {
+		fail("オプション '--subsystem' は、'--target=dll' と同時に指定できません");
+	}
+	if (result.showHelp || result.showVersion) return result;
+	if (result.sourceFiles.empty()) {
+		if (result.sourceDirectories.empty()) fail("ソースファイルが指定されていません（使い方は 'yc --help' で表示できます）");
+		if (result.output.empty() && !result.checkOnly) {
+			fail("出力ファイルが指定されていません。'--src-dir' だけを指定した場合は、'-o' が必要です");
+		}
 	}
 	return result;
 }
@@ -170,6 +206,11 @@ std::string_view helpText()
 		"  -h, --help                使い方を表示する\n"
 		"  --version                 コンパイラのバージョンを表示する\n"
 		"  --src-dir=<パス>          ディレクトリ内のソースファイル（.y）をすべてコンパイルする（複数指定可）\n"
+		"  -o <パス>                 出力ファイル（既定は、最初のソースファイルの拡張子を .exe か .dll に変えたもの）\n"
+		"  --obj-dir=<パス>          中間ファイルを置くディレクトリ（既定は、出力先の obj\\<出力ファイル名>）\n"
+		"  --target=<種類>           出力ファイルの種類: exe（既定）、dll\n"
+		"  --subsystem=<種類>        EXE のサブシステム: console（既定）、windows\n"
+		"  -O0、-O2                  最適化しない（既定）、最適化する\n"
 		"  --check                   エラーの検査だけを行う\n"
 		"  --dump-ast                構文木を表示する\n"
 		"  --int-type=<型>           int の型: int32（既定）、int64\n"

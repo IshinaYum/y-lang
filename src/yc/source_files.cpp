@@ -7,22 +7,11 @@
 #include <set>
 
 #include "errors.h"
+#include "handle.h"
 #include "text.h"
 
 namespace yc {
 namespace {
-
-/// <summary>ファイルのハンドルを閉じる。</summary>
-struct FileCloser {
-	/// <summary>unique_ptr で使うハンドルの型。</summary>
-	using pointer = HANDLE;
-
-	/// <summary>ハンドルを閉じる。</summary>
-	void operator()(HANDLE handle) const noexcept
-	{
-		CloseHandle(handle);
-	}
-};
 
 /// <summary>検索のハンドルを閉じる。</summary>
 struct FindCloser {
@@ -50,17 +39,6 @@ struct PathLess {
 		return comparePath(left, right) < 0;
 	}
 };
-
-/// <summary>絶対パスを返す。失敗した場合は FatalError を投げる。</summary>
-std::wstring absolutePath(const std::wstring& path)
-{
-	std::error_code error;
-	const std::filesystem::path result = std::filesystem::absolute(path, error);
-	if (error) {
-		throw FatalError(ExitCode::InternalError, "パス '" + toUtf8(path) + "' を絶対パスに変換できません");
-	}
-	return result.lexically_normal().wstring();
-}
 
 /// <summary>シンボリックリンクまたはジャンクションかどうかを返す。</summary>
 bool isLink(const WIN32_FIND_DATAW& data)
@@ -105,6 +83,21 @@ void findSourceFiles(const std::wstring& root, std::vector<std::wstring>& files)
 
 } // namespace
 
+std::wstring absolutePath(const std::wstring& path)
+{
+	std::error_code error;
+	const std::filesystem::path result = std::filesystem::absolute(path, error);
+	if (error) {
+		throw FatalError(ExitCode::InternalError, "パス '" + toUtf8(path) + "' を絶対パスに変換できません");
+	}
+	return result.lexically_normal().wstring();
+}
+
+bool isSamePath(const std::wstring& left, const std::wstring& right)
+{
+	return comparePath(absolutePath(left), absolutePath(right)) == 0;
+}
+
 std::vector<std::wstring> collectSourceFiles(const CommandLine& commandLine)
 {
 	std::vector<std::wstring> result;
@@ -143,7 +136,7 @@ std::string readSourceFile(const std::wstring& path)
 	if (handle == INVALID_HANDLE_VALUE) {
 		throw FatalError(ExitCode::InternalError, "ファイル '" + toUtf8(path) + "' を開けません");
 	}
-	const std::unique_ptr<HANDLE, FileCloser> closer(handle);
+	const UniqueHandle closer(handle);
 
 	constexpr DWORD bufferSize = 64 * 1024;
 	std::string content;

@@ -41,6 +41,8 @@ using Package = std::unordered_map<std::string_view, const FunctionInfo*>;
 
 /// <summary>変数または引数。</summary>
 struct Local {
+	/// <summary>宣言のノード。</summary>
+	const Node* declaration = nullptr;
 	/// <summary>型。</summary>
 	ValueType type = ValueType::Unknown;
 	/// <summary>const かどうか。</summary>
@@ -336,13 +338,13 @@ private:
 		scopes_.emplace_back();
 		for (const Node* parameter : function.node->children[0]->children) {
 			// 重複は宣言を集めるときに報告している
-			scopes_.back().locals.insert_or_assign(parameter->text, Local{ parameter->type, parameter->isConst, true });
+			scopes_.back().locals.insert_or_assign(parameter->text, Local{ parameter, parameter->type, parameter->isConst, true });
 		}
 
 		Node& block = *function.node->children[2];
 		const Flow flow = checkBlock(block);
 		if (flow.kind == FlowKind::Value) {
-			checkReturnValue(block.children.back()->position, flow.type);
+			checkReturnValue(*block.children.back(), flow.type);
 		} else if (function.returnType != ValueType::None && flow.kind != FlowKind::Return && flow.kind != FlowKind::Endless) {
 			// 最後の文の位置とする。文が無い場合は閉じかっこの位置
 			const SourcePosition& position = block.children.empty() ? block.namePosition : block.children.back()->position;
@@ -351,15 +353,17 @@ private:
 	}
 
 	/// <summary>関数が返す値の型を調べる。</summary>
-	void checkReturnValue(const SourcePosition& position, ValueType type)
+	void checkReturnValue(Node& value, ValueType type)
 	{
 		if (type == ValueType::Unknown) return;
 		const ValueType expected = function_->returnType;
 		if (expected == ValueType::None) {
-			report(ErrorCode::UnexpectedReturnValue, position, "戻り値の型を省略した関数で、値を返しています");
+			report(ErrorCode::UnexpectedReturnValue, value.position, "戻り値の型を省略した関数で、値を返しています");
 		} else if (!canConvert(type, expected)) {
-			report(ErrorCode::ReturnTypeMismatch, position,
+			report(ErrorCode::ReturnTypeMismatch, value.position,
 				"戻り値の型 " + quoted(expected) + " へ、" + quoted(type) + " から暗黙的に変換できません");
+		} else {
+			value.convertedType = expected;
 		}
 	}
 
@@ -445,13 +449,16 @@ private:
 		node.type = declared != ValueType::None ? declared : initial;
 
 		if (findLocal(node.text)) reportDuplicateVariable(node);
-		scopes_.back().locals.insert_or_assign(node.text, Local{ node.type, node.isConst, false });
+		scopes_.back().locals.insert_or_assign(node.text, Local{ &node, node.type, node.isConst, false });
 	}
 
 	/// <summary>代入できる型かどうかを調べる。</summary>
-	void checkAssignable(const Node& value, ValueType from, ValueType to)
+	void checkAssignable(Node& value, ValueType from, ValueType to)
 	{
-		if (canConvert(from, to)) return;
+		if (canConvert(from, to)) {
+			value.convertedType = to;
+			return;
+		}
 		report(ErrorCode::AssignmentTypeMismatch, value.position,
 			"変数の型 " + quoted(to) + " へ、" + quoted(from) + " から暗黙的に変換できません");
 	}
@@ -521,7 +528,7 @@ private:
 	void checkReturn(Node& node)
 	{
 		if (Node* value = node.children[0]) {
-			checkReturnValue(value->position, checkValue(*value));
+			checkReturnValue(*value, checkValue(*value));
 		} else if (function_->returnType != ValueType::None) {
 			report(ErrorCode::MissingReturnValue, node.position, "戻り値の型がある関数の return に、値がありません");
 		}
@@ -582,7 +589,15 @@ private:
 				+ quoted(elseFlow.type) + " が異なるため、" + quoted(*type) + " に変換して揃えます");
 		}
 		node.type = *type;
+		valueNode(*node.children[1]).convertedType = *type;
+		valueNode(*elseBody).convertedType = *type;
 		return { FlowKind::Value, node.type };
+	}
+
+	/// <summary>値を返す if の本体で、値になるノードを返す。</summary>
+	static Node& valueNode(Node& body)
+	{
+		return body.kind == NodeKind::Block ? *body.children.back() : body;
 	}
 
 	/// <summary>エラーのある if の結果を返す。後のエラーを抑えるため、型の分からない値とする。</summary>
@@ -620,10 +635,11 @@ private:
 	}
 
 	/// <summary>修飾の無い名前が指すものを探す。</summary>
-	Resolved resolveName(const Node& node)
+	Resolved resolveName(Node& node)
 	{
 		if (const Local* local = findLocal(node.text)) {
 			classifyLocal(node, *local);
+			node.declaration = local->declaration;
 			return { local, nullptr };
 		}
 
@@ -639,6 +655,7 @@ private:
 		}
 		if (found) {
 			classify(node, TokenKind::Function);
+			node.declaration = found->node;
 			return { nullptr, found };
 		}
 
@@ -685,6 +702,7 @@ private:
 			classify(*members[i], TokenKind::Package);
 		}
 		classify(node, TokenKind::Function);
+		node.declaration = function->node;
 		return { nullptr, function };
 	}
 
@@ -754,7 +772,7 @@ private:
 	/// <summary>整数リテラルの型を返し、値の範囲を調べる。</summary>
 	/// <param name="node">リテラルのノード。</param>
 	/// <param name="isNegative">直前に単項の - があるかどうか。</param>
-	ValueType integerLiteralType(const Node& node, bool isNegative)
+	ValueType integerLiteralType(Node& node, bool isNegative)
 	{
 		uint64_t value = 0;
 		const char* end = node.text.data() + node.text.size();
@@ -767,6 +785,7 @@ private:
 			if (type == ValueType::Unknown) return type;
 		}
 
+		node.integerValue = value;
 		const uint32_t bits = integerBits(type);
 		uint64_t limit = isSigned(type) ? (uint64_t{ 1 } << (bits - 1)) - 1 : UINT64_MAX >> (64 - bits);
 		if (isNegative) limit = isSigned(type) ? limit + 1 : 0;
@@ -778,16 +797,16 @@ private:
 	}
 
 	/// <summary>浮動小数リテラルの型を返し、値の範囲を調べる。</summary>
-	ValueType floatLiteralType(const Node& node)
+	ValueType floatLiteralType(Node& node)
 	{
 		// 小数点の文字がロケールで変わらないようにする
 		static const _locale_t locale = _create_locale(LC_ALL, "C");
 		const size_t suffix = node.text.find('f');
 		const std::string digits = node.text.substr(0, suffix);
 		const bool isFloat = suffix != std::string::npos && node.text.substr(suffix) == "f32";
-		const bool isInfinite = isFloat ? std::isinf(_strtof_l(digits.c_str(), nullptr, locale)) : std::isinf(_strtod_l(digits.c_str(), nullptr, locale));
+		node.floatValue = isFloat ? _strtof_l(digits.c_str(), nullptr, locale) : _strtod_l(digits.c_str(), nullptr, locale);
 		const ValueType type = isFloat ? ValueType::Float : ValueType::Double;
-		if (isInfinite) {
+		if (std::isinf(node.floatValue)) {
 			report(ErrorCode::FloatOutOfRange, node.position, "浮動小数リテラル '" + node.text + "' の値が " + quoted(type) + " の範囲に収まりません");
 		}
 		return type;
@@ -900,7 +919,7 @@ private:
 	}
 
 	/// <summary>二項演算の型を返す。</summary>
-	/// <param name="node">エラーの位置に使うノード。</param>
+	/// <param name="node">Binary または Assignment のノード。</param>
 	/// <param name="op">演算子。複合代入の場合は '=' を除いたもの。</param>
 	/// <param name="left">左側の型。</param>
 	/// <param name="right">右側の型。</param>
@@ -936,6 +955,8 @@ private:
 				left, right, " を揃えられません");
 			return failed;
 		}
+		node.children[0]->convertedType = *type;
+		node.children[1]->convertedType = *type;
 		return isComparison ? ValueType::Bool : *type;
 	}
 
@@ -1022,7 +1043,10 @@ private:
 		for (size_t i = 0; i < count; ++i) {
 			Node& argument = *node.children[i + 1];
 			const ValueType type = checkValue(argument);
-			if (isCountCorrect && !canConvert(type, function->parameters[i])) {
+			if (!isCountCorrect) continue;
+			if (canConvert(type, function->parameters[i])) {
+				argument.convertedType = function->parameters[i];
+			} else {
 				report(ErrorCode::ArgumentTypeMismatch, argument.position,
 					"引数の型 " + quoted(function->parameters[i]) + " へ、" + quoted(type) + " から暗黙的に変換できません");
 			}

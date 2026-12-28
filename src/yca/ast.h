@@ -1,4 +1,4 @@
-﻿// ast.h : 構文木（yca の内部だけで使う。公開 API には出さない）
+﻿// ast.h : 構文木。外からは INode を通して読む
 #pragma once
 #include <cstdint>
 #include <deque>
@@ -9,60 +9,12 @@
 
 #include "diagnostics.h"
 #include "types.h"
+#include "yca.h"
 
 namespace yca {
 
-/// <summary>
-/// ノードの種類。コメントは「text の内容 [子ノードの並び]」を表す。
-/// 「?」の付いた子ノードは省略可能で、省略した場合は nullptr が入る（子ノードの番号は変わらない）。
-/// </summary>
-enum class NodeKind {
-	CompilationUnit,     // [宣言...]
-	PackageDeclaration,  // パッケージ名
-	UsingDeclaration,    // パッケージ名
-	ImportDeclaration,   // DLL のパス [ExternFunction...]
-	ExternFunction,      // 関数名 [ParameterList, 戻り値の型?]。detail は DLL 内の名前
-	Function,            // 関数名 [ParameterList, 戻り値の型?, Block]
-	ParameterList,       // [Parameter...]
-	Parameter,           // 引数名 [型]
-	Type,                // 型名 [型引数?]
-	Block,               // [文...]。末尾が式そのもの（ExpressionStatement でない）の場合は、それがブロックの値
-	Variable,            // 変数名 [型?, 初期値]
-	ExpressionStatement, // [式]。セミコロンで終わる式
-	IfStatement,         // [条件式, 本体, else の本体?]
-	IfExpression,        // [条件式, 値, else の値?]
-	While,               // [条件式, 本体]
-	Loop,                // [本体, 後置の条件式?]
-	For,                 // [初期化?, 条件式?, 更新式?, 本体]
-	Break,
-	Continue,
-	Return,              // [式?]
-	IntegerLiteral,      // 接尾辞を含む文字列
-	FloatLiteral,        // 接尾辞を含む文字列
-	BoolLiteral,         // true / false
-	StringLiteral,       // 内容。detail は接尾辞
-	Name,                // 名前
-	Parenthesized,       // [式]
-	Prefix,              // 演算子 [式]
-	Postfix,             // 演算子 [式]
-	Binary,              // 演算子 [左, 右]
-	Assignment,          // 演算子 [左, 右]
-	Call,                // [呼び出す式, 引数...]
-	Index,               // [式, 添え字]
-	Member,              // メンバー名 [式]
-	Cast,                // [型, 式]
-	Error,               // 解析できなかった部分
-};
-
-/// <summary>関数のアクセス修飾子。</summary>
-enum class Access {
-	None,
-	Public,
-	Internal,
-};
-
 /// <summary>構文木のノード。Ast が所有する。</summary>
-struct Node {
+struct Node final : INode {
 	/// <summary>種類。</summary>
 	NodeKind kind = NodeKind::Error;
 	/// <summary>開始位置。</summary>
@@ -81,8 +33,43 @@ struct Node {
 	bool isConst = false;
 	/// <summary>意味解析で決めた型。型の無いノードと、意味解析をしていない場合は None。</summary>
 	ValueType type = ValueType::None;
+	/// <summary>暗黙変換した後の型。変換しない場合は None。</summary>
+	ValueType convertedType = ValueType::None;
+	/// <summary>名前が指す宣言。</summary>
+	const Node* declaration = nullptr;
+	/// <summary>整数リテラルの値。</summary>
+	uint64_t integerValue = 0;
+	/// <summary>浮動小数リテラルの値。</summary>
+	double floatValue = 0;
 	/// <summary>子ノード。</summary>
 	std::vector<Node*> children;
+
+	/// <summary>INode::getKind の実装。</summary>
+	NodeKind getKind() const noexcept override;
+	/// <summary>INode::getType の実装。</summary>
+	ValueType getType() const noexcept override;
+	/// <summary>INode::getConvertedType の実装。</summary>
+	ValueType getConvertedType() const noexcept override;
+	/// <summary>INode::getLocation の実装。</summary>
+	Location getLocation() const noexcept override;
+	/// <summary>INode::getAccess の実装。</summary>
+	Access getAccess() const noexcept override;
+	/// <summary>INode::isConstant の実装。</summary>
+	bool isConstant() const noexcept override;
+	/// <summary>INode::getText の実装。</summary>
+	const char* getText(uint32_t* length) const noexcept override;
+	/// <summary>INode::getDetail の実装。</summary>
+	const char* getDetail(uint32_t* length) const noexcept override;
+	/// <summary>INode::getIntegerValue の実装。</summary>
+	uint64_t getIntegerValue() const noexcept override;
+	/// <summary>INode::getFloatValue の実装。</summary>
+	double getFloatValue() const noexcept override;
+	/// <summary>INode::getDeclaration の実装。</summary>
+	const INode* getDeclaration() const noexcept override;
+	/// <summary>INode::getChildCount の実装。</summary>
+	uint32_t getChildCount() const noexcept override;
+	/// <summary>INode::getChild の実装。</summary>
+	const INode* getChild(uint32_t index) const noexcept override;
 };
 
 /// <summary>1 つのソースの構文木。すべてのノードを所有する。</summary>

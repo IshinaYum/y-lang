@@ -1,0 +1,869 @@
+﻿// code_generator.cpp : 構文木から LLVM IR を作る
+// LLVM のヘッダーと windows.h のマクロが衝突するので、pch.h を使わない
+#include "code_generator.h"
+
+#include <cmath>
+#include <map>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Module.h"
+
+#include "errors.h"
+
+namespace yc {
+namespace {
+
+using yca::INode;
+using yca::NodeKind;
+using yca::ValueType;
+
+constexpr const char* stringEqualsName = "$yc.stringEquals";
+
+// 文字列の値が指す位置より前にある、長さのバイト数
+constexpr uint64_t stringHeaderSize = 8;
+
+/// <summary>符号付き整数型かどうかを返す。</summary>
+bool isSigned(ValueType type)
+{
+	return type == ValueType::Int8 || type == ValueType::Int16 || type == ValueType::Int32 || type == ValueType::Int64;
+}
+
+/// <summary>浮動小数点型かどうかを返す。</summary>
+bool isFloating(ValueType type)
+{
+	return type == ValueType::Float || type == ValueType::Double;
+}
+
+/// <summary>文字列型の 1 単位のビット数を返す。文字列型でない場合は 0。</summary>
+uint32_t stringUnitBits(ValueType type)
+{
+	switch (type) {
+	case ValueType::String8: return 8;
+	case ValueType::String16: return 16;
+	case ValueType::String32: return 32;
+	default: return 0;
+	}
+}
+
+/// <summary>UTF-8 の文字列を、1 単位が指定したビット数の UTF-8・UTF-16・UTF-32 に変換する。</summary>
+/// <param name="text">正しい UTF-8（字句解析で検査済み）。</param>
+/// <param name="bits">8、16、32 のいずれか。</param>
+std::vector<uint32_t> encode(std::string_view text, uint32_t bits)
+{
+	std::vector<uint32_t> result;
+	for (size_t i = 0; i < text.size();) {
+		const uint32_t lead = static_cast<unsigned char>(text[i++]);
+		if (bits == 8 || lead < 0x80) {
+			result.push_back(lead);
+			continue;
+		}
+		uint32_t value = lead >= 0xF0 ? lead & 0x07 : lead >= 0xE0 ? lead & 0x0F : lead & 0x1F;
+		while (i < text.size() && (static_cast<unsigned char>(text[i]) & 0xC0) == 0x80) {
+			value = value << 6 | (static_cast<unsigned char>(text[i++]) & 0x3F);
+		}
+		if (bits == 16 && value >= 0x10000) {
+			result.push_back(0xD800 + ((value - 0x10000) >> 10));
+			result.push_back(0xDC00 + ((value - 0x10000) & 0x3FF));
+		} else {
+			result.push_back(value);
+		}
+	}
+	return result;
+}
+
+/// <summary>かっこを除いた式を返す。</summary>
+const INode& withoutParentheses(const INode& node)
+{
+	const INode* result = &node;
+	while (result->getKind() == NodeKind::Parenthesized) result = result->getChild(0);
+	return *result;
+}
+
+/// <summary>モジュールへの、型・関数・文字列の追加。</summary>
+class ModuleGenerator {
+public:
+	/// <summary>追加するモジュールを指定して作る。</summary>
+	ModuleGenerator(llvm::Module& module, const Program& program, const CodeOptions& options)
+		: module_(module), program_(program), options_(options)
+	{
+	}
+
+	/// <summary>LLVM の型と定数の所有者を返す。</summary>
+	llvm::LLVMContext& context() const
+	{
+		return module_.getContext();
+	}
+
+	/// <summary>変数や式の値に使う LLVM の型を返す。</summary>
+	llvm::Type* typeOf(ValueType type) const
+	{
+		switch (type) {
+		case ValueType::Int8:
+		case ValueType::UInt8:
+		case ValueType::Char8:
+			return llvm::Type::getInt8Ty(context());
+		case ValueType::Int16:
+		case ValueType::UInt16:
+		case ValueType::Char16:
+			return llvm::Type::getInt16Ty(context());
+		case ValueType::Int32:
+		case ValueType::UInt32:
+		case ValueType::Char32:
+			return llvm::Type::getInt32Ty(context());
+		case ValueType::Int64:
+		case ValueType::UInt64:
+		case ValueType::Handle:
+			return llvm::Type::getInt64Ty(context());
+		case ValueType::Float:
+			return llvm::Type::getFloatTy(context());
+		case ValueType::Double:
+			return llvm::Type::getDoubleTy(context());
+		case ValueType::Bool:
+			return llvm::Type::getInt1Ty(context());
+		case ValueType::String8:
+		case ValueType::String16:
+		case ValueType::String32:
+			return llvm::PointerType::getUnqual(context());
+		case ValueType::None:
+		case ValueType::Unknown:
+			break;
+		}
+		return llvm::Type::getVoidTy(context());
+	}
+
+	/// <summary>引数と戻り値に使う LLVM の型を返す。</summary>
+	llvm::Type* abiTypeOf(ValueType type) const
+	{
+		// C++ の bool に合わせる
+		return type == ValueType::Bool ? llvm::Type::getInt8Ty(context()) : typeOf(type);
+	}
+
+	/// <summary>Function または ExternFunction の、LLVM の関数の型を返す。</summary>
+	llvm::FunctionType* functionTypeOf(const INode& function) const
+	{
+		const INode& list = *function.getChild(0);
+		std::vector<llvm::Type*> parameters;
+		for (uint32_t i = 0; i < list.getChildCount(); ++i) {
+			parameters.push_back(abiTypeOf(list.getChild(i)->getType()));
+		}
+		const INode* result = function.getChild(1);
+		return llvm::FunctionType::get(result ? abiTypeOf(result->getType()) : llvm::Type::getVoidTy(context()), parameters, false);
+	}
+
+	/// <summary>y-lang の関数を返す。まだ無い場合は宣言する。</summary>
+	llvm::Function* functionOf(const INode& function) const
+	{
+		std::string name = program_.symbolOf(function);
+		// 組み込み関数と解釈されないように、LLVM の名前の変換を止める
+		if (name.starts_with("llvm.")) name.insert(0, 1, '\1');
+		if (llvm::Function* existing = module_.getFunction(name)) return existing;
+		return createFunction(name, functionTypeOf(function));
+	}
+
+	/// <summary>関数を宣言し、すべての関数に共通の属性を付ける。</summary>
+	llvm::Function* createFunction(const std::string& name, llvm::FunctionType* type) const
+	{
+		llvm::Function* const function = llvm::Function::Create(type, llvm::GlobalValue::ExternalLinkage, name, module_);
+		function->setUWTableKind(llvm::UWTableKind::Default);
+		function->setDoesNotThrow();
+		// CRT の関数の呼び出しに置き換えさせない
+		function->addFnAttr("no-builtins");
+		return function;
+	}
+
+	/// <summary>外部関数のアドレスが入る場所を返す。</summary>
+	llvm::GlobalVariable* importAddressOf(const INode& function) const
+	{
+		const std::string name = "__imp_" + program_.symbolOf(function);
+		if (llvm::GlobalVariable* existing = module_.getNamedGlobal(name)) return existing;
+		// 同じ関数を違う型で宣言できるので、関数ではなくポインタの変数として扱う
+		return new llvm::GlobalVariable(module_, llvm::PointerType::getUnqual(context()), true,
+			llvm::GlobalValue::ExternalLinkage, nullptr, name);
+	}
+
+	/// <summary>文字列を比べる関数を返す。</summary>
+	llvm::Function* stringEquals() const
+	{
+		if (llvm::Function* existing = module_.getFunction(stringEqualsName)) return existing;
+		llvm::Type* const pointer = llvm::PointerType::getUnqual(context());
+		return createFunction(stringEqualsName, llvm::FunctionType::get(llvm::Type::getInt1Ty(context()),
+			{ pointer, pointer, llvm::Type::getInt64Ty(context()) }, false));
+	}
+
+	/// <summary>文字列リテラルの値（最初の文字へのポインタ）を返す。</summary>
+	llvm::Constant* stringOf(std::string_view text, uint32_t bits)
+	{
+		llvm::Constant*& result = strings_[{ bits, std::string(text) }];
+		if (result) return result;
+
+		std::vector<uint32_t> units = encode(text, bits);
+		llvm::Type* const int64 = llvm::Type::getInt64Ty(context());
+		llvm::Constant* const length = llvm::ConstantInt::get(int64, units.size());
+		units.push_back(0);
+		llvm::Constant* characters = nullptr;
+		if (bits == 32) {
+			characters = llvm::ConstantDataArray::get(context(), units);
+		} else if (bits == 16) {
+			std::vector<uint16_t> units16(units.begin(), units.end());
+			characters = llvm::ConstantDataArray::get(context(), units16);
+		} else {
+			std::vector<uint8_t> units8(units.begin(), units.end());
+			characters = llvm::ConstantDataArray::get(context(), units8);
+		}
+		llvm::Constant* const data = llvm::ConstantStruct::getAnon({ length, characters });
+		auto* const variable = new llvm::GlobalVariable(module_, data->getType(), true, llvm::GlobalValue::PrivateLinkage, data, "$string");
+		variable->setAlignment(llvm::Align(stringHeaderSize));
+		variable->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+		result = llvm::ConstantExpr::getPtrAdd(variable, llvm::ConstantInt::get(int64, stringHeaderSize), llvm::GEPNoWrapFlags::inBounds());
+		return result;
+	}
+
+	/// <summary>コード生成の指定を返す。</summary>
+	const CodeOptions& options() const
+	{
+		return options_;
+	}
+
+private:
+	llvm::Module& module_;
+	const Program& program_;
+	const CodeOptions& options_;
+	std::map<std::pair<uint32_t, std::string>, llvm::Constant*> strings_;
+};
+
+/// <summary>関数 1 つの本体の生成。</summary>
+class FunctionGenerator {
+public:
+	/// <summary>生成する関数を指定して作る。</summary>
+	FunctionGenerator(ModuleGenerator& module, const INode& node)
+		: module_(module), node_(node), function_(module.functionOf(node)),
+		entry_(llvm::BasicBlock::Create(module.context(), "entry", function_)), builder_(module.context())
+	{
+	}
+
+	/// <summary>本体を生成する。</summary>
+	void run()
+	{
+		if (module_.options().isDll && node_.getAccess() == yca::Access::Public) {
+			function_->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
+		} else if (module_.options().isWholeProgram) {
+			function_->setLinkage(llvm::GlobalValue::InternalLinkage);
+		}
+
+		// entry には変数の領域だけを置く。先頭にまとめると、LLVM がレジスターに割り当てられる
+		llvm::BasicBlock* const body = createBlock("body");
+		builder_.SetInsertPoint(body);
+		const INode& parameters = *node_.getChild(0);
+		for (uint32_t i = 0; i < parameters.getChildCount(); ++i) {
+			const INode& parameter = *parameters.getChild(i);
+			declareVariable(parameter, fromAbi(function_->getArg(i), parameter.getType()));
+		}
+
+		llvm::Value* const value = emitBlock(*node_.getChild(2));
+		if (!node_.getChild(1)) {
+			builder_.CreateRetVoid();
+		} else if (value) {
+			emitReturn(value);
+		} else {
+			// 値の無い末尾には到達しない（意味解析で検査済み）
+			builder_.CreateUnreachable();
+		}
+		llvm::IRBuilder<>(entry_).CreateBr(body);
+	}
+
+private:
+	/// <summary>繰り返しの、break と continue の移動先。</summary>
+	struct LoopTargets {
+		/// <summary>break の移動先。</summary>
+		llvm::BasicBlock* breakTarget;
+		/// <summary>continue の移動先。</summary>
+		llvm::BasicBlock* continueTarget;
+	};
+
+	// ---- 共通の処理 ----
+
+	/// <summary>基本ブロックを作る。</summary>
+	llvm::BasicBlock* createBlock(const char* name)
+	{
+		return llvm::BasicBlock::Create(module_.context(), name, function_);
+	}
+
+	/// <summary>関数の先頭に変数の領域を作る。</summary>
+	llvm::AllocaInst* createSlot(ValueType type)
+	{
+		return llvm::IRBuilder<>(entry_).CreateAlloca(module_.typeOf(type));
+	}
+
+	/// <summary>Variable または Parameter の領域を作り、最初の値を入れる。</summary>
+	void declareVariable(const INode& declaration, llvm::Value* value)
+	{
+		llvm::AllocaInst* const slot = createSlot(declaration.getType());
+		builder_.CreateStore(value, slot);
+		variables_.emplace(&declaration, slot);
+	}
+
+	/// <summary>名前が指す変数の領域を返す。</summary>
+	llvm::AllocaInst* slotOf(const INode& name) const
+	{
+		return variables_.at(name.getDeclaration());
+	}
+
+	/// <summary>値を、引数と戻り値に使う型に変える。</summary>
+	llvm::Value* toAbi(llvm::Value* value)
+	{
+		return value->getType()->isIntegerTy(1) ? builder_.CreateZExt(value, builder_.getInt8Ty()) : value;
+	}
+
+	/// <summary>引数や戻り値を、式の値に使う型に変える。</summary>
+	llvm::Value* fromAbi(llvm::Value* value, ValueType type)
+	{
+		return type == ValueType::Bool ? builder_.CreateICmpNE(value, builder_.getInt8(0)) : value;
+	}
+
+	/// <summary>関数から戻る。</summary>
+	void emitReturn(llvm::Value* value)
+	{
+		builder_.CreateRet(toAbi(value));
+	}
+
+	/// <summary>条件が成り立たない場合に異常終了する。</summary>
+	void emitCheck(llvm::Value* condition)
+	{
+		llvm::BasicBlock* const next = createBlock("ok");
+		llvm::BasicBlock* const failure = createBlock("trap");
+		builder_.CreateCondBr(condition, next, failure);
+		builder_.SetInsertPoint(failure);
+		// 異常終了した場所が分かるように、最適化で 1 つにまとめさせない
+		builder_.CreateIntrinsicWithoutFolding(llvm::Intrinsic::trap, {})->addFnAttr(llvm::Attribute::NoMerge);
+		builder_.CreateUnreachable();
+		builder_.SetInsertPoint(next);
+	}
+
+	// ---- 文 ----
+
+	/// <summary>ブロックを生成する。</summary>
+	/// <returns>ブロックの値。値が無い場合は nullptr。</returns>
+	llvm::Value* emitBlock(const INode& block)
+	{
+		llvm::Value* value = nullptr;
+		for (uint32_t i = 0; i < block.getChildCount(); ++i) {
+			value = emitStatement(*block.getChild(i));
+		}
+		return value;
+	}
+
+	/// <summary>文、またはブロックを生成する。</summary>
+	/// <returns>文の値。値が無い場合は nullptr。</returns>
+	llvm::Value* emitStatement(const INode& node)
+	{
+		switch (node.getKind()) {
+		case NodeKind::Block:
+			return emitBlock(node);
+		case NodeKind::Variable:
+			declareVariable(node, emitValue(*node.getChild(1)));
+			return nullptr;
+		case NodeKind::ExpressionStatement:
+			emitValue(*node.getChild(0));
+			return nullptr;
+		case NodeKind::While:
+			emitLoop(node.getChild(0), nullptr, *node.getChild(1));
+			return nullptr;
+		case NodeKind::Loop:
+			emitPostConditionLoop(node);
+			return nullptr;
+		case NodeKind::For:
+			if (node.getChild(0)) emitStatement(*node.getChild(0));
+			emitLoop(node.getChild(1), node.getChild(2), *node.getChild(3));
+			return nullptr;
+		case NodeKind::Break:
+			emitJump(loops_.back().breakTarget);
+			return nullptr;
+		case NodeKind::Continue:
+			emitJump(loops_.back().continueTarget);
+			return nullptr;
+		case NodeKind::Return:
+			if (node.getChild(0)) {
+				emitReturn(emitValue(*node.getChild(0)));
+			} else {
+				builder_.CreateRetVoid();
+			}
+			builder_.SetInsertPoint(createBlock("dead"));
+			return nullptr;
+		default:
+			return emitValue(node);
+		}
+	}
+
+	/// <summary>他の場所へ移動する。後に続く、到達しない文のために新しいブロックを始める。</summary>
+	void emitJump(llvm::BasicBlock* target)
+	{
+		builder_.CreateBr(target);
+		builder_.SetInsertPoint(createBlock("dead"));
+	}
+
+	/// <summary>while 文と、for 文の初期化より後を生成する。</summary>
+	/// <param name="condition">条件式。無い場合は nullptr。</param>
+	/// <param name="update">更新式。無い場合は nullptr。</param>
+	/// <param name="body">本体。</param>
+	void emitLoop(const INode* condition, const INode* update, const INode& body)
+	{
+		llvm::BasicBlock* const conditionBlock = createBlock("loop.condition");
+		llvm::BasicBlock* const bodyBlock = createBlock("loop.body");
+		llvm::BasicBlock* const updateBlock = update ? createBlock("loop.update") : conditionBlock;
+		llvm::BasicBlock* const endBlock = createBlock("loop.end");
+
+		builder_.CreateBr(conditionBlock);
+		builder_.SetInsertPoint(conditionBlock);
+		if (condition) {
+			builder_.CreateCondBr(emitValue(*condition), bodyBlock, endBlock);
+		} else {
+			builder_.CreateBr(bodyBlock);
+		}
+		builder_.SetInsertPoint(bodyBlock);
+		loops_.push_back({ endBlock, updateBlock });
+		emitBlock(body);
+		loops_.pop_back();
+		builder_.CreateBr(updateBlock);
+		if (update) {
+			builder_.SetInsertPoint(updateBlock);
+			emitValue(*update);
+			builder_.CreateBr(conditionBlock);
+		}
+		builder_.SetInsertPoint(endBlock);
+	}
+
+	/// <summary>loop 文を生成する。</summary>
+	void emitPostConditionLoop(const INode& node)
+	{
+		const INode* const condition = node.getChild(1);
+		llvm::BasicBlock* const bodyBlock = createBlock("loop.body");
+		llvm::BasicBlock* const conditionBlock = condition ? createBlock("loop.condition") : bodyBlock;
+		llvm::BasicBlock* const endBlock = createBlock("loop.end");
+
+		builder_.CreateBr(bodyBlock);
+		builder_.SetInsertPoint(bodyBlock);
+		loops_.push_back({ endBlock, conditionBlock });
+		emitBlock(*node.getChild(0));
+		loops_.pop_back();
+		builder_.CreateBr(conditionBlock);
+		if (condition) {
+			builder_.SetInsertPoint(conditionBlock);
+			builder_.CreateCondBr(emitValue(*condition), bodyBlock, endBlock);
+		}
+		builder_.SetInsertPoint(endBlock);
+	}
+
+	/// <summary>if 文または if 式を生成する。</summary>
+	/// <returns>if の値。値が無い場合は nullptr。</returns>
+	llvm::Value* emitIf(const INode& node)
+	{
+		const INode* const elseBody = node.getChild(2);
+		llvm::Value* const condition = emitValue(*node.getChild(0));
+		llvm::BasicBlock* const thenBlock = createBlock("if.then");
+		llvm::BasicBlock* const elseBlock = elseBody ? createBlock("if.else") : nullptr;
+		llvm::BasicBlock* const endBlock = createBlock("if.end");
+		// 分岐の途中で抜ける場合も同じ方法で扱えるように、領域を通して値を受け渡す
+		llvm::AllocaInst* const slot = node.getType() == ValueType::None ? nullptr : createSlot(node.getType());
+
+		builder_.CreateCondBr(condition, thenBlock, elseBlock ? elseBlock : endBlock);
+		const auto emitBranch = [&](llvm::BasicBlock* block, const INode& body) {
+			builder_.SetInsertPoint(block);
+			llvm::Value* const value = emitStatement(body);
+			if (slot && value) builder_.CreateStore(value, slot);
+			builder_.CreateBr(endBlock);
+		};
+		emitBranch(thenBlock, *node.getChild(1));
+		if (elseBody) emitBranch(elseBlock, *elseBody);
+		builder_.SetInsertPoint(endBlock);
+		return slot ? builder_.CreateLoad(slot->getAllocatedType(), slot) : nullptr;
+	}
+
+	// ---- 式 ----
+
+	/// <summary>式を生成し、必要な場合は暗黙変換する。</summary>
+	/// <returns>式の値。値を返さない関数の呼び出しなどの場合は nullptr。</returns>
+	llvm::Value* emitValue(const INode& node)
+	{
+		llvm::Value* const value = emitExpression(node);
+		return value ? convert(value, node.getType(), node.getConvertedType()) : nullptr;
+	}
+
+	/// <summary>式を生成する。値は暗黙変換する前のもの。</summary>
+	llvm::Value* emitExpression(const INode& node)
+	{
+		llvm::Type* const type = module_.typeOf(node.getType());
+		switch (node.getKind()) {
+		case NodeKind::IntegerLiteral:
+			return llvm::ConstantInt::get(type, node.getIntegerValue());
+		case NodeKind::FloatLiteral:
+			return llvm::ConstantFP::get(type, node.getFloatValue());
+		case NodeKind::BoolLiteral:
+			return builder_.getInt1(textOf(node) == "true");
+		case NodeKind::StringLiteral:
+			return module_.stringOf(textOf(node), stringUnitBits(node.getType()));
+		case NodeKind::Name:
+			return builder_.CreateLoad(type, slotOf(node));
+		case NodeKind::Parenthesized:
+			return emitValue(*node.getChild(0));
+		case NodeKind::Prefix:
+			return emitPrefix(node);
+		case NodeKind::Postfix:
+			return emitIncrement(node).first;
+		case NodeKind::Binary:
+			return emitBinaryChain(node);
+		case NodeKind::Assignment:
+			return emitAssignment(node);
+		case NodeKind::Call:
+			return emitCall(node);
+		case NodeKind::Cast:
+			return convert(emitValue(*node.getChild(1)), node.getChild(1)->getConvertedType(), node.getType());
+		case NodeKind::IfStatement:
+		case NodeKind::IfExpression:
+			return emitIf(node);
+		default:
+			// 解析でエラーになるので、ここには来ない
+			throw FatalError(ExitCode::InternalError, "内部エラーが発生しました（コード生成に対応していない構文木です）");
+		}
+	}
+
+	/// <summary>値の型を変換する。暗黙変換と cast の両方に使う。</summary>
+	llvm::Value* convert(llvm::Value* value, ValueType from, ValueType to)
+	{
+		if (from == to) return value;
+		llvm::Type* const type = module_.typeOf(to);
+		if (isFloating(from)) {
+			return isFloating(to) ? builder_.CreateFPCast(value, type) : convertToInteger(value, from, to);
+		}
+		if (isFloating(to)) {
+			return isSigned(from) ? builder_.CreateSIToFP(value, type) : builder_.CreateUIToFP(value, type);
+		}
+		return builder_.CreateIntCast(value, type, isSigned(from));
+	}
+
+	/// <summary>浮動小数を整数に変換する。範囲に収まらない場合と NaN の場合は異常終了する。</summary>
+	llvm::Value* convertToInteger(llvm::Value* value, ValueType from, ValueType to)
+	{
+		llvm::Type* const type = module_.typeOf(to);
+		const bool isSignedResult = isSigned(to);
+		const uint32_t bits = type->getIntegerBitWidth();
+		const auto constant = [&](double number) { return llvm::ConstantFP::get(value->getType(), number); };
+
+		// 順序付きの比較は、NaN の場合に必ず false になる
+		llvm::Value* const isBelow = builder_.CreateFCmpOLT(value, constant(std::ldexp(1.0, static_cast<int>(isSignedResult ? bits - 1 : bits))));
+		llvm::Value* isAbove = nullptr;
+		if (!isSignedResult) {
+			isAbove = builder_.CreateFCmpOGT(value, constant(-1.0));
+		} else {
+			const double minimum = -std::ldexp(1.0, static_cast<int>(bits - 1));
+			// 最小値 - 1 を正確に表せない場合、最小値より小さい値は、すべて最小値 - 1 以下になる
+			const bool isExact = bits <= (from == ValueType::Float ? 24U : 53U);
+			isAbove = isExact ? builder_.CreateFCmpOGT(value, constant(minimum - 1)) : builder_.CreateFCmpOGE(value, constant(minimum));
+		}
+		emitCheck(builder_.CreateAnd(isAbove, isBelow));
+		return isSignedResult ? builder_.CreateFPToSI(value, type) : builder_.CreateFPToUI(value, type);
+	}
+
+	/// <summary>前置の単項演算を生成する。</summary>
+	llvm::Value* emitPrefix(const INode& node)
+	{
+		const std::string_view op = textOf(node);
+		if (op == "++" || op == "--") return emitIncrement(node).second;
+		llvm::Value* const value = emitValue(*node.getChild(0));
+		if (op == "+") return value;
+		if (op == "-") return isFloating(node.getType()) ? builder_.CreateFNeg(value) : builder_.CreateNeg(value);
+		return builder_.CreateNot(value); // ! と ~
+	}
+
+	/// <summary>インクリメントまたはデクリメントを生成する。</summary>
+	/// <returns>変更する前の値と、変更した後の値。</returns>
+	std::pair<llvm::Value*, llvm::Value*> emitIncrement(const INode& node)
+	{
+		llvm::AllocaInst* const slot = slotOf(withoutParentheses(*node.getChild(0)));
+		llvm::Value* const before = builder_.CreateLoad(slot->getAllocatedType(), slot);
+		llvm::Value* const one = llvm::ConstantInt::get(slot->getAllocatedType(), 1);
+		llvm::Value* const after = textOf(node) == "++" ? builder_.CreateAdd(before, one) : builder_.CreateSub(before, one);
+		builder_.CreateStore(after, slot);
+		return { before, after };
+	}
+
+	/// <summary>左に連なる二項演算を生成する。長い式で再帰が深くならないように、左側は繰り返しで処理する。</summary>
+	llvm::Value* emitBinaryChain(const INode& node)
+	{
+		std::vector<const INode*> chain;
+		const INode* first = &node;
+		while (first->getKind() == NodeKind::Binary) {
+			chain.push_back(first);
+			first = first->getChild(0);
+		}
+		llvm::Value* value = emitValue(*first);
+		for (auto item = chain.rbegin(); item != chain.rend(); ++item) {
+			const INode& operation = **item;
+			value = emitOperation(textOf(operation), value, operation.getChild(0)->getConvertedType(), *operation.getChild(1));
+			// 全体の値の変換は、呼び出し元で行う
+			if (&operation != &node) value = convert(value, operation.getType(), operation.getConvertedType());
+		}
+		return value;
+	}
+
+	/// <summary>二項演算を生成する。</summary>
+	/// <param name="op">演算子。複合代入の場合は '=' を除いたもの。</param>
+	/// <param name="left">左側の値。</param>
+	/// <param name="type">左側の型。</param>
+	/// <param name="rightNode">右側の式。</param>
+	llvm::Value* emitOperation(std::string_view op, llvm::Value* left, ValueType type, const INode& rightNode)
+	{
+		if (op == "&&" || op == "||") return emitShortCircuit(op == "&&", left, rightNode);
+		llvm::Value* const right = emitValue(rightNode);
+		if (op == "+") return isFloating(type) ? builder_.CreateFAdd(left, right) : builder_.CreateAdd(left, right);
+		if (op == "-") return isFloating(type) ? builder_.CreateFSub(left, right) : builder_.CreateSub(left, right);
+		if (op == "*") return isFloating(type) ? builder_.CreateFMul(left, right) : builder_.CreateMul(left, right);
+		if (op == "/") return isFloating(type) ? builder_.CreateFDiv(left, right) : emitIntegerDivision(left, right, isSigned(type));
+		if (op == "<<" || op == ">>") return emitShift(op == "<<", left, right, isSigned(type));
+		if (op == "&") return builder_.CreateAnd(left, right);
+		if (op == "|") return builder_.CreateOr(left, right);
+		if (op == "^" || op == "^^") return builder_.CreateXor(left, right);
+		return emitComparison(op, left, right, type);
+	}
+
+	/// <summary>左側だけで結果が決まる場合に、右側を評価しない論理演算を生成する。</summary>
+	llvm::Value* emitShortCircuit(bool isAnd, llvm::Value* left, const INode& rightNode)
+	{
+		llvm::BasicBlock* const start = builder_.GetInsertBlock();
+		llvm::BasicBlock* const rightBlock = createBlock("logical.right");
+		llvm::BasicBlock* const endBlock = createBlock("logical.end");
+		builder_.CreateCondBr(left, isAnd ? rightBlock : endBlock, isAnd ? endBlock : rightBlock);
+		builder_.SetInsertPoint(rightBlock);
+		llvm::Value* const right = emitValue(rightNode);
+		llvm::BasicBlock* const rightEnd = builder_.GetInsertBlock();
+		builder_.CreateBr(endBlock);
+
+		builder_.SetInsertPoint(endBlock);
+		llvm::PHINode* const result = builder_.CreatePHI(builder_.getInt1Ty(), 2);
+		result->addIncoming(builder_.getInt1(!isAnd), start);
+		result->addIncoming(right, rightEnd);
+		return result;
+	}
+
+	/// <summary>整数の除算を生成する。ゼロ除算と、符号付き整数の最小値 / -1 は異常終了する。</summary>
+	llvm::Value* emitIntegerDivision(llvm::Value* left, llvm::Value* right, bool isSignedDivision)
+	{
+		llvm::Type* const type = left->getType();
+		llvm::Value* isValid = builder_.CreateICmpNE(right, llvm::ConstantInt::get(type, 0));
+		if (isSignedDivision) {
+			llvm::Value* const isMinimum = builder_.CreateICmpEQ(left,
+				llvm::ConstantInt::get(type, llvm::APInt::getSignedMinValue(type->getIntegerBitWidth())));
+			llvm::Value* const isMinusOne = builder_.CreateICmpEQ(right, llvm::ConstantInt::getAllOnesValue(type));
+			isValid = builder_.CreateAnd(isValid, builder_.CreateNot(builder_.CreateAnd(isMinimum, isMinusOne)));
+		}
+		emitCheck(isValid);
+		return isSignedDivision ? builder_.CreateSDiv(left, right) : builder_.CreateUDiv(left, right);
+	}
+
+	/// <summary>ビットシフトを生成する。シフト量は、左側のビット数で決まる下位のビットだけを使う。</summary>
+	llvm::Value* emitShift(bool isLeft, llvm::Value* left, llvm::Value* amount, bool isSignedShift)
+	{
+		llvm::Type* const type = left->getType();
+		amount = builder_.CreateAnd(amount, llvm::ConstantInt::get(amount->getType(), type->getIntegerBitWidth() - 1));
+		amount = builder_.CreateIntCast(amount, type, false);
+		if (isLeft) return builder_.CreateShl(left, amount);
+		return isSignedShift ? builder_.CreateAShr(left, amount) : builder_.CreateLShr(left, amount);
+	}
+
+	/// <summary>比較を生成する。</summary>
+	llvm::Value* emitComparison(std::string_view op, llvm::Value* left, llvm::Value* right, ValueType type)
+	{
+		if (const uint32_t bits = stringUnitBits(type)) {
+			llvm::Value* const isEqual = builder_.CreateCall(module_.stringEquals(), { left, right, builder_.getInt64(bits / 8) });
+			return op == "==" ? isEqual : builder_.CreateNot(isEqual);
+		}
+		using Predicate = llvm::CmpInst::Predicate;
+		const bool isSignedComparison = isSigned(type);
+		if (isFloating(type)) {
+			// NaN との比較は、!= だけが true になる
+			const Predicate predicate = op == "==" ? Predicate::FCMP_OEQ : op == "!=" ? Predicate::FCMP_UNE : op == "<" ? Predicate::FCMP_OLT
+				: op == "<=" ? Predicate::FCMP_OLE : op == ">" ? Predicate::FCMP_OGT : Predicate::FCMP_OGE;
+			return builder_.CreateFCmp(predicate, left, right);
+		}
+		if (op == "==") return builder_.CreateICmpEQ(left, right);
+		if (op == "!=") return builder_.CreateICmpNE(left, right);
+		if (op == "<") return isSignedComparison ? builder_.CreateICmpSLT(left, right) : builder_.CreateICmpULT(left, right);
+		if (op == "<=") return isSignedComparison ? builder_.CreateICmpSLE(left, right) : builder_.CreateICmpULE(left, right);
+		if (op == ">") return isSignedComparison ? builder_.CreateICmpSGT(left, right) : builder_.CreateICmpUGT(left, right);
+		return isSignedComparison ? builder_.CreateICmpSGE(left, right) : builder_.CreateICmpUGE(left, right);
+	}
+
+	/// <summary>代入を生成する。</summary>
+	llvm::Value* emitAssignment(const INode& node)
+	{
+		const std::string_view op = textOf(node);
+		const INode& right = *node.getChild(1);
+		llvm::AllocaInst* const slot = slotOf(withoutParentheses(*node.getChild(0)));
+		llvm::Value* value = nullptr;
+		if (op == "=") {
+			value = emitValue(right);
+		} else {
+			// 左側の値を読んでから、右側を評価する
+			llvm::Value* const left = builder_.CreateLoad(slot->getAllocatedType(), slot);
+			value = emitOperation(op.substr(0, op.size() - 1), left, node.getType(), right);
+		}
+		builder_.CreateStore(value, slot);
+		return value;
+	}
+
+	/// <summary>関数呼び出しを生成する。</summary>
+	llvm::Value* emitCall(const INode& node)
+	{
+		const INode& function = *withoutParentheses(*node.getChild(0)).getDeclaration();
+		std::vector<llvm::Value*> arguments;
+		for (uint32_t i = 1; i < node.getChildCount(); ++i) {
+			arguments.push_back(toAbi(emitValue(*node.getChild(i))));
+		}
+
+		llvm::FunctionType* const type = module_.functionTypeOf(function);
+		llvm::Value* callee = nullptr;
+		if (function.getKind() == NodeKind::ExternFunction) {
+			callee = builder_.CreateLoad(builder_.getPtrTy(), module_.importAddressOf(function));
+		} else {
+			callee = module_.functionOf(function);
+		}
+		llvm::CallInst* const call = builder_.CreateCall(type, callee, arguments);
+		return type->getReturnType()->isVoidTy() ? nullptr : fromAbi(call, node.getType());
+	}
+
+	ModuleGenerator& module_;
+	const INode& node_;
+	llvm::Function* function_;
+	llvm::BasicBlock* entry_;
+	llvm::IRBuilder<> builder_;
+	std::unordered_map<const INode*, llvm::AllocaInst*> variables_;
+	std::vector<LoopTargets> loops_;
+};
+
+/// <summary>EXE の開始位置の関数を作る。entrypoint を呼び、戻り値を終了コードにする。</summary>
+void generateStart(llvm::Module& module, const ModuleGenerator& generator, const INode& entrypoint)
+{
+	llvm::LLVMContext& context = module.getContext();
+	llvm::Function* const start = generator.createFunction("$yc.start", llvm::FunctionType::get(llvm::Type::getVoidTy(context), false));
+	llvm::IRBuilder<> builder(llvm::BasicBlock::Create(context, "entry", start));
+	llvm::Value* const result = builder.CreateCall(generator.functionOf(entrypoint));
+	const std::string name = "__imp_" + Program::importSymbol("kernel32.dll", "ExitProcess");
+	llvm::GlobalVariable* address = module.getNamedGlobal(name);
+	if (!address) {
+		address = new llvm::GlobalVariable(module, builder.getPtrTy(), true, llvm::GlobalValue::ExternalLinkage, nullptr, name);
+	}
+	builder.CreateCall(llvm::FunctionType::get(builder.getVoidTy(), { builder.getInt32Ty() }, false),
+		builder.CreateLoad(builder.getPtrTy(), address), { result });
+	builder.CreateUnreachable();
+}
+
+/// <summary>2 つの文字列の長さと内容を比べる関数を作る。</summary>
+void generateStringEquals(const ModuleGenerator& generator)
+{
+	llvm::Function* const function = generator.stringEquals();
+	if (generator.options().isWholeProgram) function->setLinkage(llvm::GlobalValue::InternalLinkage);
+	llvm::Value* const left = function->getArg(0);
+	llvm::Value* const right = function->getArg(1);
+
+	const auto createBlock = [&](const char* name) { return llvm::BasicBlock::Create(generator.context(), name, function); };
+	llvm::BasicBlock* const entry = createBlock("entry");
+	llvm::BasicBlock* const start = createBlock("start");
+	llvm::BasicBlock* const condition = createBlock("condition");
+	llvm::BasicBlock* const body = createBlock("body");
+	llvm::BasicBlock* const equal = createBlock("equal");
+	llvm::BasicBlock* const different = createBlock("different");
+
+	llvm::IRBuilder<> builder(entry);
+	const auto lengthOf = [&](llvm::Value* text) {
+		return builder.CreateLoad(builder.getInt64Ty(), builder.CreateGEP(builder.getInt8Ty(), text, builder.getInt64(0 - stringHeaderSize)));
+	};
+	llvm::Value* const length = lengthOf(left);
+	builder.CreateCondBr(builder.CreateICmpEQ(length, lengthOf(right)), start, different);
+
+	builder.SetInsertPoint(start);
+	llvm::Value* const size = builder.CreateMul(length, function->getArg(2));
+	builder.CreateBr(condition);
+
+	builder.SetInsertPoint(condition);
+	llvm::PHINode* const index = builder.CreatePHI(builder.getInt64Ty(), 2);
+	builder.CreateCondBr(builder.CreateICmpEQ(index, size), equal, body);
+
+	builder.SetInsertPoint(body);
+	const auto byteOf = [&](llvm::Value* text) {
+		return builder.CreateLoad(builder.getInt8Ty(), builder.CreateGEP(builder.getInt8Ty(), text, index));
+	};
+	llvm::Value* const isSame = builder.CreateICmpEQ(byteOf(left), byteOf(right));
+	index->addIncoming(builder.getInt64(0), start);
+	index->addIncoming(builder.CreateAdd(index, builder.getInt64(1)), body);
+	builder.CreateCondBr(isSame, condition, different);
+
+	builder.SetInsertPoint(equal);
+	builder.CreateRet(builder.getTrue());
+	builder.SetInsertPoint(different);
+	builder.CreateRet(builder.getFalse());
+}
+
+// 大きなスタックを使う関数の先頭で、LLVM が呼び出す関数。
+// rax バイトの領域を 1 ページ（4096 バイト）ずつ順に触り、スタックを伸ばす。rax を含むすべてのレジスターを変えない
+constexpr const char* stackProbe = R"(
+	.text
+	.globl __chkstk
+	.p2align 4
+__chkstk:
+	pushq %rcx
+	pushq %rax
+	cmpq $4096, %rax
+	leaq 24(%rsp), %rcx
+	jb 1f
+2:
+	subq $4096, %rcx
+	orq $0, (%rcx)
+	subq $4096, %rax
+	cmpq $4096, %rax
+	ja 2b
+1:
+	subq %rax, %rcx
+	orq $0, (%rcx)
+	popq %rax
+	popq %rcx
+	retq
+)";
+
+} // namespace
+
+void generateSource(llvm::Module& module, const Program& program, size_t sourceIndex, const CodeOptions& options)
+{
+	ModuleGenerator generator(module, program, options);
+	const INode& root = *program.sources()[sourceIndex];
+	std::vector<const INode*> functions;
+	for (uint32_t i = 0; i < root.getChildCount(); ++i) {
+		const INode* const child = root.getChild(i);
+		if (child->getKind() != NodeKind::Function) continue;
+		functions.push_back(child);
+		generator.functionOf(*child);
+	}
+	for (const INode* function : functions) {
+		FunctionGenerator(generator, *function).run();
+	}
+}
+
+void generateRuntime(llvm::Module& module, const Program& program, const CodeOptions& options)
+{
+	const ModuleGenerator generator(module, program, options);
+	if (!options.isDll) generateStart(module, generator, *program.entrypoint());
+	generateStringEquals(generator);
+	module.appendModuleInlineAsm(llvm::StringRef(stackProbe));
+	// 浮動小数を使うと、LLVM が参照するシンボル
+	new llvm::GlobalVariable(module, llvm::Type::getInt32Ty(module.getContext()), true, llvm::GlobalValue::ExternalLinkage,
+		llvm::ConstantInt::get(llvm::Type::getInt32Ty(module.getContext()), 0), "_fltused");
+}
+
+} // namespace yc

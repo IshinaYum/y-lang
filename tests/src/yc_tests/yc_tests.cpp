@@ -1,61 +1,19 @@
 ﻿// yc_tests.cpp : yc のテスト
 #include "pch.h"
 
-#include <fstream>
-
 #include <CppUnitTest.h>
 
 #include "command_line.h"
 #include "compiler.h"
 #include "errors.h"
 #include "source_files.h"
+#include "test_support.h"
 #include "text.h"
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 namespace yc_tests {
 namespace {
-
-/// <summary>テストの間だけ存在する一時ディレクトリ。</summary>
-class TemporaryDirectory {
-public:
-	/// <summary>ディレクトリを作る。</summary>
-	TemporaryDirectory()
-	{
-		static int count = 0;
-		path_ = std::filesystem::temp_directory_path()
-			/ (L"yc_tests_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64()) + L"_" + std::to_wstring(++count));
-		std::filesystem::create_directories(path_);
-	}
-
-	/// <summary>ディレクトリを中身ごと削除する。</summary>
-	~TemporaryDirectory()
-	{
-		std::error_code error;
-		std::filesystem::remove_all(path_, error);
-	}
-
-	TemporaryDirectory(const TemporaryDirectory&) = delete;
-	TemporaryDirectory& operator=(const TemporaryDirectory&) = delete;
-
-	/// <summary>ファイルを作り、そのパスを返す。</summary>
-	std::wstring write(const std::wstring& name, std::string_view content = "") const
-	{
-		const std::filesystem::path file = path_ / name;
-		std::filesystem::create_directories(file.parent_path());
-		std::ofstream(file, std::ios::binary) << content;
-		return file.wstring();
-	}
-
-	/// <summary>ディレクトリのパスを返す。</summary>
-	const std::filesystem::path& path() const
-	{
-		return path_;
-	}
-
-private:
-	std::filesystem::path path_;
-};
 
 /// <summary>処理が、指定した終了コードの FatalError を投げることを確認する。</summary>
 template <typename Function>
@@ -68,59 +26,6 @@ void assertFatal(yc::ExitCode expected, Function&& function)
 		return;
 	}
 	Assert::Fail(L"FatalError が発生しない");
-}
-
-/// <summary>yc.exe の実行結果。</summary>
-struct ProcessResult {
-	/// <summary>終了コード。</summary>
-	int exitCode = -1;
-	/// <summary>標準出力。</summary>
-	std::string output;
-	/// <summary>標準エラー出力。</summary>
-	std::string error;
-};
-
-/// <summary>テストの DLL と同じフォルダにある yc.exe を実行する。</summary>
-/// <param name="arguments">コマンドラインの引数。</param>
-/// <param name="directory">作業フォルダ。出力を受け取るファイルもここに作る。</param>
-ProcessResult runCompiler(const std::wstring& arguments, const TemporaryDirectory& directory)
-{
-	HMODULE module = nullptr;
-	Assert::IsTrue(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-		reinterpret_cast<LPCWSTR>(&runCompiler), &module));
-	wchar_t modulePath[MAX_PATH];
-	Assert::AreNotEqual(DWORD{ 0 }, GetModuleFileNameW(module, modulePath, MAX_PATH));
-	const std::filesystem::path executable = std::filesystem::path(modulePath).parent_path() / L"yc.exe";
-	Assert::IsTrue(std::filesystem::exists(executable), L"yc.exe が無い。ソリューション全体をビルドすること");
-
-	const std::filesystem::path outputPath = directory.path() / L"stdout.txt";
-	const std::filesystem::path errorPath = directory.path() / L"stderr.txt";
-	SECURITY_ATTRIBUTES inherit{ sizeof(inherit), nullptr, TRUE };
-	const auto create = [&](const std::filesystem::path& path) {
-		return CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-	};
-	STARTUPINFOW startup{};
-	startup.cb = sizeof(startup);
-	startup.dwFlags = STARTF_USESTDHANDLES;
-	startup.hStdOutput = create(outputPath);
-	startup.hStdError = create(errorPath);
-
-	std::wstring commandLine = L"\"" + executable.wstring() + L"\" " + arguments;
-	PROCESS_INFORMATION process{};
-	const BOOL started = CreateProcessW(executable.c_str(), commandLine.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-		nullptr, directory.path().c_str(), &startup, &process);
-	CloseHandle(startup.hStdOutput);
-	CloseHandle(startup.hStdError);
-	Assert::IsTrue(started, L"yc.exe を起動できない");
-
-	const DWORD wait = WaitForSingleObject(process.hProcess, 30000);
-	if (wait != WAIT_OBJECT_0) TerminateProcess(process.hProcess, 99);
-	DWORD exitCode = 0;
-	GetExitCodeProcess(process.hProcess, &exitCode);
-	CloseHandle(process.hThread);
-	CloseHandle(process.hProcess);
-	Assert::AreEqual(DWORD{ WAIT_OBJECT_0 }, wait, L"yc.exe が終了しない");
-	return { static_cast<int>(exitCode), yc::readSourceFile(outputPath.wstring()), yc::readSourceFile(errorPath.wstring()) };
 }
 
 } // namespace
@@ -139,6 +44,8 @@ public:
 		Assert::IsTrue(result.analysis.stringType == yca::StringType::String16);
 		Assert::IsTrue(result.analysis.stringNewline == yca::StringNewline::Lf);
 		Assert::AreEqual(size_t{ 1 }, result.sourceFiles.size());
+		Assert::IsTrue(result.target == yc::Target::Exe && result.subsystem == yc::Subsystem::Console && !result.optimize);
+		Assert::IsTrue(result.output.empty() && result.objectDirectory.empty());
 	}
 
 	/// <summary>オプションとソースファイルを、順序によらず指定できること。</summary>
@@ -153,6 +60,18 @@ public:
 		Assert::IsTrue(result.analysis.stringNewline == yca::StringNewline::CrLf);
 		Assert::IsTrue(result.sourceFiles == std::vector<std::wstring>{ L"a.y", L"b.y" });
 		Assert::IsTrue(result.sourceDirectories == std::vector<std::wstring>{ L"x", L"y=z" });
+	}
+
+	/// <summary>出力に関するオプション。</summary>
+	TEST_METHOD(OutputOptions)
+	{
+		const yc::CommandLine exe = yc::parseCommandLine({ L"--src-dir=x", L"-o", L"out\\a b.exe", L"--obj-dir=tmp", L"--subsystem=windows", L"-O2" });
+		Assert::IsTrue(exe.output == L"out\\a b.exe" && exe.objectDirectory == L"tmp");
+		Assert::IsTrue(exe.subsystem == yc::Subsystem::Windows && exe.optimize);
+		const yc::CommandLine dll = yc::parseCommandLine({ L"a.y", L"--target=dll", L"-O0" });
+		Assert::IsTrue(dll.target == yc::Target::Dll && !dll.optimize);
+		// --check の場合は出力しないので、-o を省略できる
+		Assert::IsTrue(yc::parseCommandLine({ L"--src-dir=x", L"--check" }).checkOnly);
 	}
 
 	/// <summary>--help と --version には、ソースファイルが不要なこと。</summary>
@@ -182,8 +101,22 @@ public:
 			{ L"a.y", L"--int-type=INT32" },
 			{ L"a.y", L"--int-type=int32", L"--int-type=int64" },
 			{ L"--src-dir" },
-			{ L"a.y", L"-o", L"a.exe" },
-			{ L"a.y", L"--target=dll" },
+			{ L"--src-dir=x" },
+			{ L"a.y", L"-o" },
+			{ L"a.y", L"-o", L"" },
+			{ L"a.y", L"-o", L"--check" },
+			{ L"a.y", L"-o", L"dir\\" },
+			{ L"a.y", L"-o", L"a.exe", L"-o", L"b.exe" },
+			{ L"a.y", L"--obj-dir" },
+			{ L"a.y", L"--target=lib" },
+			{ L"a.y", L"--subsystem=native" },
+			{ L"a.y", L"--subsystem=console", L"--target=dll" },
+			{ L"a.y", L"-O1" },
+			{ L"a.y", L"-O0", L"-O2" },
+			{ L"a.y", L"-O2", L"-O2" },
+			{ L"a.y", L"-r", L"b.dll" },
+			{ L"a.y", L"-g" },
+			{ L"a.y", L"--warn=all" },
 		};
 		for (const auto& arguments : cases) {
 			assertFatal(yc::ExitCode::CommandLineError, [&] { yc::parseCommandLine(arguments); });
@@ -343,16 +276,6 @@ public:
 		const TemporaryDirectory directory;
 		directory.write(L"a.y", "package p; public func entrypoint(): int32 { 0 }");
 		Assert::AreEqual(1, runCompiler(L"--check --int-type=int64 a.y", directory).exitCode);
-	}
-
-	/// <summary>コード生成が未実装の間は、--check が無い場合を成功として扱わないこと。</summary>
-	TEST_METHOD(CodeGenerationIsNotImplemented)
-	{
-		const TemporaryDirectory directory;
-		directory.write(L"a.y", "package p; public func entrypoint(): int32 { 0 }");
-		const ProcessResult result = runCompiler(L"a.y", directory);
-		Assert::AreEqual(3, result.exitCode);
-		Assert::IsTrue(result.error.find("コード生成はまだ実装されていません") != std::string::npos);
 	}
 };
 

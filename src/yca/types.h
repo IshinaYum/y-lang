@@ -4,31 +4,9 @@
 #include <optional>
 #include <string_view>
 
-namespace yca {
+#include "yca.h"
 
-/// <summary>式の型。エイリアス（int など）は解決済みの型で表す。</summary>
-enum class ValueType : uint8_t {
-	None,    // 値がない
-	Unknown, // エラーのため決まらない（後のエラーを抑えるため、どの検査も通す）
-	Int8,
-	Int16,
-	Int32,
-	Int64,
-	UInt8,
-	UInt16,
-	UInt32,
-	UInt64,
-	Float,
-	Double,
-	Bool,
-	Char8,
-	Char16,
-	Char32,
-	String8,
-	String16,
-	String32,
-	Handle,
-};
+namespace yca {
 
 /// <summary>型の名前を返す。</summary>
 std::string_view typeName(ValueType type);

@@ -106,10 +106,81 @@ void appendNode(std::string& out, const Node& node)
 	if (node.type != ValueType::None) {
 		out += " : ";
 		out += typeName(node.type);
+		if (node.getConvertedType() != node.type) {
+			out += " -> ";
+			out += typeName(node.convertedType);
+		}
 	}
 }
 
 } // namespace
+
+NodeKind Node::getKind() const noexcept
+{
+	return kind;
+}
+
+ValueType Node::getType() const noexcept
+{
+	return type;
+}
+
+ValueType Node::getConvertedType() const noexcept
+{
+	return convertedType == ValueType::None ? type : convertedType;
+}
+
+Location Node::getLocation() const noexcept
+{
+	return { position.line, position.column };
+}
+
+Access Node::getAccess() const noexcept
+{
+	return access;
+}
+
+bool Node::isConstant() const noexcept
+{
+	return isConst;
+}
+
+const char* Node::getText(uint32_t* length) const noexcept
+{
+	if (length) *length = static_cast<uint32_t>(text.size());
+	return text.data();
+}
+
+const char* Node::getDetail(uint32_t* length) const noexcept
+{
+	if (length) *length = static_cast<uint32_t>(detail.size());
+	return detail.data();
+}
+
+uint64_t Node::getIntegerValue() const noexcept
+{
+	return integerValue;
+}
+
+double Node::getFloatValue() const noexcept
+{
+	return floatValue;
+}
+
+const INode* Node::getDeclaration() const noexcept
+{
+	return declaration;
+}
+
+uint32_t Node::getChildCount() const noexcept
+{
+	return static_cast<uint32_t>(children.size());
+}
+
+const INode* Node::getChild(uint32_t index) const noexcept
+{
+	return index < children.size() ? children[index] : nullptr;
+}
 
 Node* Ast::create(NodeKind kind, const SourcePosition& position, std::string_view text, std::initializer_list<Node*> children)
 {

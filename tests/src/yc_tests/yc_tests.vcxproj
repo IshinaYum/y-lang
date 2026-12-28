@@ -53,11 +53,17 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="code_tests.cpp" />
+    <ClCompile Include="output_tests.cpp" />
+    <ClCompile Include="test_support.cpp" />
     <ClCompile Include="yc_tests.cpp" />
     <ClCompile Include="..\..\..\src\yc\command_line.cpp" />
     <ClCompile Include="..\..\..\src\yc\diagnostic_format.cpp" />
     <ClCompile Include="..\..\..\src\yc\source_files.cpp" />
     <ClCompile Include="..\..\..\src\yc\text.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="test_support.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

@@ -8,6 +8,18 @@
 
 namespace yc {
 
+/// <summary>出力ファイルの種類（--target）。</summary>
+enum class Target {
+	Exe,
+	Dll,
+};
+
+/// <summary>EXE のサブシステム（--subsystem）。</summary>
+enum class Subsystem {
+	Console,
+	Windows,
+};
+
 /// <summary>コマンドラインで指定された内容。</summary>
 struct CommandLine {
 	/// <summary>使い方を表示する（-h、--help）。</summary>
@@ -18,6 +30,16 @@ struct CommandLine {
 	bool checkOnly = false;
 	/// <summary>構文木を表示する（--dump-ast）。</summary>
 	bool dumpAst = false;
+	/// <summary>出力ファイルの種類。</summary>
+	Target target = Target::Exe;
+	/// <summary>EXE のサブシステム。</summary>
+	Subsystem subsystem = Subsystem::Console;
+	/// <summary>最適化する（-O2）。</summary>
+	bool optimize = false;
+	/// <summary>出力ファイルのパス（-o）。指定が無い場合は空。</summary>
+	std::wstring output;
+	/// <summary>中間フォルダ（--obj-dir）。指定が無い場合は空。</summary>
+	std::wstring objectDirectory;
 	/// <summary>yca に渡す指定。</summary>
 	yca::Options analysis;
 	/// <summary>個別に指定されたソースファイル。</summary>

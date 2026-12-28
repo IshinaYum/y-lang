@@ -1,6 +1,7 @@
 ﻿// yca_tests.cpp : yca の公開 API のテスト
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -879,6 +880,53 @@ public:
 		Assert::IsTrue(dump.find("Variable a (2,1) : int64") != std::string::npos);
 		Assert::IsTrue(dump.find("Binary + (2,9) : int64") != std::string::npos);
 		Assert::IsTrue(dump.find("Integer 1 (2,9) : int32") != std::string::npos);
+	}
+
+	/// <summary>暗黙変換した後の型を、値を作る式に書き込むこと。</summary>
+	TEST_METHOD(ConvertedTypes)
+	{
+		const std::string dump = Analysis({
+			"package p; public func g(a: int64): double {\n"
+			"g(1);\n"
+			"var b: int64 = 2;\n"
+			"b += 3;\n"
+			"b = if (4 < 5i64) { 6 } else 7i16;\n"
+			"if (true) return 8;\n"
+			"9 }" }).ast();
+		for (const char* expected : { "Integer 1 (2,3) : int32 -> int64", "Integer 2 (3,16) : int32 -> int64", "Integer 3 (4,6) : int32 -> int64",
+			"Integer 4 (5,9) : int32 -> int64", "IfExpression (5,5) : int32 -> int64", "Integer 6 (5,21) : int32\n",
+			"Integer 7i16 (5,30) : int16 -> int32", "Integer 8 (6,18) : int32 -> double", "Integer 9 (7,1) : int32 -> double" }) {
+			Assert::IsTrue(dump.find(expected) != std::string::npos, std::wstring(expected, expected + strlen(expected)).c_str());
+		}
+	}
+
+	/// <summary>公開した構文木から、宣言とリテラルの値を読めること。</summary>
+	TEST_METHOD(NodeInterface)
+	{
+		const Analysis analysis({ "package p; public func f(a: const uint64): float { f(a); f(300u64); p.f(1u64); 0.1f32 }" });
+		const yca::INode* root = nullptr;
+		assertStatus(yca::Status::Ok, analysis.result().getRoot(0, &root));
+		const yca::INode* function = root->getChild(1);
+		Assert::IsTrue(function->getKind() == yca::NodeKind::Function && function->getAccess() == yca::Access::Public);
+		uint32_t length = 0;
+		const char* text = function->getText(&length);
+		Assert::AreEqual(std::string("f"), std::string(text, length));
+		const yca::INode* parameter = function->getChild(0)->getChild(0);
+		Assert::IsTrue(parameter->isConstant() && parameter->getType() == yca::ValueType::UInt64);
+
+		const yca::INode* block = function->getChild(2);
+		Assert::AreEqual(4u, block->getChildCount());
+		const yca::INode* call = block->getChild(0)->getChild(0);
+		Assert::IsTrue(call->getChild(0)->getDeclaration() == function);
+		Assert::IsTrue(call->getChild(1)->getDeclaration() == parameter);
+		Assert::IsTrue(call->getChild(2) == nullptr);
+		Assert::AreEqual(uint64_t{ 300 }, block->getChild(1)->getChild(0)->getChild(1)->getIntegerValue());
+		Assert::IsTrue(block->getChild(2)->getChild(0)->getChild(0)->getDeclaration() == function);
+		Assert::AreEqual(static_cast<double>(0.1f), block->getChild(3)->getFloatValue());
+		Assert::AreEqual(1u, block->getLocation().line);
+
+		assertStatus(yca::Status::InvalidArgument, analysis.result().getRoot(1, &root));
+		assertStatus(yca::Status::InvalidState, Analysis({ "" }).result().getRoot(0, &root));
 	}
 
 	/// <summary>使用箇所のトークンの種類。</summary>

@@ -144,6 +144,134 @@ enum class AnalysisStage : uint32_t {
 	Semantic = 1, // 意味解析まで（字句エラーと構文エラーがない場合だけ）
 };
 
+/// <summary>式の型。エイリアス（int など）は解決済みの型で表す。</summary>
+enum class ValueType : uint32_t {
+	None = 0, // 値がない
+	Unknown = 1, // エラーのため決まらない（後のエラーを抑えるため、どの検査も通す）
+	Int8 = 2,
+	Int16 = 3,
+	Int32 = 4,
+	Int64 = 5,
+	UInt8 = 6,
+	UInt16 = 7,
+	UInt32 = 8,
+	UInt64 = 9,
+	Float = 10,
+	Double = 11,
+	Bool = 12,
+	Char8 = 13,
+	Char16 = 14,
+	Char32 = 15,
+	String8 = 16,
+	String16 = 17,
+	String32 = 18,
+	Handle = 19,
+};
+
+/// <summary>
+/// ノードの種類。コメントは「text の内容 [子ノードの並び]」を表す。
+/// 「?」の付いた子ノードは省略可能で、省略した場合は nullptr が入る（子ノードの番号は変わらない）。
+/// 値を追加することはあるが、既存の値と、既存の種類の子ノードの意味は変えない。
+/// </summary>
+enum class NodeKind : uint32_t {
+	CompilationUnit = 0, // [宣言...]
+	PackageDeclaration = 1, // パッケージ名
+	UsingDeclaration = 2, // パッケージ名
+	ImportDeclaration = 3, // DLL のパス [ExternFunction...]
+	ExternFunction = 4, // 関数名 [ParameterList, 戻り値の型?]。detail は as で指定した DLL 内の名前（省略した場合は空）
+	Function = 5, // 関数名 [ParameterList, 戻り値の型?, Block]
+	ParameterList = 6, // [Parameter...]
+	Parameter = 7, // 引数名 [型]
+	Type = 8, // 型名 [型引数?]
+	Block = 9, // [文...]。末尾が式そのもの（ExpressionStatement でない）の場合は、それがブロックの値
+	Variable = 10, // 変数名 [型?, 初期値]
+	ExpressionStatement = 11, // [式]。セミコロンで終わる式
+	IfStatement = 12, // [条件式, 本体, else の本体?]
+	IfExpression = 13, // [条件式, 値, else の値?]
+	While = 14, // [条件式, 本体]
+	Loop = 15, // [本体, 後置の条件式?]
+	For = 16, // [初期化?, 条件式?, 更新式?, 本体]
+	Break = 17,
+	Continue = 18,
+	Return = 19, // [式?]
+	IntegerLiteral = 20, // 接尾辞を含む文字列
+	FloatLiteral = 21, // 接尾辞を含む文字列
+	BoolLiteral = 22, // true / false
+	StringLiteral = 23, // 内容。detail は接尾辞
+	Name = 24, // 名前
+	Parenthesized = 25, // [式]
+	Prefix = 26, // 演算子 [式]
+	Postfix = 27, // 演算子 [式]
+	Binary = 28, // 演算子 [左, 右]
+	Assignment = 29, // 演算子 [左, 右]
+	Call = 30, // [呼び出す式, 引数...]
+	Index = 31, // [式, 添え字]
+	Member = 32, // メンバー名 [式]
+	Cast = 33, // [型, 式]
+	Error = 34, // 解析できなかった部分
+};
+
+/// <summary>関数のアクセス修飾子。</summary>
+enum class Access : uint32_t {
+	None = 0,
+	Public = 1,
+	Internal = 2,
+};
+
+/// <summary>ソースの中の行と列（1 から。列は Unicode コードポイント数）。</summary>
+struct Location {
+	/// <summary>行。</summary>
+	uint32_t line;
+	/// <summary>列。</summary>
+	uint32_t column;
+};
+
+/// <summary>型の付いた構文木のノード。IAnalyzer が所有し、IAnalyzer::release() まで有効。</summary>
+class INode {
+public:
+	/// <summary>種類を返す。</summary>
+	virtual NodeKind getKind() const noexcept = 0;
+
+	/// <summary>式の型を返す。型の無いノードの場合は None。</summary>
+	virtual ValueType getType() const noexcept = 0;
+
+	/// <summary>暗黙変換した後の型を返す。変換しない場合は getType と同じ。</summary>
+	virtual ValueType getConvertedType() const noexcept = 0;
+
+	/// <summary>開始位置を返す。</summary>
+	virtual Location getLocation() const noexcept = 0;
+
+	/// <summary>関数のアクセス修飾子を返す。</summary>
+	virtual Access getAccess() const noexcept = 0;
+
+	/// <summary>const の変数または引数かどうかを返す。</summary>
+	virtual bool isConstant() const noexcept = 0;
+
+	/// <summary>名前・演算子・リテラルなどを返す。意味は NodeKind を参照。</summary>
+	virtual const char* getText(uint32_t* length) const noexcept = 0;
+
+	/// <summary>追加の文字列を返す。意味は NodeKind を参照。</summary>
+	virtual const char* getDetail(uint32_t* length) const noexcept = 0;
+
+	/// <summary>整数リテラルの値を返す。直前の単項 - は含まない。</summary>
+	virtual uint64_t getIntegerValue() const noexcept = 0;
+
+	/// <summary>浮動小数リテラルの値を返す。float の場合は、float に丸めた値を返す。</summary>
+	virtual double getFloatValue() const noexcept = 0;
+
+	/// <summary>Name と Member が指す宣言（Variable・Parameter・Function・ExternFunction）を返す。無い場合は nullptr。</summary>
+	virtual const INode* getDeclaration() const noexcept = 0;
+
+	/// <summary>子ノードの数を返す。</summary>
+	virtual uint32_t getChildCount() const noexcept = 0;
+
+	/// <summary>子ノードを返す。省略された場合と、番号が範囲の外の場合は nullptr。</summary>
+	virtual const INode* getChild(uint32_t index) const noexcept = 0;
+
+protected:
+	~INode() = default;
+};
+
 /// <summary>解析結果。IAnalyzer が所有し、IAnalyzer::release() まで有効。</summary>
 class IResult {
 public:
@@ -158,6 +286,9 @@ public:
 
 	/// <summary>解析がどこまで終わったかを返す。</summary>
 	virtual AnalysisStage getCompletedStage() const noexcept = 0;
+
+	/// <summary>ソースの構文木の根を取得する。意味解析まで終わっていない場合は InvalidState。</summary>
+	virtual Status getRoot(uint32_t sourceIndex, const INode** root) const noexcept = 0;
 
 protected:
 	~IResult() = default;

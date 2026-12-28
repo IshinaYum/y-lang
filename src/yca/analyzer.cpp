@@ -111,6 +111,16 @@ public:
 		return stage_;
 	}
 
+	/// <summary>IResult::getRoot の実装。</summary>
+	Status getRoot(uint32_t sourceIndex, const INode** root) const noexcept override
+	{
+		if (!root || sourceIndex >= sources_.size()) return Status::InvalidArgument;
+		*root = nullptr;
+		if (stage_ != AnalysisStage::Semantic) return Status::InvalidState;
+		*root = sources_[sourceIndex].ast.root;
+		return Status::Ok;
+	}
+
 private:
 	const std::vector<Source>& sources_;
 	std::vector<Diagnostic> diagnostics_;

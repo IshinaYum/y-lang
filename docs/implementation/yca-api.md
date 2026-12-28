@@ -66,7 +66,37 @@ analyzer->release();   // result もここで無効になる
 
 - `yc` はコード生成で、型の付いた構文木を読みます。
 - 構文木は、読み取り専用のインターフェースとして公開します。`yca` 内部のクラスは公開しません。
-- ノードの種類ごとのインターフェースは、構文解析の設計時に決めます。
+
+すべての種類のノードを 1 つのインターフェース `INode` で読みます。
+
+```cpp
+class INode {
+public:
+    virtual NodeKind getKind() const noexcept = 0;
+    virtual ValueType getType() const noexcept = 0;            // 式の型
+    virtual ValueType getConvertedType() const noexcept = 0;   // 暗黙変換した後の型
+    virtual Location getLocation() const noexcept = 0;         // 行と列
+    virtual Access getAccess() const noexcept = 0;
+    virtual bool isConstant() const noexcept = 0;
+    virtual const char* getText(uint32_t* length) const noexcept = 0;
+    virtual const char* getDetail(uint32_t* length) const noexcept = 0;
+    virtual uint64_t getIntegerValue() const noexcept = 0;     // 整数リテラルの値
+    virtual double getFloatValue() const noexcept = 0;         // 浮動小数リテラルの値
+    virtual const INode* getDeclaration() const noexcept = 0;  // 名前が指す宣言
+    virtual uint32_t getChildCount() const noexcept = 0;
+    virtual const INode* getChild(uint32_t index) const noexcept = 0;  // 省略された場合は nullptr
+protected:
+    ~INode() = default;
+};
+
+// IResult のメンバー
+virtual Status getRoot(uint32_t sourceIndex, const INode** root) const noexcept = 0;
+```
+
+- `NodeKind`・`ValueType`・`Access` の値は変えません。`NodeKind` ごとの子ノードの意味は、列挙型のコメントに書きます。
+- 意味解析まで終わっていない場合、`getRoot` は `InvalidState` を返します。
+- 理由：内部の `Node` と同じ形なので、変換が要らない。構文を追加しても仮想関数が増えず、ABI を保ちやすい。
+- 不採用：ノードの種類ごとにインターフェースを作る方法。誤った子ノードの参照をコンパイル時に防げるが、約 35 個のインターフェースの互換性を保つことになる。
 
 ### 2.4 トークンの取得（エディター向け）
 
