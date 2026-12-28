@@ -60,7 +60,7 @@ char char8 char16 char32
 float double
 string string8 string16 string32
 handle
-cast
+cast addressof sizeof
 ```
 
 ### 2.5 その他記号
