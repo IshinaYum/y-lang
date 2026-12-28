@@ -52,9 +52,16 @@ void dumpAst(const yca::IResult& result, const std::vector<std::string>& names)
 	}
 }
 
-/// <summary>すべての診断を標準エラー出力に表示する。</summary>
+/// <summary>警告を表示するかどうかを返す。</summary>
+bool isWarningEnabled(const CommandLine& commandLine, uint32_t code)
+{
+	// 今ある警告は、すべて default で表示する。all だけの警告を追加するときは、ここで区別する
+	return commandLine.warningLevel != WarningLevel::None && !commandLine.disabledWarnings.contains(code);
+}
+
+/// <summary>診断を、警告のオプションに従って標準エラー出力に表示する。</summary>
 /// <returns>エラーがある場合は true。</returns>
-bool showDiagnostics(const yca::IResult& result, const std::vector<std::string>& names)
+bool showDiagnostics(const yca::IResult& result, const CommandLine& commandLine, const std::vector<std::string>& names)
 {
 	const yca::Diagnostic* diagnostics = nullptr;
 	uint32_t count = 0;
@@ -63,8 +70,13 @@ bool showDiagnostics(const yca::IResult& result, const std::vector<std::string>&
 	bool hasError = false;
 	std::string output;
 	for (uint32_t i = 0; i < count; ++i) {
-		output += formatDiagnostic(names.at(diagnostics[i].sourceIndex), diagnostics[i]);
-		hasError = hasError || diagnostics[i].severity == yca::Severity::Error;
+		yca::Diagnostic diagnostic = diagnostics[i];
+		if (diagnostic.severity == yca::Severity::Warning) {
+			if (!isWarningEnabled(commandLine, diagnostic.code)) continue;
+			if (commandLine.warningsAsErrors) diagnostic.severity = yca::Severity::Error;
+		}
+		output += formatDiagnostic(names.at(diagnostic.sourceIndex), diagnostic);
+		hasError = hasError || diagnostic.severity == yca::Severity::Error;
 	}
 	writeError(output);
 	return hasError;
@@ -265,7 +277,7 @@ ExitCode compile(const CommandLine& commandLine)
 	const yca::IResult* result = nullptr;
 	check(analyzer->analyze(&result));
 	if (commandLine.dumpAst) dumpAst(*result, names);
-	if (showDiagnostics(*result, names)) return ExitCode::CompileError;
+	if (showDiagnostics(*result, commandLine, names)) return ExitCode::CompileError;
 
 	if (!commandLine.checkOnly) build(commandLine, sources, references.size(), debugSources, *result);
 	return ExitCode::Success;

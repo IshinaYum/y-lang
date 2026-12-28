@@ -74,6 +74,19 @@ public:
 		Assert::IsTrue(yc::parseCommandLine({ L"--src-dir=x", L"--check" }).checkOnly);
 	}
 
+	/// <summary>警告に関するオプション。</summary>
+	TEST_METHOD(WarningOptions)
+	{
+		const yc::CommandLine defaults = yc::parseCommandLine({ L"a.y" });
+		Assert::IsTrue(defaults.warningLevel == yc::WarningLevel::Default && !defaults.warningsAsErrors && defaults.disabledWarnings.empty());
+		const yc::CommandLine all = yc::parseCommandLine({ L"a.y", L"--warn=all", L"--warn-as-error",
+			L"--no-warn=Y00040001", L"--no-warn=00040001", L"--no-warn=Y0004FFFF", L"--no-warn=Y0004000a" });
+		Assert::IsTrue(all.warningLevel == yc::WarningLevel::All && all.warningsAsErrors);
+		Assert::IsTrue(all.disabledWarnings == std::set<uint32_t>{ 0x00040001, 0x0004000a, 0x0004ffff });
+		Assert::IsTrue(yc::parseCommandLine({ L"a.y", L"--warn=none" }).warningLevel == yc::WarningLevel::None);
+		Assert::IsTrue(yc::parseCommandLine({ L"a.y", L"--warn=default" }).warningLevel == yc::WarningLevel::Default);
+	}
+
 	/// <summary>--help と --version には、ソースファイルが不要なこと。</summary>
 	TEST_METHOD(HelpAndVersion)
 	{
@@ -119,7 +132,22 @@ public:
 			{ L"a.y", L"-r", L"-g" },
 			{ L"a.y", L"-r=b.dll" },
 			{ L"a.y", L"-g", L"-g" },
-			{ L"a.y", L"--warn=all" },
+			{ L"a.y", L"--warn" },
+			{ L"a.y", L"--warn=ALL" },
+			{ L"a.y", L"--warn=all", L"--warn=all" },
+			{ L"a.y", L"--warn-as-error=1" },
+			{ L"a.y", L"--warn-as-error", L"--warn-as-error" },
+			{ L"a.y", L"--no-warn" },
+			{ L"a.y", L"--no-warn=" },
+			{ L"a.y", L"--no-warn=40001" },
+			{ L"a.y", L"--no-warn=0x00040001" },
+			{ L"a.y", L"--no-warn=y00040001" },
+			{ L"a.y", L"--no-warn=Y0004000g" },
+			{ L"a.y", L"--no-warn=Y000400010" },
+			{ L"a.y", L"--no-warn=Y00040001,Y00040002" },
+			{ L"a.y", L"--no-warn=Y00030001" },
+			{ L"a.y", L"--no-warn=Y00040000" },
+			{ L"a.y", L"--no-warn=Y00050000" },
 		};
 		for (const auto& arguments : cases) {
 			assertFatal(yc::ExitCode::CommandLineError, [&] { yc::parseCommandLine(arguments); });
@@ -271,6 +299,39 @@ public:
 		Assert::AreEqual(0, result.exitCode);
 		Assert::IsTrue(result.error.starts_with("b.y(1,40): warning Y00040001: "));
 		Assert::IsTrue(result.output.empty());
+	}
+
+	/// <summary>警告のオプションに従って、表示と終了コードが変わること。</summary>
+	TEST_METHOD(Warnings)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"a.y", "package p; public func entrypoint(): int32 { var a = if (true) 1 else 2i64; 7 }");
+		directory.write(L"bad.y", "package p; public func entrypoint(): int32 { var a = if (true) 1 else 2i64; x }");
+		const std::string location = "a.y(1,54): ";
+		for (const std::wstring option : { L"", L"--warn=default ", L"--warn=all ", L"--no-warn=Y00040002 " }) {
+			const ProcessResult result = runCompiler(option + L"a.y", directory);
+			Assert::AreEqual(0, result.exitCode, option.c_str());
+			Assert::IsTrue(result.error.starts_with(location + "warning Y00040001: "), option.c_str());
+		}
+		// 出さない警告は、エラーとしても扱わない
+		for (const std::wstring option : { L"--warn=none ", L"--warn=none --warn-as-error ", L"--no-warn=Y00040001 ", L"--warn=all --no-warn=00040001 --warn-as-error " }) {
+			const ProcessResult result = runCompiler(option + L"a.y", directory);
+			Assert::AreEqual(0, result.exitCode, option.c_str());
+			Assert::AreEqual(std::string(), result.error, option.c_str());
+		}
+		Assert::AreEqual(7, runProcess(directory.path() / L"a.exe", L"", directory).exitCode);
+		std::filesystem::remove(directory.path() / L"a.exe");
+		for (const std::wstring option : { L"", L"--check " }) {
+			const ProcessResult result = runCompiler(option + L"--warn-as-error a.y", directory);
+			Assert::AreEqual(1, result.exitCode, option.c_str());
+			Assert::IsTrue(result.error.starts_with(location + "error Y00040001: "), option.c_str());
+		}
+		Assert::IsFalse(std::filesystem::exists(directory.path() / L"a.exe"));
+
+		// エラーは、どの指定でも表示する
+		const ProcessResult error = runCompiler(L"--warn=none bad.y", directory);
+		Assert::AreEqual(1, error.exitCode);
+		Assert::IsTrue(error.error.starts_with("bad.y(1,77): error Y00030007: "));
 	}
 
 	/// <summary>オプションが意味解析に反映されること。</summary>

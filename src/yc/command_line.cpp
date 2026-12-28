@@ -3,7 +3,6 @@
 #include "command_line.h"
 
 #include <algorithm>
-#include <iterator>
 #include <optional>
 #include <set>
 
@@ -18,11 +17,6 @@ namespace {
 {
 	throw FatalError(ExitCode::CommandLineError, message);
 }
-
-// 仕様にあるが、まだ実装していないオプション（docs/specs/commandline.md の段階 3）
-constexpr std::wstring_view unimplementedOptions[] = {
-	L"--warn", L"--warn-as-error", L"--no-warn",
-};
 
 /// <summary>オプションの値と、それが表す列挙値の組。</summary>
 template <typename Value>
@@ -63,6 +57,12 @@ constexpr Choice<Target> targets[] = {
 constexpr Choice<Subsystem> subsystems[] = {
 	{ L"console", Subsystem::Console },
 	{ L"windows", Subsystem::Windows },
+};
+
+constexpr Choice<WarningLevel> warningLevels[] = {
+	{ L"none", WarningLevel::None },
+	{ L"default", WarningLevel::Default },
+	{ L"all", WarningLevel::All },
 };
 
 /// <summary>コマンドラインの引数 1 つを、オプション名と値に分けたもの。</summary>
@@ -110,6 +110,20 @@ Value choose(const Option& option, const Choice<Value> (&choices)[N])
 	fail("オプション '" + toUtf8(option.name) + "' の値 '" + toUtf8(text) + "' は正しくありません（指定できる値：" + names + "）");
 }
 
+/// <summary>オプションの値を、警告のコードとして返す。</summary>
+/// <remarks>違うバージョンの yc でも同じ指定を使えるように、この yc に無い警告のコードも認める。</remarks>
+uint32_t warningCode(const Option& option)
+{
+	const std::wstring& text = requireValue(option);
+	const std::wstring digits = text.starts_with(L'Y') ? text.substr(1) : text;
+	const bool isCode = digits.size() == 8 && digits.find_first_not_of(L"0123456789abcdefABCDEF") == std::wstring::npos;
+	const uint32_t code = isCode ? static_cast<uint32_t>(std::stoul(digits, nullptr, 16)) : 0;
+	if (code < 0x00040001 || code > 0x0004ffff) {
+		fail("オプション '" + toUtf8(option.name) + "' の値 '" + toUtf8(text) + "' は、警告のコードではありません（例：" + toUtf8(option.name) + "=Y00040001）");
+	}
+	return code;
+}
+
 /// <summary>短い形のオプションの値を返す。値は次の引数に書く。</summary>
 /// <param name="arguments">すべての引数。</param>
 /// <param name="index">オプションの番号。値の番号に進める。</param>
@@ -139,12 +153,12 @@ CommandLine parseCommandLine(const std::vector<std::wstring>& arguments)
 		}
 
 		const Option option = splitOption(argument);
-		if (std::find(std::begin(unimplementedOptions), std::end(unimplementedOptions), option.name) != std::end(unimplementedOptions)) {
-			fail("オプション '" + toUtf8(option.name) + "' はまだ実装されていません");
-		}
-
 		if (option.name == L"--src-dir") {
 			result.sourceDirectories.push_back(requireValue(option));
+			continue;
+		}
+		if (option.name == L"--no-warn") {
+			result.disabledWarnings.insert(warningCode(option));
 			continue;
 		}
 		if (option.name == L"-r") {
@@ -179,6 +193,11 @@ CommandLine parseCommandLine(const std::vector<std::wstring>& arguments)
 			result.optimize = option.name == L"-O2";
 		} else if (option.name == L"-g") {
 			result.debug = true;
+		} else if (option.name == L"--warn") {
+			result.warningLevel = choose(option, warningLevels);
+		} else if (option.name == L"--warn-as-error") {
+			requireNoValue(option);
+			result.warningsAsErrors = true;
 		} else if (option.name == L"--int-type") {
 			result.analysis.intType = choose(option, intTypes);
 		} else if (option.name == L"--char-type") {
@@ -232,7 +251,10 @@ std::string_view helpText()
 		"  --int-type=<型>           int の型: int32（既定）、int64\n"
 		"  --char-type=<型>          char の型: char8、char16（既定）、char32\n"
 		"  --string-type=<型>        string の型: string8、string16（既定）、string32\n"
-		"  --string-newline=<改行>   文字列リテラルに含める改行: lf（既定）、crlf\n";
+		"  --string-newline=<改行>   文字列リテラルに含める改行: lf（既定）、crlf\n"
+		"  --warn=<レベル>           出す警告: none、default（既定）、all\n"
+		"  --warn-as-error           警告をエラーとして扱う\n"
+		"  --no-warn=<コード>        指定した警告を出さない（例：--no-warn=Y00040001。複数指定可）\n";
 }
 
 std::string_view versionText()

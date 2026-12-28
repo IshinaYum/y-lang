@@ -1,5 +1,7 @@
 ﻿// command_line.h : コマンドラインの解析
 #pragma once
+#include <cstdint>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,6 +22,13 @@ enum class Subsystem {
 	Windows,
 };
 
+/// <summary>表示する警告の範囲（--warn）。</summary>
+enum class WarningLevel {
+	None,    // 警告を出さない
+	Default, // 標準の警告を出す
+	All,     // すべての警告を出す
+};
+
 /// <summary>コマンドラインで指定された内容。</summary>
 struct CommandLine {
 	/// <summary>使い方を表示する（-h、--help）。</summary>
@@ -38,6 +47,12 @@ struct CommandLine {
 	bool optimize = false;
 	/// <summary>デバッグ情報を出力する（-g）。</summary>
 	bool debug = false;
+	/// <summary>表示する警告の範囲。</summary>
+	WarningLevel warningLevel = WarningLevel::Default;
+	/// <summary>警告をエラーとして扱う（--warn-as-error）。</summary>
+	bool warningsAsErrors = false;
+	/// <summary>表示しない警告のコード（--no-warn）。</summary>
+	std::set<uint32_t> disabledWarnings;
 	/// <summary>出力ファイルのパス（-o）。指定が無い場合は空。</summary>
 	std::wstring output;
 	/// <summary>中間フォルダ（--obj-dir）。指定が無い場合は空。</summary>
