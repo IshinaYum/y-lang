@@ -39,7 +39,6 @@ enum class ErrorCode : uint32_t {
 	StringSuffixMismatch = 0x00020010,
 	LoopBodyNotBlock = 0x00020011,
 
-	// 0x00030009（参照できる範囲の外）は、別の DLL を参照できるようになるまで発生しない
 	DuplicateEntrypoint = 0x00030001,
 	MissingEntrypoint = 0x00030002,
 	EntrypointParameter = 0x00030003,
@@ -48,6 +47,7 @@ enum class ErrorCode : uint32_t {
 	TypeNotFound = 0x00030006,
 	NameNotFound = 0x00030007,
 	AmbiguousName = 0x00030008,
+	InaccessibleName = 0x00030009,
 	IntegerOutOfRange = 0x0003000a,
 	FloatOutOfRange = 0x0003000b,
 	AssignmentTypeMismatch = 0x0003000c,

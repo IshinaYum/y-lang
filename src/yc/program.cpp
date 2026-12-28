@@ -15,6 +15,16 @@ bool hasControlCharacter(std::string_view text)
 	return std::any_of(text.begin(), text.end(), [](char c) { return static_cast<unsigned char>(c) < 0x20; });
 }
 
+/// <summary>ASCII の大文字を小文字にした名前を返す。DLL の名前は、大文字と小文字を区別しないため。</summary>
+std::string toLower(std::string_view name)
+{
+	std::string result(name);
+	for (char& c : result) {
+		if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+	}
+	return result;
+}
+
 } // namespace
 
 std::string_view textOf(const yca::INode& node)
@@ -31,7 +41,7 @@ std::string_view detailOf(const yca::INode& node)
 	return { text, length };
 }
 
-Program::Program(std::vector<const yca::INode*> sources) : sources_(std::move(sources))
+Program::Program(std::vector<const yca::INode*> sources, const std::vector<const yca::INode*>& references) : sources_(std::move(sources))
 {
 	// EXE の開始位置の処理が使う
 	imports_["kernel32.dll"].insert("ExitProcess");
@@ -55,6 +65,9 @@ Program::Program(std::vector<const yca::INode*> sources) : sources_(std::move(so
 			}
 		}
 	}
+	for (const yca::INode* reference : references) {
+		addReference(*reference);
+	}
 }
 
 void Program::addImport(const yca::INode& declaration)
@@ -67,9 +80,7 @@ void Program::addImport(const yca::INode& declaration)
 	if (library.find_first_of("/\\:") != std::string::npos) {
 		throw FatalError(ExitCode::InternalError, "import の DLL のパス '" + library + "' にフォルダを含めることは、まだできません");
 	}
-	for (char& c : library) {
-		if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-	}
+	library = toLower(library);
 
 	std::set<std::string>& names = imports_[library];
 	for (uint32_t i = 0; i < declaration.getChildCount(); ++i) {
@@ -80,6 +91,20 @@ void Program::addImport(const yca::INode& declaration)
 		}
 		names.insert(name);
 		symbols_.emplace(&function, importSymbol(library, name));
+	}
+}
+
+void Program::addReference(const yca::INode& reference)
+{
+	const std::string library = toLower(textOf(reference));
+	for (uint32_t i = 0; i < reference.getChildCount(); ++i) {
+		const yca::INode& package = *reference.getChild(i);
+		for (uint32_t j = 0; j < package.getChildCount(); ++j) {
+			const yca::INode& function = *package.getChild(j);
+			const std::string name = std::string(textOf(package)) + "." + std::string(textOf(function));
+			imports_[library].insert(name);
+			symbols_.emplace(&function, importSymbol(library, name));
+		}
 	}
 }
 

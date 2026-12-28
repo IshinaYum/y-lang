@@ -10,6 +10,7 @@
 #include <optional>
 
 #include "lexer.h"
+#include "metadata.h"
 #include "parser.h"
 #include "semantic.h"
 
@@ -50,8 +51,8 @@ struct Source {
 /// <summary>IResult の実装。</summary>
 class Result final : public IResult {
 public:
-	/// <summary>解析対象のソースを指定して作る。</summary>
-	explicit Result(const std::vector<Source>& sources) : sources_(sources)
+	/// <summary>解析対象のソースと、参照する DLL を指定して作る。</summary>
+	Result(const std::vector<Source>& sources, const std::vector<Reference>& references) : sources_(sources), references_(references)
 	{
 	}
 
@@ -121,8 +122,19 @@ public:
 		return Status::Ok;
 	}
 
+	/// <summary>IResult::getReferenceRoot の実装。</summary>
+	Status getReferenceRoot(uint32_t referenceIndex, const INode** root) const noexcept override
+	{
+		if (!root || referenceIndex >= references_.size()) return Status::InvalidArgument;
+		*root = nullptr;
+		if (stage_ != AnalysisStage::Semantic) return Status::InvalidState;
+		*root = references_[referenceIndex].ast.root;
+		return Status::Ok;
+	}
+
 private:
 	const std::vector<Source>& sources_;
+	const std::vector<Reference>& references_;
 	std::vector<Diagnostic> diagnostics_;
 	AnalysisStage stage_ = AnalysisStage::Syntax;
 };
@@ -131,7 +143,7 @@ private:
 class Analyzer final : public IAnalyzer {
 public:
 	/// <summary>解析の指定を渡して作る。</summary>
-	explicit Analyzer(const Options& options) : options_(options), result_(sources_)
+	explicit Analyzer(const Options& options) : options_(options), result_(sources_, references_)
 	{
 	}
 
@@ -172,6 +184,19 @@ public:
 		});
 	}
 
+	/// <summary>IAnalyzer::addReference の実装。</summary>
+	Status addReference(const char* name, uint32_t nameLength, const void* metadata, uint32_t metadataLength) noexcept override
+	{
+		if ((!name && nameLength != 0) || (!metadata && metadataLength != 0)) return Status::InvalidArgument;
+		if (analyzed_) return Status::InvalidState;
+		return guarded([&] {
+			Reference reference;
+			const Status status = readMetadata({ name, nameLength }, { static_cast<const char*>(metadata), metadataLength }, reference);
+			if (status == Status::Ok) references_.push_back(std::move(reference));
+			return status;
+		});
+	}
+
 private:
 	/// <summary>1 つのソースの字句解析と構文解析を行う。</summary>
 	void analyzeSource(Source& source) const
@@ -209,7 +234,7 @@ private:
 			Source& source = sources_[i];
 			targets.push_back({ source.ast, source.tokens, hasErrors ? discarded[i] : source.errors });
 		}
-		analyzeSemantics(targets, options_);
+		analyzeSemantics(targets, references_, options_);
 		if (hasErrors) return AnalysisStage::Syntax;
 		for (Source& source : sources_) {
 			sortErrors(source.errors);
@@ -219,6 +244,7 @@ private:
 
 	Options options_;
 	std::vector<Source> sources_;
+	std::vector<Reference> references_;
 	Result result_;
 	bool analyzed_ = false;
 };

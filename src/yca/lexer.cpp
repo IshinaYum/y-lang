@@ -536,6 +536,11 @@ bool validateUtf8(std::string_view text, SourceErrors& errors)
 	return true;
 }
 
+bool isIdentifierShape(std::string_view text)
+{
+	return !text.empty() && isLetter(text.front()) && std::all_of(text.begin(), text.end(), isIdentifierPart);
+}
+
 LexResult tokenize(std::string_view text, StringNewline newline, SourceErrors& errors)
 {
 	return Lexer(text, newline, errors).run();

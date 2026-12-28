@@ -44,6 +44,9 @@ std::string_view kindName(NodeKind kind)
 	case NodeKind::Member: return "Member";
 	case NodeKind::Cast: return "Cast";
 	case NodeKind::Error: return "Error";
+	case NodeKind::Reference: return "Reference";
+	case NodeKind::ReferencePackage: return "ReferencePackage";
+	case NodeKind::ReferenceFunction: return "ReferenceFunction";
 	}
 	return "?";
 }

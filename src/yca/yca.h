@@ -25,6 +25,8 @@ enum class Status : int32_t {
 	OutOfMemory = 4,        // メモリ不足
 	NestingTooDeep = 5,     // ソースコードの入れ子が、解析できる深さを超えている
 	InternalError = 6,      // 内部エラー
+	InvalidMetadata = 7,    // 参照する DLL のメタデータが壊れている
+	UnsupportedMetadata = 8, // 参照する DLL のメタデータが、対応していないバージョンである
 };
 
 /// <summary>int がどの型のエイリアスになるか（--int-type）。</summary>
@@ -209,6 +211,9 @@ enum class NodeKind : uint32_t {
 	Member = 32, // メンバー名 [式]
 	Cast = 33, // [型, 式]
 	Error = 34, // 解析できなかった部分
+	Reference = 35, // 参照する DLL のファイル名 [ReferencePackage...]
+	ReferencePackage = 36, // パッケージ名 [ReferenceFunction...]。public な関数だけを含む
+	ReferenceFunction = 37, // 関数名 [ParameterList, 戻り値の型?]
 };
 
 /// <summary>関数のアクセス修飾子。</summary>
@@ -238,7 +243,7 @@ public:
 	/// <summary>暗黙変換した後の型を返す。変換しない場合は getType と同じ。</summary>
 	virtual ValueType getConvertedType() const noexcept = 0;
 
-	/// <summary>開始位置を返す。</summary>
+	/// <summary>開始位置を返す。参照する DLL の宣言の場合は、行・列とも 0。</summary>
 	virtual Location getLocation() const noexcept = 0;
 
 	/// <summary>関数のアクセス修飾子を返す。</summary>
@@ -259,7 +264,7 @@ public:
 	/// <summary>浮動小数リテラルの値を返す。float の場合は、float に丸めた値を返す。</summary>
 	virtual double getFloatValue() const noexcept = 0;
 
-	/// <summary>Name と Member が指す宣言（Variable・Parameter・Function・ExternFunction）を返す。無い場合は nullptr。</summary>
+	/// <summary>Name と Member が指す宣言（Variable・Parameter・Function・ExternFunction・ReferenceFunction）を返す。無い場合は nullptr。</summary>
 	virtual const INode* getDeclaration() const noexcept = 0;
 
 	/// <summary>子ノードの数を返す。</summary>
@@ -293,6 +298,11 @@ public:
 	/// <summary>ソースの構文木の根を取得する。意味解析まで終わっていない場合は InvalidState。</summary>
 	virtual Status getRoot(uint32_t sourceIndex, const INode** root) const noexcept = 0;
 
+	/// <summary>参照する DLL の宣言の根（NodeKind::Reference）を取得する。意味解析まで終わっていない場合は InvalidState。</summary>
+	/// <param name="referenceIndex">addReference が成功した順の番号（0 から）。</param>
+	/// <param name="root">宣言の根。</param>
+	virtual Status getReferenceRoot(uint32_t referenceIndex, const INode** root) const noexcept = 0;
+
 protected:
 	~IResult() = default;
 };
@@ -308,6 +318,17 @@ public:
 
 	/// <summary>解析する。1 つの IAnalyzer につき 1 回だけ呼び出せる。</summary>
 	virtual Status analyze(const IResult** result) noexcept = 0;
+
+	/// <summary>参照する DLL を追加する。文字列とメタデータは yca がコピーする。analyze の後は呼び出せない。</summary>
+	/// <remarks>
+	/// メタデータを読めない場合は InvalidMetadata か UnsupportedMetadata を返し、その DLL は追加しない。
+	/// 失敗した後も、IAnalyzer は使い続けられる。
+	/// </remarks>
+	/// <param name="name">DLL のファイル名。</param>
+	/// <param name="nameLength">DLL のファイル名の長さ（バイト数）。</param>
+	/// <param name="metadata">DLL のリソース YLANG_METADATA の内容。</param>
+	/// <param name="metadataLength">メタデータの長さ（バイト数）。</param>
+	virtual Status addReference(const char* name, uint32_t nameLength, const void* metadata, uint32_t metadataLength) noexcept = 0;
 
 protected:
 	~IAnalyzer() = default;

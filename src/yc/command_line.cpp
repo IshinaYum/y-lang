@@ -19,9 +19,8 @@ namespace {
 	throw FatalError(ExitCode::CommandLineError, message);
 }
 
-// 仕様にあるが、まだ実装していないオプション（docs/specs/commandline.md の段階 2 と 3）
+// 仕様にあるが、まだ実装していないオプション（docs/specs/commandline.md の段階 3）
 constexpr std::wstring_view unimplementedOptions[] = {
-	L"-r",
 	L"--warn", L"--warn-as-error", L"--no-warn",
 };
 
@@ -111,6 +110,19 @@ Value choose(const Option& option, const Choice<Value> (&choices)[N])
 	fail("オプション '" + toUtf8(option.name) + "' の値 '" + toUtf8(text) + "' は正しくありません（指定できる値：" + names + "）");
 }
 
+/// <summary>短い形のオプションの値を返す。値は次の引数に書く。</summary>
+/// <param name="arguments">すべての引数。</param>
+/// <param name="index">オプションの番号。値の番号に進める。</param>
+/// <param name="example">エラーに表示する、値の例。</param>
+const std::wstring& nextValue(const std::vector<std::wstring>& arguments, size_t& index, std::string_view example)
+{
+	const std::string name = toUtf8(arguments[index]);
+	if (index + 1 >= arguments.size() || arguments[index + 1].empty() || arguments[index + 1].starts_with(L'-')) {
+		fail("オプション '" + name + "' には値が必要です（例：" + name + " " + std::string(example) + "）");
+	}
+	return arguments[++index];
+}
+
 } // namespace
 
 CommandLine parseCommandLine(const std::vector<std::wstring>& arguments)
@@ -135,6 +147,10 @@ CommandLine parseCommandLine(const std::vector<std::wstring>& arguments)
 			result.sourceDirectories.push_back(requireValue(option));
 			continue;
 		}
+		if (option.name == L"-r") {
+			result.references.push_back(nextValue(arguments, i, "library.dll"));
+			continue;
+		}
 
 		if (option.name == L"-h" || option.name == L"--help") {
 			requireNoValue(option);
@@ -149,11 +165,7 @@ CommandLine parseCommandLine(const std::vector<std::wstring>& arguments)
 			requireNoValue(option);
 			result.dumpAst = true;
 		} else if (option.name == L"-o") {
-			// 短い形のオプションの値は、次の引数に書く
-			if (i + 1 >= arguments.size() || arguments[i + 1].empty() || arguments[i + 1].starts_with(L'-')) {
-				fail("オプション '-o' には値が必要です（例：-o app.exe）");
-			}
-			result.output = arguments[++i];
+			result.output = nextValue(arguments, i, "app.exe");
 			if (!std::filesystem::path(result.output).has_filename()) {
 				fail("出力ファイルのパス '" + toUtf8(result.output) + "' に、ファイル名がありません");
 			}
@@ -212,6 +224,7 @@ std::string_view helpText()
 		"  --obj-dir=<パス>          中間ファイルを置くディレクトリ（既定は、出力先の obj\\<出力ファイル名>）\n"
 		"  --target=<種類>           出力ファイルの種類: exe（既定）、dll\n"
 		"  --subsystem=<種類>        EXE のサブシステム: console（既定）、windows\n"
+		"  -r <パス>                 参照する y-lang の DLL（複数指定可）\n"
 		"  -O0、-O2                  最適化しない（既定）、最適化する\n"
 		"  -g                        デバッグ情報（PDB ファイル）を出力する\n"
 		"  --check                   エラーの検査だけを行う\n"

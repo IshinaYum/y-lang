@@ -114,7 +114,10 @@ public:
 			{ L"a.y", L"-O1" },
 			{ L"a.y", L"-O0", L"-O2" },
 			{ L"a.y", L"-O2", L"-O2" },
-			{ L"a.y", L"-r", L"b.dll" },
+			{ L"a.y", L"-r" },
+			{ L"a.y", L"-r", L"" },
+			{ L"a.y", L"-r", L"-g" },
+			{ L"a.y", L"-r=b.dll" },
 			{ L"a.y", L"-g", L"-g" },
 			{ L"a.y", L"--warn=all" },
 		};

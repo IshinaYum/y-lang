@@ -64,6 +64,9 @@ struct LexResult {
 /// <returns>正しい場合は true。</returns>
 bool validateUtf8(std::string_view text, SourceErrors& errors);
 
+/// <summary>識別子として使える文字だけでできているかどうかを返す。キーワードかどうかは調べない。</summary>
+bool isIdentifierShape(std::string_view text);
+
 /// <summary>字句解析を行う。text は UTF-8 として正しいこと。</summary>
 LexResult tokenize(std::string_view text, StringNewline newline, SourceErrors& errors);
 

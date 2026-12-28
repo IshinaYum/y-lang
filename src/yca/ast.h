@@ -74,9 +74,20 @@ struct Node final : INode {
 	Location getEndLocation() const noexcept override;
 };
 
-/// <summary>1 つのソースの構文木。すべてのノードを所有する。</summary>
+/// <summary>1 つのソース、または参照する DLL 1 つの構文木。すべてのノードを所有する。</summary>
 class Ast {
 public:
+	/// <summary>空の構文木を作る。</summary>
+	Ast() = default;
+	/// <summary>移動する。ノードのアドレスは変わらない。</summary>
+	Ast(Ast&&) = default;
+	/// <summary>移動する。ノードのアドレスは変わらない。</summary>
+	Ast& operator=(Ast&&) = default;
+
+	// コピーすると、root がコピー元のノードを指してしまう
+	Ast(const Ast&) = delete;
+	Ast& operator=(const Ast&) = delete;
+
 	/// <summary>ノードを作る。</summary>
 	Node* create(NodeKind kind, const SourcePosition& position, std::string_view text = {}, std::initializer_list<Node*> children = {});
 

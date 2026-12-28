@@ -22,7 +22,8 @@ class Program {
 public:
 	/// <summary>関数のシンボル名を決め、インポートする DLL を集める。DLL の指定が扱えない場合は FatalError を投げる。</summary>
 	/// <param name="sources">ソースごとの構文木の根。意味解析でエラーが無いもの。</param>
-	explicit Program(std::vector<const yca::INode*> sources);
+	/// <param name="references">参照する DLL ごとの宣言の根。</param>
+	Program(std::vector<const yca::INode*> sources, const std::vector<const yca::INode*>& references);
 
 	/// <summary>ソースごとの構文木の根を返す。</summary>
 	const std::vector<const yca::INode*>& sources() const noexcept
@@ -30,7 +31,7 @@ public:
 		return sources_;
 	}
 
-	/// <summary>Function または ExternFunction のシンボル名を返す。</summary>
+	/// <summary>Function・ExternFunction・ReferenceFunction のシンボル名を返す。</summary>
 	const std::string& symbolOf(const yca::INode& function) const
 	{
 		return symbols_.at(&function);
@@ -48,12 +49,15 @@ public:
 		return imports_;
 	}
 
-	/// <summary>外部関数のシンボル名を返す。</summary>
+	/// <summary>別の DLL にある関数のシンボル名を返す。</summary>
 	static std::string importSymbol(std::string_view library, std::string_view name);
 
 private:
 	/// <summary>import 宣言 1 つの関数を登録する。</summary>
 	void addImport(const yca::INode& declaration);
+
+	/// <summary>参照する DLL 1 つの関数を登録する。</summary>
+	void addReference(const yca::INode& reference);
 
 	std::vector<const yca::INode*> sources_;
 	std::unordered_map<const yca::INode*, std::string> symbols_;

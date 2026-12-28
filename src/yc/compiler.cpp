@@ -8,6 +8,7 @@
 #include "metadata.h"
 #include "object_cache.h"
 #include "object_writer.h"
+#include "reference_files.h"
 #include "source_files.h"
 #include "text.h"
 
@@ -67,6 +68,23 @@ bool showDiagnostics(const yca::IResult& result, const std::vector<std::string>&
 	}
 	writeError(output);
 	return hasError;
+}
+
+/// <summary>参照する DLL のメタデータを yca に渡す。読めない場合は FatalError を投げる。</summary>
+void addReferences(yca::IAnalyzer& analyzer, const std::vector<std::wstring>& references)
+{
+	for (const std::wstring& path : references) {
+		const std::string metadata = readReferenceMetadata(path);
+		const std::string name = toUtf8(std::filesystem::path(absolutePath(path)).filename().wstring());
+		const yca::Status status = analyzer.addReference(name.data(), static_cast<uint32_t>(name.size()), metadata.data(), static_cast<uint32_t>(metadata.size()));
+		if (status == yca::Status::InvalidMetadata) {
+			throw FatalError(ExitCode::InternalError, "参照する DLL '" + toUtf8(path) + "' のメタデータが壊れています");
+		}
+		if (status == yca::Status::UnsupportedMetadata) {
+			throw FatalError(ExitCode::InternalError, "参照する DLL '" + toUtf8(path) + "' のメタデータの形式に、この yc は対応していません");
+		}
+		check(status);
+	}
 }
 
 /// <summary>出力ファイルのパスを返す。</summary>
@@ -140,15 +158,20 @@ void moveOutputs(const std::filesystem::path& linked, const std::filesystem::pat
 /// <summary>解析の終わったソースから、EXE または DLL を作る。</summary>
 /// <param name="commandLine">コマンドラインの指定。</param>
 /// <param name="sources">ソースファイルのパス。</param>
+/// <param name="referenceCount">参照する DLL の数。</param>
 /// <param name="debugSources">デバッグ情報に使う、ソースごとのパスと内容。-g が無い場合は空。</param>
 /// <param name="result">エラーの無い解析結果。</param>
-void build(const CommandLine& commandLine, const std::vector<std::wstring>& sources, const std::vector<DebugSource>& debugSources, const yca::IResult& result)
+void build(const CommandLine& commandLine, const std::vector<std::wstring>& sources, size_t referenceCount, const std::vector<DebugSource>& debugSources, const yca::IResult& result)
 {
 	std::vector<const yca::INode*> roots(sources.size());
 	for (size_t i = 0; i < sources.size(); ++i) {
 		check(result.getRoot(static_cast<uint32_t>(i), &roots[i]));
 	}
-	const Program program(std::move(roots));
+	std::vector<const yca::INode*> references(referenceCount);
+	for (size_t i = 0; i < referenceCount; ++i) {
+		check(result.getReferenceRoot(static_cast<uint32_t>(i), &references[i]));
+	}
+	const Program program(std::move(roots), references);
 	const std::string metadata = createMetadata(program.sources());
 
 	const std::filesystem::path output = absolutePath(outputPath(commandLine));
@@ -214,11 +237,14 @@ ExitCode compile(const CommandLine& commandLine)
 	const std::unique_ptr<yca::IAnalyzer, AnalyzerReleaser> analyzer(created);
 
 	const std::vector<std::wstring> sources = collectSourceFiles(commandLine);
+	const std::vector<std::wstring> references = collectReferences(commandLine);
 	const bool debug = commandLine.debug && !commandLine.checkOnly;
 	if (!commandLine.checkOnly) {
 		const std::wstring output = outputPath(commandLine);
 		checkOutputPath(output, sources);
+		checkReferenceOutput(references, output);
 		if (debug) {
+			checkReferenceOutput(references, pdbPath(output));
 			checkOutputPath(pdbPath(output), sources);
 			if (isSamePath(output, pdbPath(output))) {
 				throw FatalError(ExitCode::CommandLineError, "出力ファイル '" + toUtf8(output) + "' が、デバッグ情報の PDB ファイルと同じです");
@@ -226,6 +252,7 @@ ExitCode compile(const CommandLine& commandLine)
 		}
 	}
 
+	addReferences(*analyzer, references);
 	std::vector<std::string> names;
 	std::vector<DebugSource> debugSources;
 	for (const std::wstring& path : sources) {
@@ -240,7 +267,7 @@ ExitCode compile(const CommandLine& commandLine)
 	if (commandLine.dumpAst) dumpAst(*result, names);
 	if (showDiagnostics(*result, names)) return ExitCode::CompileError;
 
-	if (!commandLine.checkOnly) build(commandLine, sources, debugSources, *result);
+	if (!commandLine.checkOnly) build(commandLine, sources, references.size(), debugSources, *result);
 	return ExitCode::Success;
 }
 

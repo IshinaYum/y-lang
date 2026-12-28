@@ -32,15 +32,82 @@ void assertStatus(yca::Status expected, yca::Status actual)
 	Assert::AreEqual(static_cast<int>(expected), static_cast<int>(actual));
 }
 
+/// <summary>整数をリトルエンディアンのバイト列にする。</summary>
+template <typename Integer>
+std::string little(Integer value)
+{
+	return std::string(reinterpret_cast<const char*>(&value), sizeof(value));
+}
+
+/// <summary>メタデータの文字列（長さと内容）を作る。</summary>
+std::string metadataText(std::string_view text)
+{
+	return little(static_cast<uint32_t>(text.size())) + std::string(text);
+}
+
+/// <summary>メタデータのレコードを作る。</summary>
+std::string metadataRecord(uint16_t kind, std::string_view payload, uint16_t flags = 0)
+{
+	return little(kind) + little(flags) + metadataText(payload);
+}
+
+/// <summary>パッケージのレコードを作る。</summary>
+std::string packageRecord(std::string_view name)
+{
+	return metadataRecord(1, metadataText(name));
+}
+
+/// <summary>関数のレコードを作る。</summary>
+/// <param name="package">パッケージのレコードの番号。</param>
+/// <param name="visibility">1 は public、3 は internal。</param>
+/// <param name="name">関数名。</param>
+/// <param name="parameters">引数の型。名前は a0 から順に付け、最初の引数だけを const にする。</param>
+/// <param name="returnType">戻り値の型。無い場合は空。</param>
+std::string functionRecord(uint32_t package, uint8_t visibility, std::string_view name,
+	const std::vector<std::string>& parameters = {}, std::string_view returnType = {})
+{
+	std::string payload = little(package) + metadataText(name) + little(visibility) + little(static_cast<uint8_t>(returnType.empty() ? 0 : 1))
+		+ little(static_cast<uint16_t>(parameters.size()));
+	if (!returnType.empty()) payload += metadataText(returnType);
+	for (size_t i = 0; i < parameters.size(); ++i) {
+		payload += metadataText("a" + std::to_string(i)) + little(static_cast<uint8_t>(i == 0 ? 1 : 0)) + metadataText(parameters[i]);
+	}
+	return metadataRecord(2, payload);
+}
+
+/// <summary>レコードにヘッダーを付けて、メタデータを作る。</summary>
+std::string metadataOf(const std::vector<std::string>& records, uint16_t majorVersion = 1, uint16_t minorVersion = 0)
+{
+	std::string body;
+	for (const std::string& record : records) {
+		body += record;
+	}
+	return "YLANGMD1" + little(majorVersion) + little(minorVersion) + little(static_cast<uint32_t>(24 + body.size()))
+		+ little(static_cast<uint32_t>(records.size())) + little(uint32_t{ 0 }) + body;
+}
+
+/// <summary>参照する DLL を追加する。</summary>
+yca::Status addReference(yca::IAnalyzer& analyzer, std::string_view name, std::string_view metadata)
+{
+	return analyzer.addReference(name.data(), static_cast<uint32_t>(name.size()), metadata.data(), static_cast<uint32_t>(metadata.size()));
+}
+
 /// <summary>ソースを解析し、結果を取り出しやすくする。</summary>
 class Analysis {
 public:
 	/// <summary>ソースを解析する。</summary>
-	explicit Analysis(const std::vector<std::string>& sources, const yca::Options& options = {}) : sources_(sources)
+	/// <param name="sources">ソースの内容。</param>
+	/// <param name="options">解析の指定。</param>
+	/// <param name="references">参照する DLL のメタデータ。名前は 0.dll から順に付ける。</param>
+	explicit Analysis(const std::vector<std::string>& sources, const yca::Options& options = {}, const std::vector<std::string>& references = {})
+		: sources_(sources)
 	{
 		yca::IAnalyzer* created = nullptr;
 		assertStatus(yca::Status::Ok, ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
 		analyzer_.reset(created);
+		for (size_t i = 0; i < references.size(); ++i) {
+			assertStatus(yca::Status::Ok, addReference(*analyzer_, std::to_string(i) + ".dll", references[i]));
+		}
 		for (const std::string& source : sources_) {
 			assertStatus(yca::Status::Ok, analyzer_->addSource("test.y", 6, source.data(), static_cast<uint32_t>(source.size())));
 		}
@@ -971,6 +1038,195 @@ public:
 		// UTF-8 として正しくないソースがある場合は行わない
 		const Analysis invalid({ sources[0], "\xFF" }, options);
 		Assert::IsTrue(invalid.token("a", 1).kind == yca::TokenKind::Identifier);
+	}
+};
+
+/// <summary>参照する DLL のテスト。</summary>
+TEST_CLASS(ReferenceTests)
+{
+public:
+	/// <summary>public な関数を、同じパッケージ・using・完全修飾名で使えること。</summary>
+	TEST_METHOD(Names)
+	{
+		const std::string library = metadataOf({ packageRecord("a.b"), packageRecord("p"),
+			functionRecord(0, 1, "f", { "int64", "string8" }, "string16"), functionRecord(1, 1, "g") });
+		const auto errors = [&](const std::string& source) { return Analysis({ source }, {}, { library }).errors(); };
+		Assert::AreEqual(std::string(), errors("package p; public func t() { g(); p.g(); a.b.f(1, \"\"u8) == \"\"; }"));
+		Assert::AreEqual(std::string(), errors("package q; using p; using a.b; public func t() { g(); var s: string = f(1, \"\"u8); }"));
+		Assert::AreEqual(std::string("0:30007(1,30) 0:30007(1,35)"), errors("package q; public func t() { g(); p.h(); }"));
+		Assert::AreEqual(std::string("0:30007(1,30)"), Analysis({ "package q; public func t() { p.g(); }" }).errors());
+		// 引数の数と型、戻り値の型の検査
+		Assert::AreEqual(std::string("0:3000f(1,30) 0:3000d(1,46) 0:3000c(1,74) 0:30012(1,98)"),
+			errors("package q; public func t() { a.b.f(1); a.b.f(true, \"\"u8); var x: int32 = a.b.f(1, \"\"u8); var y = p.g(); }"));
+	}
+
+	/// <summary>同じ名前の関数が複数ある場合。</summary>
+	TEST_METHOD(Duplicates)
+	{
+		const std::string first = metadataOf({ packageRecord("p"), packageRecord("q"), functionRecord(0, 1, "f"), functionRecord(0, 3, "h"), functionRecord(1, 1, "g") });
+		const std::string second = metadataOf({ packageRecord("p"), functionRecord(0, 1, "f"), functionRecord(0, 1, "g") });
+		const auto errors = [](const std::vector<std::string>& sources, const std::vector<std::string>& references) {
+			return Analysis(sources, {}, references).errors();
+		};
+		// ソースと DLL の両方にある場合は、ソースの定義だけを報告する。外部関数も同じ
+		Assert::AreEqual(std::string("0:30005(1,24)"), errors({ "package p; public func f() { f(); p.f(); }" }, { first }));
+		Assert::AreEqual(std::string("0:30005(1,24)"), errors({ "package p; public func f() { f(); }" }, { first, second }));
+		Assert::AreEqual(std::string("0:30005(1,41)"), errors({ "package p; import \"a.dll\" { public func f(); }" }, { first }));
+		Assert::AreEqual(std::string("0:30005(1,24) 1:30005(1,26)"), errors({ "package p; public func f() { }", "package p; internal func f() { }" }, { first }));
+		// 2 つの DLL にある場合は、使った場所で報告する
+		Assert::AreEqual(std::string(), errors({ "package p; public func t() { g(); }" }, { first, second }));
+		Assert::AreEqual(std::string("0:30008(1,30) 0:30008(1,35)"), errors({ "package p; public func t() { f(); p.f(); }" }, { first, second }));
+		Assert::AreEqual(std::string("0:30008(1,30)"), errors({ "package p; public func t() { f(); }" }, { second, first }));
+		// 違うパッケージにある場合
+		Assert::AreEqual(std::string("0:30008(1,39)"), errors({ "package p; using q; public func t() { g(); p.g(); q.g(); }" }, { first, second }));
+		Assert::AreEqual(std::string("0:30008(1,66)"), errors({ "package r; using q; public func g() { } public func t() { r.g(); g(); }" }, { first }));
+		// DLL の internal は重複にならない
+		Assert::AreEqual(std::string(), errors({ "package p; public func h() { h(); }" }, { first }));
+	}
+
+	/// <summary>DLL の internal な関数は使えないこと。</summary>
+	TEST_METHOD(Internal)
+	{
+		const std::string library = metadataOf({ packageRecord("p"), functionRecord(0, 3, "f"), functionRecord(0, 3, "g") });
+		const std::string other = metadataOf({ packageRecord("q"), functionRecord(0, 1, "g") });
+		const Analysis analysis({ "package p; using q; public func t() { f(); p.f(); g(); f; var f = 1; }" }, {}, { library, other });
+		Assert::AreEqual(std::string("0:30026(1,39) 0:30009(1,44) 0:30026(1,56)"), analysis.errors());
+		Assert::AreEqual(std::string("0:30009(1,30)"), Analysis({ "package p; public func t() { f(); }" }, {}, { library }).errors());
+		Assert::AreEqual(std::string("0:30007(1,30)"), Analysis({ "package q; public func t() { f(); }" }, {}, { library }).errors());
+	}
+
+	/// <summary>DLL の entrypoint は無いものとして扱うこと。</summary>
+	TEST_METHOD(Entrypoint)
+	{
+		const std::string library = metadataOf({ packageRecord("p"), functionRecord(0, 1, "entrypoint", {}, "int32"), functionRecord(0, 1, "f") });
+		yca::Options options;
+		options.requireEntrypoint = 1;
+		Assert::AreEqual(std::string("0:30002(1,1) 0:30007(1,30)"), Analysis({ "package p; public func t() { entrypoint(); }" }, options, { library }).errors());
+		Assert::AreEqual(std::string(), Analysis({ "package p; public func entrypoint(): int32 { f(); 0 }" }, options, { library }).errors());
+	}
+
+	/// <summary>宣言のノードの内容。</summary>
+	TEST_METHOD(Nodes)
+	{
+		const std::vector<std::string> references = { metadataOf({}),
+			metadataOf({ packageRecord("a.b"), packageRecord("c"), functionRecord(1, 1, "f", { "int8", "string32" }, "bool"), functionRecord(1, 3, "h"), functionRecord(1, 1, "g") }) };
+		const Analysis analysis({ "package p; public func t() { c.f(1i8, \"\"u32); }" }, {}, references);
+		const auto text = [](const yca::INode* node) {
+			uint32_t length = 0;
+			const char* value = node->getText(&length);
+			return std::string(value, length);
+		};
+		const yca::INode* root = nullptr;
+		assertStatus(yca::Status::Ok, analysis.result().getReferenceRoot(0, &root));
+		Assert::IsTrue(root->getKind() == yca::NodeKind::Reference && text(root) == "0.dll" && root->getChildCount() == 0);
+		assertStatus(yca::Status::Ok, analysis.result().getReferenceRoot(1, &root));
+		Assert::IsTrue(text(root) == "1.dll" && root->getChildCount() == 2);
+		Assert::IsTrue(text(root->getChild(0)) == "a.b" && root->getChild(0)->getChildCount() == 0);
+		const yca::INode* package = root->getChild(1);
+		Assert::IsTrue(package->getKind() == yca::NodeKind::ReferencePackage && text(package) == "c" && package->getChildCount() == 2);
+		Assert::IsTrue(text(package->getChild(1)) == "g" && package->getChild(1)->getChildCount() == 2 && !package->getChild(1)->getChild(1));
+
+		const yca::INode* function = package->getChild(0);
+		Assert::IsTrue(function->getKind() == yca::NodeKind::ReferenceFunction && text(function) == "f" && function->getAccess() == yca::Access::Public);
+		Assert::IsTrue(function->getLocation().line == 0 && function->getLocation().column == 0);
+		Assert::IsTrue(function->getChild(1)->getType() == yca::ValueType::Bool);
+		const yca::INode* parameters = function->getChild(0);
+		Assert::IsTrue(parameters->getKind() == yca::NodeKind::ParameterList && parameters->getChildCount() == 2);
+		Assert::IsTrue(text(parameters->getChild(0)) == "a0" && parameters->getChild(0)->isConstant() && parameters->getChild(0)->getType() == yca::ValueType::Int8);
+		Assert::IsTrue(!parameters->getChild(1)->isConstant() && text(parameters->getChild(1)->getChild(0)) == "string32");
+
+		const yca::INode* source = nullptr;
+		assertStatus(yca::Status::Ok, analysis.result().getRoot(0, &source));
+		const yca::INode* callee = source->getChild(1)->getChild(2)->getChild(0)->getChild(0)->getChild(0);
+		Assert::IsTrue(callee->getDeclaration() == function);
+		Assert::IsTrue(analysis.token("c").kind == yca::TokenKind::Package && analysis.token("f").kind == yca::TokenKind::Function);
+
+		assertStatus(yca::Status::InvalidArgument, analysis.result().getReferenceRoot(2, &root));
+		assertStatus(yca::Status::InvalidArgument, analysis.result().getReferenceRoot(0, nullptr));
+		assertStatus(yca::Status::InvalidState, Analysis({ "" }, {}, references).result().getReferenceRoot(0, &root));
+	}
+
+	/// <summary>壊れたメタデータと、対応していないバージョンを拒否すること。</summary>
+	TEST_METHOD(InvalidMetadata)
+	{
+		const Analysis finished({ "package p;" });
+		const std::string valid = metadataOf({ packageRecord("p"), functionRecord(0, 1, "f", { "int8", "bool" }, "bool") });
+		assertStatus(yca::Status::InvalidState, addReference(finished.analyzer(), "a.dll", valid));
+
+		const yca::Options options;
+		yca::IAnalyzer* created = nullptr;
+		assertStatus(yca::Status::Ok, ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
+		const std::unique_ptr<yca::IAnalyzer, Releaser> analyzer(created);
+		assertStatus(yca::Status::InvalidArgument, analyzer->addReference(nullptr, 1, valid.data(), static_cast<uint32_t>(valid.size())));
+		assertStatus(yca::Status::InvalidArgument, analyzer->addReference("a", 1, nullptr, 1));
+		const auto check = [&](yca::Status expected, const std::string& metadata) { assertStatus(expected, addReference(*analyzer, "a.dll", metadata)); };
+		const auto invalid = [&](const std::vector<std::string>& records) { check(yca::Status::InvalidMetadata, metadataOf(records)); };
+
+		// 途中で切れている場合。全体の長さを実際の長さに合わせた場合も確認する
+		for (size_t length = 0; length < valid.size(); ++length) {
+			std::string cut = valid.substr(0, length);
+			check(yca::Status::InvalidMetadata, cut);
+			if (length < 24) continue;
+			cut.replace(12, 4, little(static_cast<uint32_t>(length)));
+			check(yca::Status::InvalidMetadata, cut);
+		}
+		check(yca::Status::InvalidMetadata, valid + '\0');
+		check(yca::Status::UnsupportedMetadata, metadataOf({}, 0));
+		check(yca::Status::UnsupportedMetadata, metadataOf({}, 2));
+		// ヘッダー：magic、totalLength、recordCount、reserved
+		for (const size_t offset : { 0, 7, 12, 15, 16, 19, 20, 23 }) {
+			std::string broken = valid;
+			broken[offset] ^= 1;
+			check(yca::Status::InvalidMetadata, broken);
+		}
+
+		const std::string package = packageRecord("p");
+		for (const std::string_view name : { "", ".", "a.", ".a", "a..b", "1a", "a b", "a-b", "\xE3\x81\x82", "\xFF" }) {
+			invalid({ packageRecord(name) });
+		}
+		for (const std::string_view name : { "", "a.b", "1", "f\n", "!" }) {
+			invalid({ package, functionRecord(0, 1, name) });
+		}
+		for (const std::string type : { "int", "string", "Int32", "void", "p", "" }) {
+			invalid({ package, functionRecord(0, 1, "f", { type }) });
+			if (!type.empty()) invalid({ package, functionRecord(0, 1, "f", {}, type) });
+		}
+		for (const uint8_t visibility : { 0, 2, 4, 9, 255 }) {
+			invalid({ package, functionRecord(0, visibility, "f") });
+		}
+		invalid({ package, package });
+		invalid({ package, functionRecord(0, 1, "f"), functionRecord(0, 3, "f") });
+		invalid({ package, functionRecord(1, 1, "f") });
+		invalid({ package, functionRecord(UINT32_MAX, 1, "f") });
+		invalid({ functionRecord(1, 1, "f"), package });
+		invalid({ metadataRecord(1, metadataText("p"), 1) });
+		invalid({ metadataRecord(1, metadataText("p") + "x") });
+		invalid({ metadataRecord(3, "") });
+		invalid({ package, metadataRecord(2, little(uint32_t{ 0 }) + metadataText("f") + "\x01\x02" + little(uint16_t{ 0 })) }); // hasReturnType
+		invalid({ package, metadataRecord(2, little(uint32_t{ 0 }) + metadataText("f") + '\x01' + '\0' + little(uint16_t{ 1 })
+			+ metadataText("a") + '\x02' + metadataText("int8")) }); // isConst
+		invalid({ package, metadataRecord(2, little(uint32_t{ 0 }) + metadataText("f") + '\x01' + '\0' + little(uint16_t{ 2 })
+			+ metadataText("a") + '\0' + metadataText("int8") + metadataText("a") + '\0' + metadataText("int8")) }); // 引数の名前の重複
+
+		// 失敗した DLL は数えず、続けて使えること
+		check(yca::Status::Ok, valid);
+		assertStatus(yca::Status::Ok, analyzer->addSource("a", 1, "package p; public func t() { f(1i8, true); }", 44));
+		const yca::IResult* result = nullptr;
+		assertStatus(yca::Status::Ok, analyzer->analyze(&result));
+		const yca::Diagnostic* diagnostics = nullptr;
+		uint32_t count = 1;
+		assertStatus(yca::Status::Ok, result->getDiagnostics(&diagnostics, &count));
+		Assert::AreEqual(0u, count);
+		const yca::INode* root = nullptr;
+		assertStatus(yca::Status::Ok, result->getReferenceRoot(0, &root));
+		assertStatus(yca::Status::InvalidArgument, result->getReferenceRoot(1, &root));
+	}
+
+	/// <summary>新しいマイナーバージョンでは、未知のレコードと、レコードの末尾のデータを読み飛ばすこと。</summary>
+	TEST_METHOD(NewerMinorVersion)
+	{
+		const std::string metadata = metadataOf({ metadataRecord(99, "unknown", 1), metadataRecord(1, metadataText("p") + "extra"), functionRecord(1, 1, "f") }, 1, 1);
+		Assert::AreEqual(std::string(), Analysis({ "package p; public func t() { f(); }" }, {}, { metadata }).errors());
 	}
 };
 

@@ -1,6 +1,6 @@
 # コード生成とリンク
 
-> 状態：実装済み（`-r` を除く）。「12. 実装の順序」は、すべて実装済みです。
+> 状態：実装済み。
 
 ## 1. 目的と範囲
 
@@ -8,7 +8,7 @@
 - 全体の流れは [overview.md](overview.md)、`yca` との約束は [yca-api.md](yca-api.md)、埋め込む宣言情報は [meta-data.md](meta-data.md) を参照してください。
 - 対象のオプションは、[commandline.md](../specs/commandline.md) の段階 2 のうち `-o`・`--target`・`--subsystem`・`-O0`・`-O2`・`-g` です。
 - 次のものは対象外です。
-  - `-r`：[references.md](references.md) で設計します。
+  - `-r`：[references.md](references.md) を参照してください。
   - クラス、例外処理、`$`、`[ ]`：言語仕様が決まってから設計します。
 
 ## 2. 処理の流れ
@@ -41,6 +41,7 @@ EXE / DLL、PDB
 | `code_generator` | 構文木から LLVM IR を作る | ○ |
 | `debug_info` | デバッグ情報を作る | ○ |
 | `metadata` | メタデータとリソースファイルの内容を作る | － |
+| `reference_files` | 参照する DLL の指定の検査と、メタデータの取り出し | － |
 | `object_writer` | 最適化、オブジェクトファイルとインポートライブラリの出力 | ○ |
 | `object_cache` | 中間フォルダの管理と、オブジェクトファイルの再利用の判定 | － |
 | `linker` | リンクの引数の作成、子プロセスの起動、出力先への移動 | － |
@@ -152,6 +153,7 @@ LLVM の `shl`・`lshr`・`ashr` は、シフト量がビット数以上の場�
 |------|------------|----|
 | 関数 | パッケージ名 + `.` + 関数名 | `example.my.addInt` |
 | 外部関数 | `$import.` + DLL 名 + `!` + DLL 内の名前 | `$import.user32.dll!MessageBoxW` |
+| 参照する DLL の関数 | `$import.` + DLL 名 + `!` + パッケージ名 + `.` + 関数名 | `$import.math.dll!example.math.add` |
 | `yc` が作る関数やデータ | `$` で始まる名前 | `$yc.start` |
 
 - `$` は識別子に使えないので、ソースの名前と衝突しません。
@@ -178,7 +180,7 @@ LLVM の `shl`・`lshr`・`ashr` は、シフト量がビット数以上の場�
 
 ### 6.1 外部関数
 
-- `import` で宣言した DLL ごとに、インポートライブラリを `yc` が作ります。利用者が `.lib` を用意する必要はありません。[commandline.md](../specs/commandline.md) の「6. 未確定事項」にある `.lib` の指定方法は、不要になります。
+- `import` で宣言した DLL ごとに、インポートライブラリを `yc` が作ります。利用者が `.lib` を用意する必要はありません。
 - DLL 内の同じ関数を別の名前で宣言した場合（`MessageBoxW` と `messageBox`）は、1 つにまとめます。
 - 違う DLL に同じ名前の関数があっても、シンボル名に DLL 名を含むので区別できます。DLL 名の大文字と小文字は区別しません。
 - DLL や関数があるかどうかは、コンパイル時には調べません。無い場合は、EXE の起動時に Windows がエラーを表示します。
@@ -357,4 +359,3 @@ LLVM の `shl`・`lshr`・`ashr` は、シフト量がビット数以上の場�
 
 - `import` に書く DLL のパスに、フォルダを含めた場合の扱い。書いた文字列をそのまま記録すると、Windows の DLL の検索規則に従う。決まるまでは、`yc` がエラー（終了コード `3`）にする。
 - 実行時に作る文字列（連結など）のメモリの確保と解放。`$`（所有権の移動）とあわせて決める。
-- `-r` で参照する DLL の扱い。[references.md](references.md) に設計案がある。

@@ -42,6 +42,8 @@ struct CommandLine {
 	std::wstring output;
 	/// <summary>中間フォルダ（--obj-dir）。指定が無い場合は空。</summary>
 	std::wstring objectDirectory;
+	/// <summary>参照する y-lang の DLL（-r）。</summary>
+	std::vector<std::wstring> references;
 	/// <summary>yca に渡す指定。</summary>
 	yca::Options analysis;
 	/// <summary>個別に指定されたソースファイル。</summary>

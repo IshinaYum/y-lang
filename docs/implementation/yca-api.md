@@ -55,7 +55,7 @@ analyzer->release();   // result もここで無効になる
 | 要素 | 役割 |
 |------|------|
 | `ycaCreateAnalyzer` | `IAnalyzer` を作る |
-| `IAnalyzer` | 1 つのコンパイル単位の解析。ソースの追加と解析の実行 |
+| `IAnalyzer` | 1 つのコンパイル単位の解析。ソースと参照する DLL の追加、解析の実行 |
 | `IResult` | 解析結果。診断の一覧、構文木、トークンの一覧 |
 | `Token` | トークン 1 件。種類、修飾、位置（「2.4」参照） |
 | `Options` | `--int-type`、`--char-type`、`--string-type`、`--string-newline` に当たる指定と、エディター向けの指定（「2.5」参照） |
@@ -92,6 +92,7 @@ protected:
 
 // IResult のメンバー
 virtual Status getRoot(uint32_t sourceIndex, const INode** root) const noexcept = 0;
+virtual Status getReferenceRoot(uint32_t referenceIndex, const INode** root) const noexcept = 0;  // 参照する DLL の宣言
 ```
 
 - `NodeKind`・`ValueType`・`Access` の値は変えません。`NodeKind` ごとの子ノードの意味は、列挙型のコメントに書きます。
@@ -179,13 +180,24 @@ virtual Status getTokens(uint32_t sourceIndex, const Token** tokens, uint32_t* c
 - 分類できなかった使用箇所は `Identifier` のままにし、推測で分類しません。
 - UTF-8 として正しくないソースが 1 つでもある場合は、有効にしていても意味解析を行いません。
 
+### 2.6 参照する DLL の追加
+
+```cpp
+// IAnalyzer のメンバー
+virtual Status addReference(const char* name, uint32_t nameLength, const void* metadata, uint32_t metadataLength) noexcept = 0;
+```
+
+- DLL のリソースから取り出したメタデータを、`analyze` の前に渡します。`addSource` との順序は問いません。
+- メタデータの検証は `yca` が行います。読めない場合は `InvalidMetadata` か `UnsupportedMetadata` を返し、その DLL は追加しません。
+- 名前解決の規則と設計の理由は [references.md](references.md) を参照してください。
+
 ## 3. 所有権と寿命
 
 | 対象 | 所有者 | 有効な期間 |
 |------|--------|------------|
 | `IAnalyzer` | 呼び出し側 | `release()` を呼ぶまで |
 | `IResult`、構文木、診断、トークン | `IAnalyzer` | `IAnalyzer` の `release()` まで |
-| `addSource` に渡した文字列 | 呼び出し側 | 呼び出しの間だけでよい（`yca` がコピーする） |
+| `addSource`・`addReference` に渡した文字列とメタデータ | 呼び出し側 | 呼び出しの間だけでよい（`yca` がコピーする） |
 | `yca` が返す文字列 | `IAnalyzer` | `IAnalyzer` の `release()` まで |
 
 - メモリは、確保したモジュールが解放します。呼び出し側は `delete` を使わず、必ず `release()` を呼びます。そのため、インターフェースのデストラクタは公開しません。
@@ -210,7 +222,7 @@ virtual Status getTokens(uint32_t sourceIndex, const Token** tokens, uint32_t* c
 | 種類 | 例 | 伝え方 | `yc` の終了コード |
 |------|----|--------|-------------------|
 | ソースコードの誤り | 構文エラー、型の不一致 | `Diagnostic` | `1` |
-| 呼び出しの失敗 | メモリ不足、API の誤用、内部エラー | `Status` | `3` |
+| 呼び出しの失敗 | メモリ不足、API の誤用、読めないメタデータ、内部エラー | `Status` | `3` |
 
 - ソースコードに誤りがあっても、解析を最後まで行えた場合の `Status` は `Ok` です。
 - 例外は DLL の外に出しません。公開関数の中ですべて捕捉し、`Status` に変換します。
@@ -288,6 +300,5 @@ virtual Status getTokens(uint32_t sourceIndex, const Token** tokens, uint32_t* c
 
 ## 10. 未確定事項
 
-- `-r` で参照する DLL の定義情報を、`yca` に渡す方法。[references.md](references.md) に設計案がある。
 - 字句解析など、公開 API から直接呼べない内部処理を単体テストする方法。
 - 増分解析でソースの変更を識別する方法、ソースの更新・削除を行う API、および意味解析結果を無効化する範囲。

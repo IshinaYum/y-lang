@@ -33,6 +33,9 @@
     <ClCompile Include="program.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="reference_files.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="command_line.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -81,6 +84,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="program.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="reference_files.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="command_line.h">

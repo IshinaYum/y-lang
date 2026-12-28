@@ -57,6 +57,7 @@
     <ClCompile Include="debug_tests.cpp" />
     <ClCompile Include="metadata_tests.cpp" />
     <ClCompile Include="output_tests.cpp" />
+    <ClCompile Include="reference_tests.cpp" />
     <ClCompile Include="test_support.cpp" />
     <ClCompile Include="yc_tests.cpp" />
     <ClCompile Include="..\..\..\src\yc\command_line.cpp" />

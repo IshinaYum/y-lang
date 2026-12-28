@@ -92,6 +92,7 @@
     <ClInclude Include="ast.h" />
     <ClInclude Include="diagnostics.h" />
     <ClInclude Include="lexer.h" />
+    <ClInclude Include="metadata.h" />
     <ClInclude Include="parser.h" />
     <ClInclude Include="semantic.h" />
     <ClInclude Include="types.h" />
@@ -103,6 +104,7 @@
     <ClCompile Include="analyzer.cpp" />
     <ClCompile Include="ast.cpp" />
     <ClCompile Include="lexer.cpp" />
+    <ClCompile Include="metadata.cpp" />
     <ClCompile Include="parser.cpp" />
     <ClCompile Include="semantic.cpp" />
     <ClCompile Include="types.cpp" />

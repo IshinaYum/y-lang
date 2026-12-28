@@ -149,7 +149,7 @@ public:
 		return type == ValueType::Bool ? llvm::Type::getInt8Ty(context()) : typeOf(type);
 	}
 
-	/// <summary>Function または ExternFunction の、LLVM の関数の型を返す。</summary>
+	/// <summary>Function・ExternFunction・ReferenceFunction の、LLVM の関数の型を返す。</summary>
 	llvm::FunctionType* functionTypeOf(const INode& function) const
 	{
 		const INode& list = *function.getChild(0);
@@ -182,7 +182,7 @@ public:
 		return function;
 	}
 
-	/// <summary>外部関数のアドレスが入る場所を返す。</summary>
+	/// <summary>別の DLL にある関数（ExternFunction・ReferenceFunction）のアドレスが入る場所を返す。</summary>
 	llvm::GlobalVariable* importAddressOf(const INode& function) const
 	{
 		const std::string name = "__imp_" + program_.symbolOf(function);
@@ -798,7 +798,7 @@ private:
 
 		llvm::FunctionType* const type = module_.functionTypeOf(function);
 		llvm::Value* callee = nullptr;
-		if (function.getKind() == NodeKind::ExternFunction) {
+		if (function.getKind() == NodeKind::ExternFunction || function.getKind() == NodeKind::ReferenceFunction) {
 			callee = builder_.CreateLoad(builder_.getPtrTy(), module_.importAddressOf(function));
 		} else {
 			callee = module_.functionOf(function);

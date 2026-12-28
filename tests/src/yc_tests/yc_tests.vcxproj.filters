@@ -19,6 +19,9 @@
     <ClCompile Include="output_tests.cpp">
       <Filter>ソース ファイル</Filter>
     </ClCompile>
+    <ClCompile Include="reference_tests.cpp">
+      <Filter>ソース ファイル</Filter>
+    </ClCompile>
     <ClCompile Include="test_support.cpp">
       <Filter>ソース ファイル</Filter>
     </ClCompile>

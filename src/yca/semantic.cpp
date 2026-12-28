@@ -24,11 +24,11 @@ constexpr int maxDepth = 512;
 
 constexpr std::string_view entrypointName = "entrypoint";
 
-/// <summary>関数または外部関数の宣言。</summary>
+/// <summary>関数、外部関数、または参照する DLL の関数の宣言。</summary>
 struct FunctionInfo {
 	/// <summary>構文木のノード。</summary>
 	Node* node = nullptr;
-	/// <summary>宣言のあるソースの番号。</summary>
+	/// <summary>宣言のあるソースの番号。参照する DLL の関数の場合は使わない。</summary>
 	size_t sourceIndex = 0;
 	/// <summary>引数の型。</summary>
 	std::vector<ValueType> parameters;
@@ -38,6 +38,24 @@ struct FunctionInfo {
 
 /// <summary>パッケージの中の関数。同じ名前がある場合は、最初の宣言だけを入れる。</summary>
 using Package = std::unordered_map<std::string_view, const FunctionInfo*>;
+
+/// <summary>参照する DLL の public な関数。</summary>
+struct ReferencedFunction {
+	/// <summary>宣言。複数の DLL にある場合は、最初の DLL のもの。</summary>
+	const FunctionInfo* function = nullptr;
+	/// <summary>宣言のある DLL のファイル名。</summary>
+	std::string_view library;
+	/// <summary>同じパッケージの同じ名前の関数が、複数の DLL にあるかどうか。</summary>
+	bool isAmbiguous = false;
+};
+
+/// <summary>名前から探した関数。</summary>
+struct FunctionMatch {
+	/// <summary>見つかった関数。無い場合は nullptr。</summary>
+	const FunctionInfo* function = nullptr;
+	/// <summary>候補が複数あり、どれを指すか決められないかどうか。</summary>
+	bool isAmbiguous = false;
+};
 
 /// <summary>変数または引数。</summary>
 struct Local {
@@ -119,13 +137,15 @@ std::string quoted(ValueType type)
 class Analyzer {
 public:
 	/// <summary>解析の対象を指定して作る。</summary>
-	Analyzer(std::vector<SemanticSource>& sources, const Options& options) : sources_(sources), options_(options)
+	Analyzer(std::vector<SemanticSource>& sources, const std::vector<Reference>& references, const Options& options)
+		: sources_(sources), references_(references), options_(options)
 	{
 	}
 
 	/// <summary>解析する。</summary>
 	void run()
 	{
+		collectReferences();
 		for (sourceIndex_ = 0; sourceIndex_ < sources_.size(); ++sourceIndex_) {
 			collectDeclarations();
 		}
@@ -178,6 +198,26 @@ private:
 
 	// ---- 宣言 ----
 
+	/// <summary>参照する DLL の宣言を集める。</summary>
+	void collectReferences()
+	{
+		for (const Reference& reference : references_) {
+			for (const Node* package : reference.ast.root->children) {
+				auto& functions = referencedPackages_[package->text];
+				for (Node* node : package->children) {
+					FunctionInfo& function = functions_.emplace_back();
+					function.node = node;
+					for (const Node* parameter : node->children[0]->children) {
+						function.parameters.push_back(parameter->type);
+					}
+					if (node->children[1]) function.returnType = node->children[1]->type;
+					const auto [existing, inserted] = functions.emplace(node->text, ReferencedFunction{ &function, reference.ast.root->text });
+					if (!inserted) existing->second.isAmbiguous = true;
+				}
+			}
+		}
+	}
+
 	/// <summary>現在のソースの宣言を集める。</summary>
 	void collectDeclarations()
 	{
@@ -200,17 +240,17 @@ private:
 		Package& package = packages_[packageName];
 		for (Node* child : root.children) {
 			if (child->kind == NodeKind::Function) {
-				declare(package, *child);
+				declare(packageName, package, *child);
 			} else if (child->kind == NodeKind::ImportDeclaration) {
 				for (Node* function : child->children) {
-					if (function->kind == NodeKind::ExternFunction) declare(package, *function);
+					if (function->kind == NodeKind::ExternFunction) declare(packageName, package, *function);
 				}
 			}
 		}
 	}
 
 	/// <summary>関数を 1 つ登録し、引数と戻り値の型を決める。</summary>
-	void declare(Package& package, Node& node)
+	void declare(std::string_view packageName, Package& package, Node& node)
 	{
 		FunctionInfo& function = functions_.emplace_back();
 		function.node = &node;
@@ -234,6 +274,10 @@ private:
 		if (!inserted && !(isEntrypoint && existing->second->node->kind == NodeKind::Function)) {
 			report(ErrorCode::DuplicateDefinition, node.namePosition,
 				"'" + node.text + "' は、同じパッケージ内で既に定義されています");
+		}
+		if (const ReferencedFunction* referenced = inserted ? findReferenced(packageName, node.text) : nullptr) {
+			report(ErrorCode::DuplicateDefinition, node.namePosition,
+				"'" + node.text + "' は、参照する DLL '" + std::string(referenced->library) + "' の同じパッケージ内で既に定義されています");
 		}
 	}
 
@@ -618,13 +662,45 @@ private:
 		return nullptr;
 	}
 
-	/// <summary>パッケージの中の関数を探す。</summary>
-	const FunctionInfo* findFunction(std::string_view packageName, std::string_view name) const
+	/// <summary>参照する DLL の、パッケージの中の public な関数を探す。</summary>
+	const ReferencedFunction* findReferenced(std::string_view packageName, std::string_view name) const
 	{
-		const auto package = packages_.find(packageName);
-		if (package == packages_.end()) return nullptr;
+		const auto package = referencedPackages_.find(packageName);
+		if (package == referencedPackages_.end()) return nullptr;
 		const auto function = package->second.find(name);
-		return function == package->second.end() ? nullptr : function->second;
+		return function == package->second.end() ? nullptr : &function->second;
+	}
+
+	/// <summary>パッケージの中の関数を探す。</summary>
+	FunctionMatch findFunction(std::string_view packageName, std::string_view name) const
+	{
+		// ソースと DLL の両方にある場合は、重複を報告済みなので、ソースの定義を使う
+		if (const auto package = packages_.find(packageName); package != packages_.end()) {
+			if (const auto function = package->second.find(name); function != package->second.end()) return { function->second, false };
+		}
+		const ReferencedFunction* const referenced = findReferenced(packageName, name);
+		return referenced ? FunctionMatch{ referenced->function, referenced->isAmbiguous } : FunctionMatch{};
+	}
+
+	/// <summary>参照する DLL の、パッケージの中に internal な関数があるかどうかを返す。</summary>
+	bool isInternalOfReference(std::string_view packageName, std::string_view name) const
+	{
+		return std::any_of(references_.begin(), references_.end(), [&](const Reference& reference) {
+			const auto package = reference.internals.find(packageName);
+			return package != reference.internals.end() && package->second.contains(name);
+		});
+	}
+
+	/// <summary>候補が複数あり、名前が指すものを決められないことを報告する。</summary>
+	void reportAmbiguous(const Node& node, const std::string& name)
+	{
+		report(ErrorCode::AmbiguousName, node.position, "'" + name + "' の定義が複数のパッケージまたは DLL にあり、どれを指すか決められません");
+	}
+
+	/// <summary>参照する DLL の internal な関数を使っていることを報告する。</summary>
+	void reportInaccessible(const Node& node, const std::string& name)
+	{
+		report(ErrorCode::InaccessibleName, node.position, "'" + name + "' は、参照する DLL の internal な関数なので使えません");
 	}
 
 	/// <summary>変数または引数の使用箇所のトークンに種類を付ける。</summary>
@@ -645,13 +721,13 @@ private:
 
 		const FunctionInfo* found = nullptr;
 		for (const std::string_view packageName : visiblePackages_[sourceIndex_]) {
-			const FunctionInfo* function = findFunction(packageName, node.text);
-			if (!function) continue;
-			if (found) {
-				report(ErrorCode::AmbiguousName, node.position, "'" + node.text + "' の定義が複数のパッケージにあり、どれを指すか決められません");
+			const FunctionMatch match = findFunction(packageName, node.text);
+			if (!match.function) continue;
+			if (found || match.isAmbiguous) {
+				reportAmbiguous(node, node.text);
 				return {};
 			}
-			found = function;
+			found = match.function;
 		}
 		if (found) {
 			classify(node, TokenKind::Function);
@@ -661,8 +737,12 @@ private:
 
 		const bool isDeclaredLater = std::any_of(scopes_.begin(), scopes_.end(),
 			[&](const Scope& scope) { return scope.all.contains(node.text); });
+		const std::vector<std::string_view>& packages = visiblePackages_[sourceIndex_];
 		if (isDeclaredLater) {
 			report(ErrorCode::UsedBeforeDeclaration, node.position, "変数 '" + node.text + "' を宣言より前で使っています");
+		} else if (std::any_of(packages.begin(), packages.end(),
+			[&](std::string_view packageName) { return isInternalOfReference(packageName, node.text); })) {
+			reportInaccessible(node, node.text);
 		} else {
 			report(ErrorCode::NameNotFound, node.position, "'" + node.text + "' が見つかりません");
 		}
@@ -692,9 +772,16 @@ private:
 			packageName += '.';
 			packageName += members[i]->text;
 		}
-		const FunctionInfo* function = findFunction(packageName, node.text);
-		if (!function) {
-			report(ErrorCode::NameNotFound, node.position, "'" + packageName + "." + node.text + "' が見つかりません");
+		const FunctionMatch match = findFunction(packageName, node.text);
+		if (!match.function || match.isAmbiguous) {
+			const std::string name = packageName + "." + node.text;
+			if (match.isAmbiguous) {
+				reportAmbiguous(node, name);
+			} else if (isInternalOfReference(packageName, node.text)) {
+				reportInaccessible(node, name);
+			} else {
+				report(ErrorCode::NameNotFound, node.position, "'" + name + "' が見つかりません");
+			}
 			return {};
 		}
 		classify(*base, TokenKind::Package);
@@ -702,8 +789,8 @@ private:
 			classify(*members[i], TokenKind::Package);
 		}
 		classify(node, TokenKind::Function);
-		node.declaration = function->node;
-		return { nullptr, function };
+		node.declaration = match.function->node;
+		return { nullptr, match.function };
 	}
 
 	// ---- 式 ----
@@ -1086,9 +1173,11 @@ private:
 	}
 
 	std::vector<SemanticSource>& sources_;
+	const std::vector<Reference>& references_;
 	const Options& options_;
 	std::deque<FunctionInfo> functions_;
 	std::map<std::string_view, Package, std::less<>> packages_;
+	std::map<std::string_view, std::unordered_map<std::string_view, ReferencedFunction>, std::less<>> referencedPackages_;
 	std::vector<std::vector<std::string_view>> visiblePackages_;
 	std::vector<const FunctionInfo*> entrypoints_;
 
@@ -1102,9 +1191,9 @@ private:
 
 } // namespace
 
-void analyzeSemantics(std::vector<SemanticSource>& sources, const Options& options)
+void analyzeSemantics(std::vector<SemanticSource>& sources, const std::vector<Reference>& references, const Options& options)
 {
-	Analyzer(sources, options).run();
+	Analyzer(sources, references, options).run();
 }
 
 } // namespace yca

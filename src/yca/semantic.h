@@ -4,6 +4,7 @@
 
 #include "ast.h"
 #include "diagnostics.h"
+#include "metadata.h"
 #include "yca.h"
 
 namespace yca {
@@ -19,6 +20,6 @@ struct SemanticSource {
 };
 
 /// <summary>コンパイル単位全体の意味解析を行う。入れ子が深すぎる場合は NestingTooDeepError を投げる。</summary>
-void analyzeSemantics(std::vector<SemanticSource>& sources, const Options& options);
+void analyzeSemantics(std::vector<SemanticSource>& sources, const std::vector<Reference>& references, const Options& options);
 
 } // namespace yca
