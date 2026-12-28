@@ -653,6 +653,16 @@ public:
 		assertSource("0:30005(1,54)", "package p; import \"x\" { public func f(); public func f(); }");
 	}
 
+	/// <summary>文字列は、外部関数の引数には使えるが、戻り値の型には使えないこと。</summary>
+	TEST_METHOD(ExternStrings)
+	{
+		for (const char* type : { "string", "string8", "string16", "string32" }) {
+			assertSource("0:3002d(2,18)", std::string("package p; import \"x.dll\" {\npublic func f(): ") + type + "; }");
+			assertSource("", std::string("package p; import \"x.dll\" { public func f(a: ") + type + "): handle; }");
+			assertSource("", std::string("package p; public func f(a: ") + type + "): " + type + " { a }");
+		}
+	}
+
 	/// <summary>型の名前とエイリアス。</summary>
 	TEST_METHOD(Types)
 	{
@@ -782,7 +792,22 @@ public:
 		assertSemantic("3001b@2 3001b@3", "1 && true;\n!1;");
 		assertSemantic("3001c@2 3001c@3 3001c@4 3001d@5", "true & false;\n~1.0;\ntrue << 1u8;\n1 & 1i64;");
 		// operators.md のシフトの例
-		assertSemantic("3001e@3 3001f@5", "n << 3u8;\nn << 3;\nn << 32u8;\nn << 33u8;");
+		assertSemantic("3001e@3 3001f@5 3001f@6", "n << 3u8;\nn << 3;\nn << 31u8;\nn << 32u8;\nn << 33u8;");
+	}
+
+	/// <summary>シフト量には、すべての符号なし整数だけを使えること。結果の型は左側の型になること。</summary>
+	TEST_METHOD(ShiftAmounts)
+	{
+		for (const char* suffix : { "u8", "u16", "u32", "u64" }) {
+			const std::string s = suffix;
+			assertSemantic("", "var a: int8 = 1i8 << 7" + s + "; var b: int64 = 1i64 >> 63" + s + "; var c = 33" + s + "; n >> c;");
+			assertSemantic("3001f@2 3001f@3 3001f@4", "1i8 << 8" + s + ";\n1u16 >> (16" + s + ");\n1i64 << 64" + s + ";");
+		}
+		for (const char* amount : { "1i8", "1i16", "1i32", "1i64", "1.0", "true", "\"a\"", "cast<char8>(1)", "cast<handle>(1)" }) {
+			assertSemantic("3001e@2", std::string("n << ") + amount + ";");
+		}
+		// 型の範囲に収まらないリテラルは、リテラルのエラーだけを報告する
+		assertSemantic("3000a@2", "n << 256u8;");
 	}
 
 	/// <summary>複合代入。</summary>

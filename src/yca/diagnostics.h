@@ -83,6 +83,7 @@ enum class ErrorCode : uint32_t {
 	IncrementOperand = 0x0003002a,
 	ComparisonOperand = 0x0003002b,
 	UniformIfExit = 0x0003002c,
+	ExternReturnsString = 0x0003002d,
 
 	IfTypeConverted = 0x00040001,
 };

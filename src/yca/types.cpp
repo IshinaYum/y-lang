@@ -79,6 +79,11 @@ bool isNumeric(ValueType type)
 	return isInteger(type) || isFloating(type);
 }
 
+bool isString(ValueType type)
+{
+	return type == ValueType::String8 || type == ValueType::String16 || type == ValueType::String32;
+}
+
 uint32_t integerBits(ValueType type)
 {
 	switch (type) {

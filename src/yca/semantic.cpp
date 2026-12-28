@@ -218,6 +218,11 @@ private:
 			function.parameters.push_back(parameter->type);
 		}
 		if (node.children[1]) function.returnType = resolveType(*node.children[1]);
+		if (node.kind == NodeKind::ExternFunction && isString(function.returnType)) {
+			// DLL が返す文字列には、y-lang の文字列が前に持つ長さが無い
+			report(ErrorCode::ExternReturnsString, node.children[1]->position,
+				"外部関数の戻り値の型に " + quoted(function.returnType) + " は使えません。handle で受け取ってください");
+		}
 		checkParameterNames(node);
 
 		// entrypoint の重複は checkEntrypoints で報告する
@@ -956,27 +961,27 @@ private:
 			left = ValueType::Unknown;
 		}
 		Node& amount = *node.children[1];
-		if (right != ValueType::Unknown && right != ValueType::UInt8) {
-			report(ErrorCode::ShiftAmountType, amount.position, "シフト量の型が " + quoted(right) + " です。uint8 が必要です");
+		if (right != ValueType::Unknown && (!isInteger(right) || isSigned(right))) {
+			report(ErrorCode::ShiftAmountType, amount.position, "シフト量の型が " + quoted(right) + " です。符号なし整数が必要です");
 		} else if (left != ValueType::Unknown) {
 			const std::optional<uint64_t> value = constantShiftAmount(amount);
-			if (value && *value > integerBits(left)) {
+			if (value && *value >= integerBits(left)) {
 				report(ErrorCode::ShiftAmountTooLarge, amount.position,
-					"シフト量が、左側の型 " + quoted(left) + " のビット数を超えています");
+					"シフト量が、左側の型 " + quoted(left) + " のビット数以上です");
 			}
 		}
 		return left;
 	}
 
-	/// <summary>シフト量が uint8 の整数リテラルの場合に、その値を返す。</summary>
+	/// <summary>シフト量が整数リテラルの場合に、その値を返す。</summary>
 	static std::optional<uint64_t> constantShiftAmount(Node& amount)
 	{
 		const Node& node = withoutParentheses(amount);
-		if (node.kind != NodeKind::IntegerLiteral || node.type != ValueType::UInt8) return std::nullopt;
+		if (node.kind != NodeKind::IntegerLiteral) return std::nullopt;
 		uint64_t value = 0;
 		const auto result = std::from_chars(node.text.data(), node.text.data() + node.text.size(), value);
 		// 範囲外の値は、リテラルのエラーとして報告済み
-		if (result.ec != std::errc{} || value > UINT8_MAX) return std::nullopt;
+		if (result.ec != std::errc{} || value > UINT64_MAX >> (64 - integerBits(node.type))) return std::nullopt;
 		return value;
 	}
 

@@ -45,6 +45,9 @@ bool isSigned(ValueType type);
 /// <summary>整数型または浮動小数点型かどうかを返す。</summary>
 bool isNumeric(ValueType type);
 
+/// <summary>文字列型かどうかを返す。</summary>
+bool isString(ValueType type);
+
 /// <summary>整数型のビット数を返す。整数型でない場合は 0。</summary>
 uint32_t integerBits(ValueType type);
 
