@@ -168,7 +168,7 @@ public class SameNameSample {
 
 ```ebnf
 property_declaration =
-    member_access_modifier "prop" identifier ":" type "=" expression ";"
+    member_access_modifier "prop" [ "$" ] identifier ":" type "=" expression ";"
   | member_access_modifier "prop" identifier ":" type "{" get_accessor set_accessor "}" ;
 get_accessor = "get" block ;
 set_accessor = "set" block ;
@@ -199,7 +199,7 @@ public prop caption: string {
 ### 4.3 コンストラクタとデストラクタ
 
 ```ebnf
-constructor_declaration = member_access_modifier identifier "(" ")" block ;
+constructor_declaration = member_access_modifier identifier "(" [ parameter_list ] ")" block ;
 destructor_declaration  = member_access_modifier "~" identifier "(" ")" block ;
 ```
 
@@ -212,6 +212,7 @@ public ~MyWindow() {
 ```
 
 - コンストラクタの名前はクラス名と同じです。デストラクタの名前は、クラス名の前に `~` を付けたものです。
+- コンストラクタの引数には、`new` に渡した値が入ります（「4.5 オブジェクトの生成」参照）。デストラクタに引数は書けません。
 - どちらも `method` や `func` は付けず、戻り値の型も書きません。
 - コンストラクタは `new` でインスタンスを生成するとき、デストラクタはインスタンスを破棄するときに実行します。
 
@@ -230,6 +231,140 @@ class_function_declaration =
 | 関数 | `func` | インスタンスに属さない。C# の static メソッドに当たる。 |
 
 - 引数、戻り値、ブロックの規則は、クラスの外に書く関数と同じです（`syntax.md` の「2. 関数宣言」参照）。戻り値の型を省略したメソッドや関数で値を返した場合は、コンパイルエラーです。
+
+### 4.5 オブジェクトの生成
+
+```ebnf
+new_expression = "new" "(" [ argument_list ] ")" ;
+```
+
+```y
+const $o: exampleClass = new();
+```
+
+- `new()` でオブジェクトを生成します。生成するクラスは、代入先の型から決まります。
+- `new()` に渡す引数は、コンストラクタが受け付けるものでなければなりません（コンパイルエラー）。
+
+### 4.6 オブジェクトの所有権
+
+- 1 つのオブジェクトの所有者は、常に 1 つだけです。
+- 名前の前に `$` を付けて宣言した変数・プロパティ・引数が、所有者になります。
+- 宣言した後は、`$` を付けずに名前だけで参照します（例：`$o` と宣言して `o.methodExp01(3, 4);`）。
+- 所有権を移すときは、移す元の名前に `$` を付けて書きます。
+- 所有権を持つオブジェクト変数は、有効範囲（`syntax.md` の「3.1 変数の有効範囲」参照）から抜けるときにオブジェクトを破棄します。
+- 所有権を持たないオブジェクト変数は、有効範囲から抜けても何もしません。
+
+```y
+xx = $ex;       // 所有権を ex から xx に移す
+```
+
+- 所有権を移した後で、移した元の変数を使うとコンパイルエラーです。
+
+```y
+xx = $ex;
+ex.getGreater(29);      // エラー：所有権を失ったオブジェクトを参照している
+```
+
+- 所有者から、別の所有者に `$` を付けずに代入するとコンパイルエラーです。
+
+```y
+const $o: exampleClass = new();
+var $duplObj: exampleClass = o;     // エラー：所有者は 1 つだけ
+```
+
+- 所有権を要求する引数（`$` 付きの引数）に、`$` を付けずに渡すとコンパイルエラーです。
+
+```y
+public method setObject($ex: exampleClass) { ... }
+
+o2.setObject(o);        // エラー：所有権を渡していない
+o2.setObject($o);       // 正しい
+```
+
+#### 所有者への再代入
+
+- すでにオブジェクトを所有している変数に、別のオブジェクトの所有権を移すか、`new()` で生成したオブジェクトを代入した場合は、元のオブジェクトをその場で破棄します。
+- 右側の式を評価した後で、元のオブジェクトを破棄し、新しいオブジェクトの所有者になります。
+
+```y
+var $xx: exampleClass = new();
+const $ex: exampleClass = new();
+
+xx = $ex;       // xx が所有していたオブジェクトを破棄し、ex のオブジェクトの所有者になる
+xx = new();     // ex から移したオブジェクトを破棄し、新しいオブジェクトの所有者になる
+```
+
+#### 分岐の中での所有権の移動
+
+- `if` の分岐のうち 1 つでも所有権を移している場合は、その `if` の後で、移した元の変数を使うとコンパイルエラーです。`else` がない場合と、`else if` を続けた場合も同じです。
+- ただし、`return`・`break`・`continue` で終わる分岐は、この判定から除きます。その分岐を通った場合は、`if` の後に進まないためです。
+- 所有権を移していない分岐の中では、変数を使えます。
+- 所有権を移さない分岐を通った場合は、変数が所有権を持ったままなので、有効範囲から抜けるときにオブジェクトを破棄します。
+
+```y
+public func branchSample(a: int32, $ex: exampleClass) {
+    var $xx: exampleClass = new();
+
+    if (a > 0) {
+        xx = $ex;               // この分岐だけで所有権を移す
+    } else {
+        ex.getGreater(29);      // OK：この分岐では所有権を移していない
+    }
+    ex.getGreater(29);          // エラー：所有権を失っている可能性がある
+}
+
+public func branchReturnSample(a: int32, $ex: exampleClass) {
+    var $xx: exampleClass = new();
+
+    if (a > 0) {
+        xx = $ex;
+        return;                 // return で終わるので、判定から除く
+    }
+    ex.getGreater(29);          // OK：ここに進むのは、所有権を移していない場合だけ
+}
+```
+
+#### 繰り返しの中での所有権の移動
+
+繰り返し（`loop`・`while`・`for`）のブロックの外で宣言した変数の所有権を、繰り返しの中で移す場合は、次の規則に従います。繰り返しを入れ子にした場合は、それぞれの繰り返しに適用します。
+
+- 所有権を移したまま次の繰り返しに進む経路がある場合は、所有権を移す箇所がコンパイルエラーです。`continue` で進む場合も同じです。つまり、所有権を移した後は、必ず `break` か `return` で繰り返しを抜けなければなりません。
+- 所有権を移した後に `break` で抜ける経路が 1 つでもある場合は、その繰り返しの後で、移した元の変数を使うとコンパイルエラーです。
+- 繰り返しのブロックの中で宣言した変数には、この制限はありません。
+
+```y
+public func loopMoveSample1(a: int32, $ex: exampleClass) {
+    var $xx: exampleClass = new();
+    var i = 0;
+
+    loop {
+        if (i >= a) {
+            xx = $ex;           // OK：移した後に break で抜ける
+            break;
+        }
+        ex.getGreater(29);      // OK：ここでは所有権を持っている
+        ++i;
+    }
+    ex.getGreater(29);          // エラー：break で抜けたときに所有権を失っている
+}
+
+public func loopMoveSample2(a: int32, $ex: exampleClass) {
+    var $xx: exampleClass = new();
+
+    for (var i: int32 = 0; i < a; ++i) {
+        xx = $ex;               // エラー：次の繰り返しでは、すでに所有権を失っている
+    }
+}
+
+public func loopMoveSample3(a: int32) {
+    var $xx: exampleClass = new();
+
+    for (var i: int32 = 0; i < a; ++i) {
+        var $tmp: exampleClass = new();
+        xx = $tmp;              // OK：tmp は繰り返しごとに宣言する
+    }
+}
+```
 
 ## 5. インタフェース
 
@@ -314,8 +449,14 @@ RegisterClassEx(addressof(wce));        // 変数のアドレス
 
 - 値を保持するプロパティの初期値を省略できるか。
 - `get` または `set` の一方だけを書けるか。順序を入れ替えられるか。`get` と `set` に別々のアクセス修飾子を付けられるか。
-- コンストラクタに引数を書けるか。複数のコンストラクタを書けるか。省略した場合の扱い。
-- インスタンスの生成と破棄の規則。`$`（所有権の移動）との関係と、デストラクタを実行する時点を含む。
+- 複数のコンストラクタを書けるか。コンストラクタを省略した場合の扱い。
+- `new()` を、代入先の型が決まらない場所（型を省略した変数宣言など）や、所有者ではない変数への代入に書けるか。
+- `$ex` を、所有者ではない変数に代入したり、所有権を要求しない引数に渡したりできるか。
+- `xx = $xx;` のように、自分自身に所有権を移す代入を書けるか。
+- 所有権を移した後の変数に、別のオブジェクトを代入して、再び使えるか。
+- 所有者がオブジェクトを破棄した後に、所有権を持たない変数がそのオブジェクトを参照することを、どう防ぐか。
+- 関数やメソッドの戻り値で所有権を渡す書き方。
+- プロパティが所有するオブジェクトを破棄する時点と、プロパティから所有権を移せるか。アクセサを持つプロパティに `$` を付けられるか。
 - 自分のメンバーの参照方法（名前だけで参照できるか、`this` が必要か）と、クラスの関数の呼び出し方（`MyWindow.myFunc()` など）。
 - 基底クラスのメンバーと同じ名前のメンバーを、派生クラスに書けるか。
 - クラスの継承の書き方と、`abstract`・`override`・`static`・`readonly` の使い方。
