@@ -2,7 +2,9 @@
 #include "pch.h"
 
 #include <map>
+#include <optional>
 #include <set>
+#include <thread>
 
 #include <CppUnitTest.h>
 
@@ -185,6 +187,34 @@ public:
 		Assert::AreEqual(7, runProcess(directory.path() / L"a.exe", L"", directory).exitCode);
 		compile(L"a.y", directory);
 		Assert::AreEqual(8, runProcess(directory.path() / L"a.exe", L"", directory).exitCode);
+	}
+
+	/// <summary>出力先に短い時間だけ書けない場合は、再試行して成功すること。</summary>
+	TEST_METHOD(OutputBrieflyInUse)
+	{
+		for (const std::wstring locked : { L"a.exe", L"a.pdb" }) {
+			const TemporaryDirectory directory;
+			directory.write(L"a.y", simpleProgram);
+			compile(L"-g a.y", directory);
+			directory.write(L"a.y", "package p; public func entrypoint(): int32 { 8 }");
+
+			// リンクの結果ができた後は、出力先への移動を試みている
+			const std::filesystem::path linked = directory.path() / L"obj" / L"a.exe" / L"link" / L"a.exe";
+			Assert::IsFalse(std::filesystem::exists(linked));
+			std::optional<LockedFile> lock(directory.path() / locked);
+			ProcessResult result;
+			std::thread compiler([&] { result = runCompiler(L"-g a.y", directory); });
+			const ULONGLONG start = GetTickCount64();
+			while (!std::filesystem::exists(linked) && GetTickCount64() - start < 10000) Sleep(1);
+			Sleep(200);
+			const bool isWaiting = std::filesystem::exists(linked);
+			lock.reset();
+			compiler.join();
+			Assert::IsTrue(isWaiting, locked.c_str());
+			Assert::AreEqual(std::string(), result.error, locked.c_str());
+			Assert::AreEqual(0, result.exitCode, locked.c_str());
+			Assert::AreEqual(8, runProcess(directory.path() / L"a.exe", L"", directory).exitCode);
+		}
 	}
 
 	/// <summary>リンクに失敗した場合は、リンカーのメッセージを表示し、前回の出力を残すこと。</summary>

@@ -130,10 +130,32 @@ void compileModule(ObjectModule& module, ObjectCache& cache, std::wstring_view n
 	if (!ObjectCache::isReusable(path)) ObjectCache::store(path, module.compile());
 }
 
+/// <summary>ファイルを移動する。移動先にファイルがある場合は置き換える。</summary>
+/// <remarks>
+/// 終了した直後の EXE などを、ウイルス対策ソフトなどが短い時間だけ開いていることがある。
+/// 他のプログラムが使用中の場合は、少し待って再試行する。
+/// </remarks>
+/// <returns>移動できた場合は true。</returns>
+bool tryMoveFile(const std::filesystem::path& from, const std::filesystem::path& to)
+{
+	constexpr DWORD interval = 50; // ミリ秒
+	constexpr int maxRetries = 20;
+	for (int retry = 0;; ++retry) {
+		if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) return true;
+		const DWORD error = GetLastError();
+		// 実行中の EXE や読み込み中の DLL は ERROR_ACCESS_DENIED になる
+		const bool isInUse = error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION
+			|| error == ERROR_USER_MAPPED_FILE;
+		std::error_code ignored;
+		if (!isInUse || retry >= maxRetries || std::filesystem::is_directory(to, ignored)) return false;
+		Sleep(interval);
+	}
+}
+
 /// <summary>ファイルを移動する。移動先にファイルがある場合は置き換える。失敗した場合は FatalError を投げる。</summary>
 void moveFile(const std::filesystem::path& from, const std::filesystem::path& to, const std::filesystem::path& output)
 {
-	if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) return;
+	if (tryMoveFile(from, to)) return;
 	throw FatalError(ExitCode::InternalError, "出力ファイル '" + toUtf8(output.wstring()) + "' に書き込めません。実行中またはデバッグ中の場合は終了してください");
 }
 
@@ -161,7 +183,7 @@ void moveOutputs(const std::filesystem::path& linked, const std::filesystem::pat
 		moveFile(linked, output, output);
 	} catch (const FatalError&) {
 		DeleteFileW(pdb.c_str());
-		if (hasPrevious) MoveFileExW(previous.c_str(), pdb.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED);
+		if (hasPrevious) tryMoveFile(previous, pdb);
 		throw;
 	}
 	if (hasPrevious) DeleteFileW(previous.c_str());
