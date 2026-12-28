@@ -5,8 +5,10 @@
 ```ebnf
 import_declaration = "import" string_literal "{" { extern_function_declaration } "}" ;
 extern_function_declaration =
-    access_modifier "func" identifier "(" [ parameter_list ] ")" [ ":" type ] ";"
-  | access_modifier "func" identifier "(" [ parameter_list ] ")" [ ":" type ] "as" string_literal ";" ;
+    access_modifier "func" identifier "(" [ extern_parameter_list ] ")" [ ":" type ] ";"
+  | access_modifier "func" identifier "(" [ extern_parameter_list ] ")" [ ":" type ] "as" string_literal ";" ;
+extern_parameter_list = extern_parameter { "," extern_parameter } ;
+extern_parameter      = identifier ":" [ "const" ] type ;
 parameter_list = parameter { "," parameter } ;
 parameter      = [ "$" ] identifier ":" [ "const" ] type ;
 type           = identifier [ "<" type ">" ] ;
@@ -26,7 +28,14 @@ import "user32.dll" {
 - 外部関数の名前は、宣言の中で使う y-lang 側の名前です。
 - `as` に続けて文字列リテラルで DLL 内の実際の名前を指定できます。
 - 関数の先頭に指定する `public` または `internal` は、宣言の参照範囲を表します。
+- 外部関数の引数名に `$` を付けるとコンパイルエラーです。通常の関数やメソッドの引数に付ける `$` とは区別します。
 - 戻り値の型に `string8`・`string16`・`string32`（エイリアスの `string` を含む）は使えません（コンパイルエラー）。DLL が返す文字列は `handle` で受け取ります。引数の型には使えます。
+
+```y
+import "example.dll" {
+    internal func take($obj: handle); // エラー：外部関数の引数に $ は付けられない
+}
+```
 
 ## 2. 関数宣言
 
