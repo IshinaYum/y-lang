@@ -18,6 +18,9 @@
     <ClCompile Include="linker_process.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="metadata.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="object_cache.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -60,6 +63,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="linker_process.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="metadata.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="object_cache.h">

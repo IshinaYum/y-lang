@@ -1,0 +1,210 @@
+﻿// metadata_tests.cpp : EXE / DLL に埋め込んだメタデータのテスト
+#include "pch.h"
+
+#include <cstring>
+
+#include <CppUnitTest.h>
+
+#include "test_support.h"
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+namespace yc_tests {
+namespace {
+
+/// <summary>コンパイルし、成功することを確認する。警告は許す。</summary>
+void compile(const std::wstring& arguments, const TemporaryDirectory& directory)
+{
+	const ProcessResult result = runCompiler(arguments, directory);
+	Assert::AreEqual(0, result.exitCode, std::wstring(result.error.begin(), result.error.end()).c_str());
+}
+
+/// <summary>EXE または DLL からメタデータを取り出す。初期化コードは実行しない。</summary>
+std::string readMetadata(const std::filesystem::path& path)
+{
+	const HMODULE module = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+	Assert::IsNotNull(module, L"ファイルを読み込めない");
+	std::string result;
+	// 10 は RT_RCDATA。言語は中立
+	if (const HRSRC resource = FindResourceExW(module, MAKEINTRESOURCEW(10), L"YLANG_METADATA", MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL))) {
+		result.assign(static_cast<const char*>(LockResource(LoadResource(module, resource))), SizeofResource(module, resource));
+	}
+	FreeLibrary(module);
+	Assert::IsFalse(result.empty(), L"メタデータが無い");
+	return result;
+}
+
+/// <summary>バイト列を先頭から順に読む。範囲を超えた場合はテストを失敗させる。</summary>
+class Reader {
+public:
+	/// <summary>読むバイト列を指定して作る。</summary>
+	explicit Reader(std::string_view data) : data_(data)
+	{
+	}
+
+	/// <summary>指定したバイト数を読む。</summary>
+	std::string_view bytes(size_t length)
+	{
+		Assert::IsTrue(length <= data_.size(), L"データが途中で終わっている");
+		const std::string_view result = data_.substr(0, length);
+		data_.remove_prefix(length);
+		return result;
+	}
+
+	/// <summary>整数を読む。</summary>
+	template <typename Integer>
+	Integer integer()
+	{
+		Integer value;
+		std::memcpy(&value, bytes(sizeof(value)).data(), sizeof(value));
+		return value;
+	}
+
+	/// <summary>長さの付いた文字列を読む。</summary>
+	std::string text()
+	{
+		return std::string(bytes(integer<uint32_t>()));
+	}
+
+	/// <summary>最後まで読んだかどうかを返す。</summary>
+	bool atEnd() const
+	{
+		return data_.empty();
+	}
+
+private:
+	std::string_view data_;
+};
+
+/// <summary>メタデータを meta-data.md の「4」に従って読み、1 レコードを 1 行にした文字列にする。</summary>
+std::string describe(const std::string& metadata)
+{
+	Reader reader(metadata);
+	Assert::IsTrue(reader.bytes(8) == "YLANGMD1");
+	Assert::AreEqual(1, static_cast<int>(reader.integer<uint16_t>()));
+	Assert::AreEqual(0, static_cast<int>(reader.integer<uint16_t>()));
+	Assert::AreEqual(metadata.size(), static_cast<size_t>(reader.integer<uint32_t>()));
+	const uint32_t recordCount = reader.integer<uint32_t>();
+	Assert::AreEqual(0u, reader.integer<uint32_t>());
+
+	std::string result;
+	for (uint32_t i = 0; i < recordCount; ++i) {
+		const uint16_t kind = reader.integer<uint16_t>();
+		Assert::AreEqual(0, static_cast<int>(reader.integer<uint16_t>()));
+		Reader payload(reader.bytes(reader.integer<uint32_t>()));
+		if (kind == 1) {
+			result += "package " + payload.text() + "\n";
+		} else {
+			Assert::AreEqual(2, static_cast<int>(kind));
+			const uint32_t package = payload.integer<uint32_t>();
+			const std::string name = payload.text();
+			const int visibility = payload.integer<uint8_t>();
+			const int hasReturnType = payload.integer<uint8_t>();
+			Assert::IsTrue(hasReturnType == 0 || hasReturnType == 1);
+			const uint16_t parameterCount = payload.integer<uint16_t>();
+			const std::string returnType = hasReturnType ? ":" + payload.text() : "";
+			result += std::to_string(package) + " " + std::to_string(visibility) + " " + name + "(";
+			for (uint16_t j = 0; j < parameterCount; ++j) {
+				if (j != 0) result += ",";
+				result += payload.text();
+				const int isConst = payload.integer<uint8_t>();
+				Assert::IsTrue(isConst == 0 || isConst == 1);
+				result += (isConst ? ":const " : ":") + payload.text();
+			}
+			result += ")" + returnType + "\n";
+		}
+		Assert::IsTrue(payload.atEnd(), L"レコードに余分なデータがある");
+	}
+	Assert::IsTrue(reader.atEnd(), L"末尾に余分なデータがある");
+	return result;
+}
+
+} // namespace
+
+/// <summary>メタデータの埋め込みのテスト。</summary>
+TEST_CLASS(MetadataTests)
+{
+public:
+	/// <summary>形式がバイト単位で仕様のとおりであること。</summary>
+	TEST_METHOD(Format)
+	{
+		using namespace std::string_literals;
+		const TemporaryDirectory directory;
+		directory.write(L"a.y", "package p.q; internal func f(ab: const int8): bool { true }");
+		compile(L"--target=dll a.y", directory);
+		const std::string expected = "YLANGMD1\x01\0\0\0\x53\0\0\0\x02\0\0\0\0\0\0\0"s
+			"\x01\0\0\0\x07\0\0\0\x03\0\0\0p.q"s
+			"\x02\0\0\0\x24\0\0\0"s
+			"\0\0\0\0\x01\0\0\0f\x03\x01\x01\0\x04\0\0\0bool"s
+			"\x02\0\0\0ab\x01\x04\0\0\0int8"s;
+		Assert::IsTrue(expected == readMetadata(directory.path() / L"a.dll"));
+	}
+
+	/// <summary>宣言をすべて記録し、EXE と DLL で、ファイルの順序や最適化によらず同じ内容になること。</summary>
+	TEST_METHOD(Declarations)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"a.y", "package b; using a.c;\n"
+			"import \"kernel32.dll\" { public func GetLastError(): uint32; }\n"
+			"public func entrypoint(): int32 { 0 }\n"
+			"internal func none() { }\n"
+			"public func B(x: handle, y: const float, z: double): bool { true }\n");
+		directory.write(L"b.y", "package a.c; public func f(a: int16, b: uint8, c: uint16, d: uint32, e: uint64, f: int64, g: char8, h: char32) { }");
+		directory.write(L"c.y", "package b; public func a(value: string32): char16 { cast<char16>(65) }");
+		directory.write(L"d.y", "package empty;");
+		// 名前は UTF-8 のバイト順なので、大文字が先
+		const std::string expected = "package a.c\npackage b\npackage empty\n"
+			"0 1 f(a:int16,b:uint8,c:uint16,d:uint32,e:uint64,f:int64,g:char8,h:char32)\n"
+			"1 1 B(x:handle,y:const float,z:double):bool\n"
+			"1 1 a(value:string32):char16\n"
+			"1 1 entrypoint():int32\n"
+			"1 3 none()\n";
+
+		compile(L"a.y b.y c.y d.y -o 1.exe", directory);
+		compile(L"d.y c.y b.y a.y -O2 -o 2.exe", directory);
+		compile(L"b.y a.y d.y c.y --target=dll -o 3.dll", directory);
+		const std::string metadata = readMetadata(directory.path() / L"1.exe");
+		Assert::AreEqual(expected, describe(metadata));
+		Assert::IsTrue(metadata == readMetadata(directory.path() / L"2.exe"));
+		Assert::IsTrue(metadata == readMetadata(directory.path() / L"3.dll"));
+		Assert::AreEqual(0, runProcess(directory.path() / L"1.exe", L"", directory).exitCode);
+	}
+
+	/// <summary>エイリアスは、オプションを適用した後の実際の型で記録すること。</summary>
+	TEST_METHOD(Aliases)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"a.y", "package p; public func f(a: int, b: uint, c: char, d: string): int { a }");
+		compile(L"--target=dll a.y", directory);
+		Assert::AreEqual(std::string("package p\n0 1 f(a:int32,b:uint32,c:char16,d:string16):int32\n"), describe(readMetadata(directory.path() / L"a.dll")));
+		compile(L"--target=dll --int-type=int64 --char-type=char32 --string-type=string8 a.y", directory);
+		Assert::AreEqual(std::string("package p\n0 1 f(a:int64,b:uint64,c:char32,d:string8):int64\n"), describe(readMetadata(directory.path() / L"a.dll")));
+	}
+
+	/// <summary>オブジェクトファイルを再利用する場合も、変更した宣言を記録すること。</summary>
+	TEST_METHOD(Incremental)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"a.y", "package p; public func f(a: int32) { }");
+		compile(L"--target=dll a.y", directory);
+		// 引数の名前と const は機械語に影響しない
+		directory.write(L"a.y", "package p; public func f(renamed: const int32) { }");
+		compile(L"--target=dll a.y", directory);
+		Assert::AreEqual(std::string("package p\n0 1 f(renamed:const int32)\n"), describe(readMetadata(directory.path() / L"a.dll")));
+	}
+
+	/// <summary>引数の数は 65535 個まで記録でき、超える場合は出力しないこと。</summary>
+	TEST_METHOD(TooManyParameters)
+	{
+		std::string parameters = "a0: int8";
+		for (int i = 1; i < 65536; ++i) parameters += ",a" + std::to_string(i) + ":int8";
+		const TemporaryDirectory directory;
+		directory.write(L"a.y", "package p; internal func f(" + parameters + ") { }");
+		const ProcessResult result = runCompiler(L"--target=dll a.y", directory);
+		Assert::AreEqual(3, result.exitCode);
+		Assert::IsTrue(result.error.starts_with("yc: error: "));
+		Assert::IsFalse(std::filesystem::exists(directory.path() / L"a.dll"));
+	}
+};
+
+} // namespace yc_tests

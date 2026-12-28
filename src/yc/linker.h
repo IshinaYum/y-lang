@@ -11,7 +11,7 @@ constexpr std::wstring_view internalLinkOption = L"--yc-internal-link";
 
 /// <summary>リンクの内容。パスはすべて絶対パス。</summary>
 struct LinkRequest {
-	/// <summary>オブジェクトファイルとインポートライブラリ。</summary>
+	/// <summary>オブジェクトファイル、インポートライブラリ、リソースファイル。</summary>
 	std::vector<std::wstring> inputs;
 	/// <summary>リンクの引数を書くファイル。</summary>
 	std::wstring responseFile;

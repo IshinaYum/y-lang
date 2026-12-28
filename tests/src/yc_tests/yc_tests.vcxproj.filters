@@ -10,6 +10,9 @@
     <ClCompile Include="code_tests.cpp">
       <Filter>ソース ファイル</Filter>
     </ClCompile>
+    <ClCompile Include="metadata_tests.cpp">
+      <Filter>ソース ファイル</Filter>
+    </ClCompile>
     <ClCompile Include="output_tests.cpp">
       <Filter>ソース ファイル</Filter>
     </ClCompile>

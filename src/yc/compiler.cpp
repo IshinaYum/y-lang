@@ -5,6 +5,7 @@
 #include "code_generator.h"
 #include "command_line.h"
 #include "linker.h"
+#include "metadata.h"
 #include "object_cache.h"
 #include "object_writer.h"
 #include "source_files.h"
@@ -104,6 +105,7 @@ void build(const CommandLine& commandLine, const std::vector<std::wstring>& sour
 		check(result.getRoot(static_cast<uint32_t>(i), &roots[i]));
 	}
 	const Program program(std::move(roots));
+	const std::string metadata = createMetadata(program.sources());
 
 	const std::filesystem::path output = absolutePath(outputPath(commandLine));
 	const std::filesystem::path outputDirectory = output.parent_path();
@@ -138,6 +140,8 @@ void build(const CommandLine& commandLine, const std::vector<std::wstring>& sour
 		writeImportLibrary(library, functions, toUtf8(path));
 		request.inputs.push_back(path);
 	}
+	request.inputs.push_back(cache.pathOf(L"metadata.res"));
+	writeFile(request.inputs.back(), createMetadataResource(metadata));
 	// 失敗したときに前回の出力を残すため、中間フォルダに出力してから移動する。
 	// 中間フォルダと出力先が同じ場合に備えて、さらに下のフォルダを使う
 	const std::filesystem::path linked = std::filesystem::path(cache.pathOf(L"link")) / output.filename();
