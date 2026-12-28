@@ -8,7 +8,7 @@
 - 全体の流れは [overview.md](overview.md)、`yca` との約束は [yca-api.md](yca-api.md)、埋め込む宣言情報は [meta-data.md](meta-data.md) を参照してください。
 - 対象のオプションは、[commandline.md](../specs/commandline.md) の段階 2 のうち `-o`・`--target`・`--subsystem`・`-O0`・`-O2`・`-g` です。
 - 次のものは対象外です。
-  - `-r`：参照する DLL の宣言を `yca` に渡す API が決まってから設計します。
+  - `-r`：[references.md](references.md) で設計します。
   - クラス、例外処理、`$`、`[ ]`：言語仕様が決まってから設計します。
 
 ## 2. 処理の流れ
@@ -357,4 +357,4 @@ LLVM の `shl`・`lshr`・`ashr` は、シフト量がビット数以上の場�
 
 - `import` に書く DLL のパスに、フォルダを含めた場合の扱い。書いた文字列をそのまま記録すると、Windows の DLL の検索規則に従う。決まるまでは、`yc` がエラー（終了コード `3`）にする。
 - 実行時に作る文字列（連結など）のメモリの確保と解放。`$`（所有権の移動）とあわせて決める。
-- `-r` で参照する DLL の宣言を `yca` に渡す API。
+- `-r` で参照する DLL の扱い。[references.md](references.md) に設計案がある。

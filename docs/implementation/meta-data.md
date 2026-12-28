@@ -126,6 +126,6 @@
 ## 7. 今後決めること
 
 - `-r` で参照する関数の、実際の DLL とのリンク。エクスポート名、呼び出し規約、引数と戻り値の ABI は、[code-generation.md](code-generation.md) の「5.1」「5.4」で決めたものを使います。
-- `yca` の公開 API で、参照 DLL のバイナリを受け取る方法。`IResult` の寿命と、バイト列の所有権は [yca-api.md](yca-api.md) の規則に合わせます。
+- `yca` の公開 API で、参照 DLL のバイナリを受け取る方法。[references.md](references.md) に設計案があります。`IResult` の寿命と、バイト列の所有権は [yca-api.md](yca-api.md) の規則に合わせます。
 - 将来のクラス等のレコードと、リフレクションの列挙・呼び出し API。呼び出し可否と情報の可視性は別に設計します。
 

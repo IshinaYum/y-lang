@@ -288,6 +288,6 @@ virtual Status getTokens(uint32_t sourceIndex, const Token** tokens, uint32_t* c
 
 ## 10. 未確定事項
 
-- `-r` で参照する DLL の定義情報を、`yca` に渡す方法。
+- `-r` で参照する DLL の定義情報を、`yca` に渡す方法。[references.md](references.md) に設計案がある。
 - 字句解析など、公開 API から直接呼べない内部処理を単体テストする方法。
 - 増分解析でソースの変更を識別する方法、ソースの更新・削除を行う API、および意味解析結果を無効化する範囲。
