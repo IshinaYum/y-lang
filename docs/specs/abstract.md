@@ -38,6 +38,8 @@ digit      = "0".."9" ;
 
 ### 2.4 キーワード
 
+`get`・`set`・`value` はキーワードではありません。プロパティ定義の中でのみ特別な意味を持つ識別子です。プロパティ名には使用できません（`class.md` の「4.2 プロパティ」参照）。
+
 ```
 using import package
 class struct interface enum

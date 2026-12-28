@@ -16,7 +16,7 @@
 ### 2.1 宣言
 
 ```ebnf
-struct_declaration = access_modifier "struct" identifier "{" { struct_field } "}" ;
+struct_declaration = access_modifier "struct" identifier [ ":" identifier ] "{" { struct_field } "}" ;
 struct_field       = identifier ":" type ";" ;
 ```
 
@@ -39,8 +39,25 @@ internal struct WNDCLASSEXW {
 
 - フィールドは、名前、コロン、型の順に宣言し、セミコロンで終えます。
 - フィールドの宣言に、`var`・`const`・`readonly` やアクセス修飾子は付けられません（コンパイルエラー）。フィールドを個別に不可視にしたり、書き込みを禁止したりすることはできません。
+- 構造体は、名前の後に `: 継承元の構造体名` を書いて、1 つの構造体から継承できます。継承元を複数指定するとコンパイルエラーです。
+- 継承元のフィールドと同じ名前のフィールドを定義するとコンパイルエラーです。
 - 構造体の変数のアドレスは、`addressof`（「6.2」参照）で取得して外部関数に渡せます。
-- フィールドは宣言した順にメモリに並べ、配置は C 言語の構造体（Windows x64 の既定のアラインメント）と同じです。
+- フィールドは宣言した順にメモリに並べ、配置は C 言語の構造体（Windows x64 の既定のアラインメント）と同じです。継承した場合は、継承元のフィールドの後ろ（高位アドレス側）に継承先で宣言したフィールドを配置します。
+
+```y
+public struct BaseData {
+    id: int32;
+}
+
+public struct ExtendedData: BaseData {
+    name: string16;
+    id: int64;                 // エラー：継承元のフィールド名と重複する
+}
+
+public struct ValidExtendedData: BaseData {
+    name: string16;
+}
+```
 
 ### 2.2 初期化
 
@@ -52,7 +69,7 @@ field_initializer = identifier "=" expression ;
 
 ```y
 const wce: WNDCLASSEXW = {
-    cbSize = sizeof(WNDCLASSEXW),
+    cbSize = cast<uint32>(sizeof(WNDCLASSEXW)),
     lpfnWndProc = addressof(WndProc),
     hInstance = hInstance,      // 左側はフィールド、右側は引数の hInstance
 };
@@ -62,6 +79,14 @@ const wce: WNDCLASSEXW = {
 - 各フィールドは `フィールド名 = 値` の形で書き、コンマで区切ります。最後のフィールドの後にもコンマを書けます。
 - すべてのフィールドを指定する必要はありません。
 - 指定しなかったフィールドの値は 0（すべてのビットが 0）になります。
+- 継承した構造体も、継承元のフィールドと継承先のフィールドを同じ `{ }` に並べて初期化します。
+
+```y
+const data: ValidExtendedData = {
+    id = 1,
+    name = "sample",
+};
+```
 
 ### 2.3 フィールドの読み書き
 
@@ -73,11 +98,11 @@ field_access = expression "." identifier ;
 var wce: WNDCLASSEXW = {
     lpfnWndProc = addressof(WndProc),
 };
-wce.cbSize = sizeof(WNDCLASSEXW);   // OK：var なので書き込める
+wce.cbSize = cast<uint32>(sizeof(WNDCLASSEXW));   // OK：var なので書き込める
 const size = wce.cbSize;            // OK：読み取り
 
 const wce2: WNDCLASSEXW = {
-    cbSize = sizeof(WNDCLASSEXW),
+    cbSize = cast<uint32>(sizeof(WNDCLASSEXW)),
 };
 const size2 = wce2.cbSize;          // OK：const でも読み取れる
 wce2.style = 0u32;                  // エラー：const なので書き込めない
@@ -102,18 +127,29 @@ public enum TextAlign {
     Center,
     Right
 }
+
+public enum Status {
+    Ready,          // 0
+    Running,        // 1
+    Paused = 10,    // 10
+    Stopped,        // 11
+    Again = 1       // 1：Running と同じ値でもエラーにならない
+}
 ```
 
 - 列挙のメンバーはコンマで区切ります。
+- 列挙は継承できません。列挙名の後に `: 継承元` を書くとコンパイルエラーです。
 - メンバーの名前に続けて `= 値` を書くと、そのメンバーの値を指定できます。値は省略できます。
-- 値を省略したメンバーの値は、直前のメンバーの値に 1 を足したものです。上の例では、`Center` は 2、`Right` は 3 です。
+- 列挙の値は `uint32` です。最初のメンバーで値を省略した場合は 0 になり、以降は直前の値に 1 を足した値になります。途中で値を指定した場合、その次の省略したメンバーから指定値を起点に 1 ずつ増やします。上の `TextAlign` では、`Center` は 2、`Right` は 3 です。
+- 同じ列挙内の複数のメンバーに同じ値を指定しても、コンパイルエラーにはなりません。
 
 ## 4. クラス
 
 ### 4.1 宣言
 
 ```ebnf
-class_declaration = access_modifier "class" identifier [ ":" identifier ] "{" { class_member } "}" ;
+class_declaration = access_modifier "class" identifier [ ":" interface_list ] "{" { class_member } "}" ;
+interface_list    = identifier { "," identifier } ;
 class_member =
     property_declaration
   | constructor_declaration
@@ -144,7 +180,7 @@ public class MyWindow {
 }
 ```
 
-- クラス名の後のコロンに続けて、実装するインタフェースを指定します（「5. インタフェース」参照）。
+- クラス名の後のコロンに続けて、実装するインタフェースを指定します。複数指定する場合はコンマで区切ります（「5. インタフェース」参照）。
 - メンバーの先頭には、アクセス修飾子を書きます。
 - 1 つのクラスの中で、プロパティ、メソッド、関数（`func`）に同じ名前のものが複数ある場合は、コンパイルエラーです。種類、アクセス修飾子、引数、戻り値の型が違っていてもエラーです。
 
@@ -168,10 +204,15 @@ public class SameNameSample {
 
 ```ebnf
 property_declaration =
-    member_access_modifier "prop" [ "$" ] identifier ":" type "=" expression ";"
-  | member_access_modifier "prop" identifier ":" type "{" get_accessor set_accessor "}" ;
+    member_access_modifier [ "static" ] "prop" [ "$" ] property_name ":" type "=" expression ";"
+  | member_access_modifier "readonly" "prop" property_name ":" type ";"
+  | member_access_modifier static_readonly "prop" property_name ":" type "=" expression ";"
+  | member_access_modifier [ "readonly" | "static" ] "prop" property_name ":" type "{" accessor_list "}" ;
+static_readonly = "static" "readonly" | "readonly" "static" ;
+property_name = identifier ;
+accessor_list = get_accessor [ set_accessor ] | set_accessor get_accessor ;
 get_accessor = "get" block ;
-set_accessor = "set" block ;
+set_accessor = [ member_access_modifier ] "set" block ;
 ```
 
 プロパティには、値を保持するものと、アクセサを持つものがあります。
@@ -195,6 +236,76 @@ public prop caption: string {
 - `get` は、プロパティの値を読むときに実行します。関数と同じく、ブロックの末尾にセミコロンを付けずに書いた式の値が、プロパティの値になります。
 - `set` は、プロパティに代入するときに実行します。代入する値は `value` という名前で参照できます。`set` は値を返しません。
 - `value` の型は、プロパティの型と同じです。
+- `get` と `set` の両方を書く場合、記述順序は問いません。`get` だけのプロパティは読み取り専用です。`readonly` を付けてもエラーにはなりません。`set` だけのプロパティはコンパイルエラーです。
+- `get` のアクセス修飾子はプロパティと同じです。`get` に別のアクセス修飾子は付けません。`set` には別のアクセス修飾子を付けられます。指定しなければプロパティと同じです。
+- `set` のアクセス修飾子がプロパティより広い参照範囲を与える場合はコンパイルエラーです。
+- `readonly` を `prop` の前に付けた、`get`・`set` のないプロパティは読み取り専用です。初期化できるのはコンストラクタの本体から直接代入するときだけです。コンストラクタからのみ呼び出されるメソッドの中でも初期化できません。
+- `static` を `prop` の前に付けると、インスタンスに属さない静的プロパティになります。静的プロパティの `get`・`set` から、メソッドや通常のプロパティにはアクセスできません。
+- `readonly` と `static` を両方付けたプロパティは、インスタンスに属さない読み取り専用プロパティです。2 つの修飾子の順序は問いません。`get`・`set` を書かず、宣言時に `=` で初期値を指定します。
+- `get`・`set`・`value` は通常のキーワードではなく、プロパティ定義の中で特別な意味を持つ識別子です。`get` と `set` はアクセサ名、`value` は `set` 本体内で代入値を表します。
+- `get`・`set`・`value` はプロパティ名には使えません（コンパイルエラー）。クラス名、メソッド名、メソッド内の変数名には使えます。
+- オブジェクト型のプロパティは所有権を持つ必要があります。名前の前に `$` を付けずにオブジェクト型プロパティを宣言するとコンパイルエラーです。
+
+```y
+public class get {
+    public method set() {
+        var value = 1;         // OK：メソッド内の変数名
+    }
+
+    public prop value: int32 = 0; // エラー：プロパティ名には使えない
+}
+```
+
+```y
+public class ObjectProperties {
+    public prop $owned: MyObject = new(); // OK：オブジェクトを所有する
+    public prop borrowed: MyObject = new(); // エラー：所有権のないオブジェクト型プロパティ
+
+    private prop count: int32 = 0;
+    private prop restrictedCount: int32 {
+        get { count }
+        public set { count = value; } // エラー：set の参照範囲がプロパティより広い
+    }
+}
+```
+
+```y
+public class PropertySample {
+    private readonly prop id: int32;
+    private prop mutable: int32 = 0;
+
+    public PropertySample(v: int32) {
+        id = v;                 // OK：コンストラクタから直接初期化する
+    }
+
+    private method assignId(v: int32) {
+        id = v;                 // エラー：メソッドからは初期化できない
+    }
+
+    public prop readOnly: int32 {
+        get { id }
+    }
+
+    public prop reversed: int32 {
+        set { mutable = value; }
+        get { mutable }
+    }
+
+    public static prop shared: int32 = 0;
+    public static readonly prop hoge: int32 = 1111;
+
+    public prop restricted: int32 {
+        get { mutable }
+        private set { mutable = value; }
+    }
+
+    public static prop current: int32 {
+        get { mutable }         // エラー：通常のプロパティにはアクセスできない
+    }
+
+    private readonly method invalid() { } // エラー：method に readonly は付けられない
+}
+```
 
 ### 4.3 コンストラクタとデストラクタ
 
@@ -215,14 +326,22 @@ public ~MyWindow() {
 - コンストラクタの引数には、`new` に渡した値が入ります（「4.5 オブジェクトの生成」参照）。デストラクタに引数は書けません。
 - どちらも `method` や `func` は付けず、戻り値の型も書きません。
 - コンストラクタは `new` でインスタンスを生成するとき、デストラクタはインスタンスを破棄するときに実行します。
+- 引数が異なるコンストラクタは、同じクラスに複数定義できます。
+
+```y
+public class Overloaded {
+    public Overloaded() { }
+    public Overloaded(v: int32) { }
+}
+```
 
 ### 4.4 メソッドと関数
 
 ```ebnf
 method_declaration =
-    member_access_modifier "method" identifier "(" [ parameter_list ] ")" [ ":" type ] block ;
+    member_access_modifier "method" [ "$" ] identifier "(" [ parameter_list ] ")" [ ":" type ] block ;
 class_function_declaration =
-    member_access_modifier "func" identifier "(" [ parameter_list ] ")" [ ":" type ] block ;
+    member_access_modifier "func" [ "$" ] identifier "(" [ parameter_list ] ")" [ ":" type ] block ;
 ```
 
 | 種類 | キーワード | 意味 |
@@ -231,6 +350,32 @@ class_function_declaration =
 | 関数 | `func` | インスタンスに属さない。C# の static メソッドに当たる。 |
 
 - 引数、戻り値、ブロックの規則は、クラスの外に書く関数と同じです（`syntax.md` の「2. 関数宣言」参照）。戻り値の型を省略したメソッドや関数で値を返した場合は、コンパイルエラーです。
+- `method` と `func` に `readonly` および `static` は付けられません（コンパイルエラー）。
+- メソッド名または関数名の直前に `$` を付けると、戻り値のオブジェクトの所有権を呼び出し元へ渡します（「4.6 オブジェクトの所有権」参照）。
+
+#### `this` による自己アクセス
+
+`this` は、メソッドを実行しているインスタンス自身を表します。自分自身以外のインスタンスを指すことはないため、`this` を介したメンバー参照は自己アクセスです（`syntax.md` の「7. クラスメンバのアクセス修飾子」参照）。自分のインスタンスメンバーは、`this.` を省いて名前だけでも参照できます。
+
+```y
+public method init(v: int32) {
+    this.property01 = v;        // property01 = v; と同じ
+    this.m_owner = 1;           // 自己アクセスなので owner のメンバーも参照できる
+
+    this = o;                   // エラー：this 自体は書き換えられない
+    this.func01(1);            // エラー：this から関数は呼べない
+}
+```
+
+- `this` 自体への代入など、`this` を書き換える操作はコンパイルエラーです。
+- `this` を介して参照できるのはインスタンスメンバーだけです。クラスの関数（`func`）や静的プロパティを `this` から参照するとコンパイルエラーです。
+- クラスの関数（`func`）の中で `this` を使用するとコンパイルエラーです。
+
+```y
+public func func01(arg01: int32): int32 {
+    this.property01 = arg01;    // エラー：func の中では this を使えない
+}
+```
 
 ### 4.5 オブジェクトの生成
 
@@ -251,11 +396,51 @@ const $o: exampleClass = new();
 - 名前の前に `$` を付けて宣言した変数・プロパティ・引数が、所有者になります。
 - 宣言した後は、`$` を付けずに名前だけで参照します（例：`$o` と宣言して `o.methodExp01(3, 4);`）。
 - 所有権を移すときは、移す元の名前に `$` を付けて書きます。
+- 所有権付きオブジェクトを返す関数やメソッドは、宣言の名前の直前に `$` を付けます。本体では、ブロック末尾の式または `return` で、返す所有者の名前に `$` を付けて所有権を移します。
+- その戻り値の所有権を受け取る呼び出しでは、関数名またはメソッド名の直前に `$` を付けます。所有権を受け取る変数への初期化や再代入で `$` を省略するとコンパイルエラーです。
+- 戻り値を変数で受け取らず、`$` を付けずに呼び出した場合は、返されたオブジェクトを呼び出し直後に破棄します。
 - 所有権を持つオブジェクト変数は、有効範囲（`syntax.md` の「3.1 変数の有効範囲」参照）から抜けるときにオブジェクトを破棄します。
 - 所有権を持たないオブジェクト変数は、有効範囲から抜けても何もしません。
+- 所有権を持つ変数から、所有権を持たないローカル変数・引数へは、`$` を付けずにオブジェクトを渡せます。この場合、所有権は元の変数に残ります。
+- 所有権を持たない変数・引数から、所有権を持つ変数・引数へオブジェクトを渡すとコンパイルエラーです。
 
 ```y
 xx = $ex;       // 所有権を ex から xx に移す
+```
+
+```y
+public func $createObj(): MyObject {
+    var $obj: MyObject = new();
+    $obj                           // 所有権を戻す
+}
+
+public func $createOther(): MyObject {
+    var $obj: MyObject = new();
+    return $obj;                   // return でも $ を付ける
+}
+
+public func example() {
+    var $x: MyObject = $createObj();
+    x = $createObj();              // 新しいオブジェクトを受け取る
+    x = createObj();               // エラー：所有権を受け取るのに $ がない
+    var y: MyObject = createObj(); // エラー：所有権を移さずに変数で受け取る
+    createObj();                   // 戻り値は直後に破棄される
+}
+```
+
+クラス内のメソッドでも同じ規則です。例えば `public method $make(): MyObject` で宣言したメソッドの所有権を受け取る呼び出しは、`factory.$make()` と書きます。
+
+```y
+public func borrow(obj: MyObject) { }
+public func take($obj: MyObject) { }
+
+public func borrowExample() {
+    var $owner: MyObject = new();
+    var local: MyObject = owner; // OK：所有権は owner に残る
+    borrow(owner);               // OK：所有権を渡さない引数
+    take(local);                 // エラー：local は所有権を持たない
+    var $invalid: MyObject = local; // エラー：所有権のない変数から所有者を作れない
+}
 ```
 
 - 所有権を移した後で、移した元の変数を使うとコンパイルエラーです。
@@ -369,7 +554,7 @@ public func loopMoveSample3(a: int32) {
 ## 5. インタフェース
 
 ```ebnf
-interface_declaration = access_modifier "interface" identifier "{" { interface_method } "}" ;
+interface_declaration = access_modifier "interface" identifier [ ":" interface_list ] "{" { interface_method } "}" ;
 interface_method      = "method" identifier "(" [ parameter_list ] ")" [ ":" type ] ";" ;
 ```
 
@@ -391,9 +576,30 @@ public class DummyClass: IDummy {
 ```
 
 - インタフェースには、メソッドの名前、引数、戻り値の型だけを宣言します。ブロックは書かず、セミコロンで終えます。
-- インタフェースのメソッドにアクセス修飾子は付けません。
-- クラスは、宣言のコロンに続けてインタフェースを指定し、そのメソッドを `public` で実装します。`override` は付けません。
+- インタフェースのメソッドにアクセス修飾子は付ける必要はありません。（デフォルトでpublic）ただし、`public` / `publicted` / `internal` / `protected`を指定することはできます。それ以外のアクセス修飾子をつけるとエラーになります。
+- インタフェースは別のインタフェースを継承できます。継承先は宣言のコロンに続けて指定します。
+- クラスは、宣言のコロンに続けてインタフェースを指定し、そのメソッドをインタフェースと同じアクセス修飾子（インタフェース側に指定が無い場合は`public`）で実装します。複数のインタフェースはコンマで区切ります。`override` は付けません。
 - インタフェースのすべてのメソッドを、同じ名前、引数、戻り値の型で実装しなければなりません。不足がある場合はコンパイルエラーです。
+
+```y
+public interface IBase {
+    method baseMethod(): int32;
+}
+
+public interface IDerived: IBase {
+    method derivedMethod(): bool;
+}
+
+public interface IExtra {
+    method extraMethod(): int32;
+}
+
+public class Example: IDerived, IExtra {
+    public method baseMethod(): int32 { 1 }
+    public method derivedMethod(): bool { true }
+    public method extraMethod(): int32 { 2 }
+}
+```
 
 ## 6. サイズとアドレスの取得
 
@@ -407,7 +613,7 @@ addressof_expression = "addressof" "(" identifier ")" ;
 `sizeof` は、型のサイズを取得します。
 
 - 単位はバイトです。
-- 結果は、`cast` なしで `uint32` のフィールドに代入できます。
+- 結果の型は `int64` です。`uint32` のフィールドに代入する場合は `cast<uint32>` が必要です。
 
 ### 6.2 `addressof`
 
@@ -421,10 +627,11 @@ addressof_expression = "addressof" "(" identifier ")" ;
 - 引数に対しては使用できません（コンパイルエラー）。
 - 結果は `handle` へ暗黙的に変換できるので、`handle` 型のフィールドや引数に `cast` なしで渡せます（`syntax.md` の「6.1 型の暗黙変換」参照）。
 - 関数ポインタの変数を対象にした場合は、変数が指す関数のアドレスではなく、変数自身のアドレスになります。
+- 同じ名前の変数と関数がある場合は、受け取り先の型で `addressof` の対象を識別します。受け取り先が `handle` で、変数と関数のどちらも該当して識別できない場合はコンパイルエラーです。
 
 ```y
 const wce: WNDCLASSEXW = {
-    cbSize = sizeof(WNDCLASSEXW),
+    cbSize = cast<uint32>(sizeof(WNDCLASSEXW)),
     lpfnWndProc = addressof(WndProc),   // 関数のアドレス
 };
 RegisterClassEx(addressof(wce));        // 変数のアドレス
@@ -440,41 +647,35 @@ RegisterClassEx(addressof(wce));        // 変数のアドレス
 
 ### 列挙
 
-- 列挙の基になる型と、整数型との変換。
-- 先頭のメンバーの値を省略した場合の値。負の値や、重複する値を指定できるか。
+- 列挙型と整数型との変換。
+- 負の値や `uint32` の範囲外の値を指定した場合、または自動採番で上限を超えた場合の扱い。
 - メンバーの参照方法（`TextAlign.Left` など）。
 - 最後のメンバーの後にコンマを書けるか。
 
 ### クラス
 
 - 値を保持するプロパティの初期値を省略できるか。
-- `get` または `set` の一方だけを書けるか。順序を入れ替えられるか。`get` と `set` に別々のアクセス修飾子を付けられるか。
-- 複数のコンストラクタを書けるか。コンストラクタを省略した場合の扱い。
+- コンストラクタを省略した場合の扱い。同じ引数のコンストラクタを複数定義した場合の扱い。
 - `new()` を、代入先の型が決まらない場所（型を省略した変数宣言など）や、所有者ではない変数への代入に書けるか。
 - `$ex` を、所有者ではない変数に代入したり、所有権を要求しない引数に渡したりできるか。
 - `xx = $xx;` のように、自分自身に所有権を移す代入を書けるか。
 - 所有権を移した後の変数に、別のオブジェクトを代入して、再び使えるか。
 - 所有者がオブジェクトを破棄した後に、所有権を持たない変数がそのオブジェクトを参照することを、どう防ぐか。
-- 関数やメソッドの戻り値で所有権を渡す書き方。
 - プロパティが所有するオブジェクトを破棄する時点と、プロパティから所有権を移せるか。アクセサを持つプロパティに `$` を付けられるか。
-- 自分のメンバーの参照方法（名前だけで参照できるか、`this` が必要か）と、クラスの関数の呼び出し方（`MyWindow.myFunc()` など）。
+- クラスの関数の呼び出し方（`MyWindow.myFunc()` など）。
 - 基底クラスのメンバーと同じ名前のメンバーを、派生クラスに書けるか。
-- クラスの継承の書き方と、`abstract`・`override`・`static`・`readonly` の使い方。
+- クラスの継承の書き方と、`abstract`・`override` の使い方。静的プロパティの初期化時期とクラス外からの参照方法。
 - メンバーのアクセス修飾子を省略できるか。
 
 ### インタフェース
 
-- 複数のインタフェースを実装する書き方。
-- インタフェースにプロパティを宣言できるか。インタフェースが別のインタフェースを継承できるか。
+- インタフェースにプロパティを宣言できるか。
 
 ### サイズとアドレスの取得
 
-- `sizeof` の結果の型。
 - 変数ポインタ型の書き方（型名）と、変数ポインタを通した値の読み書き。
 - `addressof` で取得した変数のアドレスの有効期間。
-- 関数と変数の名前が同じ場合に、`addressof` がどちらを対象にするか。
 
 ### 字句
 
-- `get`・`set`・`value` は、`abstract.md` の「2.4 キーワード」にありません。キーワードに追加するか、特定の場所でだけ特別な意味を持つ識別子にするか。
 - デストラクタの `~` は、`operators.md` の bit 演算子（ビット反転）と同じ記号です。

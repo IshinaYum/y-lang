@@ -8,7 +8,7 @@ extern_function_declaration =
     access_modifier "func" identifier "(" [ parameter_list ] ")" [ ":" type ] ";"
   | access_modifier "func" identifier "(" [ parameter_list ] ")" [ ":" type ] "as" string_literal ";" ;
 parameter_list = parameter { "," parameter } ;
-parameter      = identifier ":" [ "const" ] type ;
+parameter      = [ "$" ] identifier ":" [ "const" ] type ;
 type           = identifier [ "<" type ">" ] ;
 access_modifier = "public" | "internal" ;
 ```
@@ -32,7 +32,7 @@ import "user32.dll" {
 
 ```ebnf
 function_declaration =
-    access_modifier "func" identifier "(" [ parameter_list ] ")" [ ":" type ] block ;
+    access_modifier "func" [ "$" ] identifier "(" [ parameter_list ] ")" [ ":" type ] block ;
 ```
 
 ```y
@@ -50,7 +50,9 @@ public func loopExample(a: int32, b: int32) {
 
 - クラスの外に書く関数のアクセス修飾子は `public` または `internal` だけで、関数の参照範囲を表します。クラスメンバのアクセス修飾子は「7. クラスメンバのアクセス修飾子」を参照してください。
 - 引数は、名前、コロン、型の順に宣言します。型の前に `const` を置いた引数は、関数内で代入できません。
+- 名前の前に `$` を付けた引数は、渡されたオブジェクトの所有者になります（`class.md` の「4.6 オブジェクトの所有権」参照）。
 - 戻り値の型を省略した関数は、値を返しません。
+- 関数名の直前に `$` を付けると、戻り値のオブジェクトの所有権を呼び出し元へ渡します（`class.md` の「4.6 オブジェクトの所有権」参照）。
 - ブロックの末尾にセミコロンを付けずに式を書いた場合、その式の値が関数の戻り値になります。関数の途中で値を返す場合は `return` を使います（「5.6 `return`」参照）。
 - 戻り値の型を省略した関数で、ブロックの末尾にセミコロンを付けずに値を返す式を書いた場合はコンパイルエラーです。値を返さない関数の呼び出しは、セミコロンを付けずに書けます。
 - ブロックの末尾以外は、文をセミコロンで終えることができます。
@@ -68,7 +70,7 @@ public func sample2(a: int32) {
 ## 3. 変数宣言
 
 ```ebnf
-variable_declaration = ("const" | "var") identifier [ ":" type ] "=" expression ";" ;
+variable_declaration = ("const" | "var") [ "$" ] identifier [ ":" type ] "=" expression ";" ;
 ```
 
 ```y
@@ -80,6 +82,7 @@ var i = 0;
 - `const` は変更できない変数を宣言します。
 - `var` は変更できる変数を宣言します。
 - `: 型` を省略した場合は、初期値の型から型を推論します。
+- 名前の前に `$` を付けた変数は、オブジェクトの所有者になります（`class.md` の「4.6 オブジェクトの所有権」参照）。
 
 ### 3.1 変数の有効範囲
 
@@ -417,6 +420,7 @@ public func returnSample2(a: int32): int32 {
 
 - `return` は関数の実行を終了し、呼び出し元に戻ります。`if` / `else` の中にも書けます。ただし、すべての分岐を `return` で終えることはできません（「5.1 `if` 文」参照）。
 - `return` の後に式を書いた場合、その式の値が関数の戻り値になります。
+- 所有権付きオブジェクトを返す関数やメソッドでは、`return $obj;` のように所有者の名前に `$` を付けて返します。ブロック末尾の式で返す場合も同じです。
 - 戻り値の型の規則は、ブロックの末尾に書いた戻り値と同じです。
   - 値の型が関数の戻り値の型と異なる場合は、「6.1 型の暗黙変換」の表に従って変換します。変換できない場合はコンパイルエラーです。
   - 戻り値の型を省略した関数で、値を返す `return` を書いた場合はコンパイルエラーです。
