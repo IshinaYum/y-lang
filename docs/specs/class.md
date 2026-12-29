@@ -841,8 +841,8 @@ public interface IExampleInterface {
 
 public class InheritClass: IExampleInterface {
     public prop hoge: int32 = 10;
-    public prop foo: string32 {
-        get { "FOO" }
+    public prop foo: string16 {
+        get { "FOO"u16 }
         set { }
     }
     public prop abc: int32 {
