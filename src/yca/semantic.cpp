@@ -24,7 +24,7 @@ constexpr int maxDepth = 512;
 
 constexpr std::string_view entrypointName = "entrypoint";
 
-/// <summary>関数・構造体・列挙・クラスの定義。外部関数、クラスのメソッド・関数・コンストラクタと、参照する DLL の定義を含む。</summary>
+/// <summary>関数・構造体・列挙・クラス・インタフェースの定義。外部関数、クラスのメソッド・関数・コンストラクタと、参照する DLL の定義を含む。</summary>
 struct Definition {
 	/// <summary>構文木のノード。</summary>
 	Node* node = nullptr;
@@ -38,7 +38,7 @@ struct Definition {
 	std::string_view missingLibrary;
 };
 
-/// <summary>クラスのメンバー。</summary>
+/// <summary>クラスまたはインタフェースのメンバー。</summary>
 struct ClassInfo {
 	/// <summary>プロパティ・メソッド・関数。同じ名前がある場合は、最初の宣言だけを入れる。</summary>
 	std::unordered_map<std::string_view, const Node*> members;
@@ -211,13 +211,54 @@ bool isFunction(const Definition& definition)
 /// <summary>プロパティの宣言かどうかを返す。</summary>
 bool isProperty(const Node& node)
 {
-	return node.kind == NodeKind::Property || node.kind == NodeKind::ReferenceProperty;
+	return node.kind == NodeKind::Property || node.kind == NodeKind::InterfaceProperty || node.kind == NodeKind::ReferenceProperty;
 }
 
 /// <summary>クラスのメンバーが、インスタンスに属するかどうかを返す。</summary>
 bool isInstanceMember(const Node& member)
 {
 	return member.kind != NodeKind::ClassFunction && !member.has(NodeFlagStatic);
+}
+
+/// <summary>クラスのメンバーで、インタフェースのメンバーを実装できるか、または基底クラスの実装を置き換えられるかどうかを調べる。</summary>
+/// <param name="member">クラスのメンバー。</param>
+/// <param name="required">インタフェースのメンバー、または基底クラスのメンバー。</param>
+/// <param name="isOverride">基底クラスの実装を置き換えるかどうか。</param>
+/// <returns>合わないことを表すエラー。合う場合と、宣言の誤りのために分からない場合は空。</returns>
+std::optional<ErrorCode> mismatchOf(const Node& member, const Node& required, bool isOverride)
+{
+	if (member.access == Access::None) return std::nullopt; // アクセス修飾子が無いことは報告済み
+	const auto isSameType = [](const Node* left, const Node* right) {
+		if (!left || !right) return left == right;
+		return left->type == right->type || left->type == ValueType::Unknown || right->type == ValueType::Unknown;
+	};
+	const bool isSameOwner = member.has(NodeFlagOwner) == required.has(NodeFlagOwner);
+	if (isProperty(required)) {
+		const bool isMatched = isProperty(member) && !member.has(NodeFlagStatic) && member.access == required.access
+			&& isSameType(member.children[0], required.children[0]) && (isSameOwner || !isOverride);
+		if (!isMatched) return ErrorCode::InterfacePropertyMismatch;
+		const Access setter = setterAccessOf(required);
+		if (setter == Access::None || setterAccessOf(member) == setter) return std::nullopt;
+		return setterAccessOf(member) == Access::None ? ErrorCode::InterfacePropertyMismatch : ErrorCode::InterfaceSetterAccess;
+	}
+	if (isProperty(member) || !isInstanceMember(member) || !isSameOwner || !isSameType(member.children[1], required.children[1])) return ErrorCode::InterfaceMethodMismatch;
+	const std::vector<Node*>& parameters = member.children[0]->children;
+	const std::vector<Node*>& others = required.children[0]->children;
+	const bool isMatched = std::equal(parameters.begin(), parameters.end(), others.begin(), others.end(), [&](const Node* left, const Node* right) {
+		return left->has(NodeFlagOwner) == right->has(NodeFlagOwner) && isSameType(left->children[0], right->children[0]);
+	});
+	if (!isMatched) return ErrorCode::InterfaceMethodMismatch;
+	return member.access == required.access ? std::nullopt : std::optional(ErrorCode::InterfaceMethodAccess);
+}
+
+/// <summary>継承元に、誤りのために決まらない型があるかどうかを返す。基底クラスの継承元も調べる。</summary>
+bool hasUnknownBase(const Node& declaration)
+{
+	for (const Node* current = &declaration; current; current = baseClassOf(*current)) {
+		const Node* const bases = current->children[0];
+		if (bases && std::any_of(bases->children.begin(), bases->children.end(), [](const Node* type) { return type->type == ValueType::Unknown; })) return true;
+	}
+	return false;
 }
 
 /// <summary>メンバーを参照できる範囲を、ビットの組み合わせで返す。</summary>
@@ -242,7 +283,7 @@ uint32_t accessRange(Access access)
 /// <summary>型の宣言の使用箇所に付ける、トークンの種類を返す。</summary>
 TokenKind typeTokenKind(const Node& declaration)
 {
-	return isStruct(declaration) ? TokenKind::Struct : isEnum(declaration) ? TokenKind::Enum : TokenKind::Class;
+	return isStruct(declaration) ? TokenKind::Struct : isEnum(declaration) ? TokenKind::Enum : isInterface(declaration) ? TokenKind::Interface : TokenKind::Class;
 }
 
 /// <summary>DLL の名前が同じかどうかを返す。ASCII の大文字と小文字は区別しない。</summary>
@@ -252,13 +293,64 @@ bool isSameLibrary(std::string_view left, std::string_view right)
 	return std::equal(left.begin(), left.end(), right.begin(), right.end(), [&](char a, char b) { return lower(a) == lower(b); });
 }
 
-/// <summary>参照する DLL のクラスのプロパティが、継承元のオブジェクトの後ろにあるかどうかを返す。</summary>
+/// <summary>参照する DLL のクラスのプロパティとインタフェースの表が、継承元のオブジェクトの後ろにあるかどうかを返す。</summary>
 /// <remarks>継承元のある DLL だけを作り直した場合は、重なることがある。</remarks>
 bool isLaidOutAfter(const Node& declaration, const Node& base)
 {
-	return declaration.integerValue >= base.integerValue && std::all_of(declaration.children.begin() + 1, declaration.children.end(), [&](const Node* member) {
+	const std::vector<Node*>& types = declaration.children[0]->children;
+	const bool areTablesAfter = std::all_of(types.begin(), types.end(), [&](const Node* type) {
+		return type->type.kind != ValueType::Interface || type->integerValue >= base.integerValue;
+	});
+	return areTablesAfter && declaration.integerValue >= base.integerValue && std::all_of(declaration.children.begin() + 1, declaration.children.end(), [&](const Node* member) {
 		return !isProperty(*member) || member->has(NodeFlagAccessor) || member->has(NodeFlagStatic) || member->integerValue >= base.integerValue;
 	});
+}
+
+/// <summary>クラスが自分で宣言したメンバーを名前で探す。無い場合は nullptr。</summary>
+const Node* findDeclared(const Node& declaration, std::string_view name)
+{
+	const auto found = std::find_if(declaration.children.begin() + 1, declaration.children.end(), [&](const Node* member) {
+		return member->text == name && member->kind != NodeKind::ReferenceConstructor;
+	});
+	return found == declaration.children.end() ? nullptr : *found;
+}
+
+/// <summary>参照する DLL のクラスの、インタフェースの実装とオーバーライドが、継承元の宣言に合っているかどうかを返す。</summary>
+/// <remarks>継承元のある DLL だけを作り直した場合は、合わないことがある。</remarks>
+bool isImplementedCorrectly(const Node& declaration)
+{
+	const Node* const base = baseClassOf(declaration);
+	const std::vector<const Node*> interfaces = newInterfacesOf(declaration);
+	std::unordered_set<const Node*> listed;
+	size_t count = 0;
+	for (const Node* type : declaration.children[0]->children) {
+		if (type->type.kind != ValueType::Interface) continue;
+		listed.insert(type->type.declaration);
+		++count;
+	}
+	// 表の位置が、新しく実装するインタフェースの 1 つずつに決まっていること
+	if (listed.size() != count || interfaces.size() != count) return false;
+	for (const Node* item : interfaces) {
+		if (!listed.contains(item)) return false;
+		for (size_t i = 1; i < item->children.size(); ++i) {
+			const Node& required = *item->children[i];
+			const Node* member = nullptr;
+			for (const Node* current = &declaration; current && !member; current = baseClassOf(*current)) member = findDeclared(*current, required.text);
+			if (!member || mismatchOf(*member, required, false)) return false;
+		}
+	}
+	for (size_t i = 1; i < declaration.children.size(); ++i) {
+		const Node& member = *declaration.children[i];
+		if (!member.has(NodeFlagOverride)) continue;
+		const Node* replaced = nullptr;
+		const Node* owner = nullptr;
+		for (const Node* current = base; current && !replaced; current = baseClassOf(*current)) {
+			replaced = findDeclared(*current, member.text);
+			owner = current;
+		}
+		if (!replaced || !isImplementation(*replaced, *owner) || mismatchOf(member, *replaced, true)) return false;
+	}
+	return true;
 }
 
 /// <summary>式を囲むかっこを外す。</summary>
@@ -275,6 +367,12 @@ Node& withoutParentheses(Node& node)
 std::string quoted(Type type)
 {
 	return "'" + std::string(typeName(type)) + "'";
+}
+
+/// <summary>メッセージに書く、クラスまたはインタフェースの種類と名前を返す。</summary>
+std::string quotedObject(Type type)
+{
+	return (type.kind == ValueType::Interface ? "インタフェース " : "クラス ") + quoted(type);
 }
 
 /// <summary>意味解析器。</summary>
@@ -297,13 +395,13 @@ public:
 		resolveStructures();
 		resolveBaseClasses();
 		for (Definition& definition : definitions_) {
-			if (definition.node->kind == NodeKind::Class) resolveClass(definition);
+			if (definition.node->kind == NodeKind::Class || definition.node->kind == NodeKind::Interface) resolveClass(definition);
 			if (definition.node->kind == NodeKind::Function || definition.node->kind == NodeKind::ExternFunction) {
 				resolveSignature(definition, definition.node->access == Access::Public);
 			}
 		}
 		for (const Definition& definition : definitions_) {
-			if (definition.node->kind == NodeKind::Class) checkInheritedNames(definition);
+			if (definition.node->kind == NodeKind::Class) checkImplementations(definition);
 		}
 		checkEntrypoints();
 		for (const Definition& definition : definitions_) {
@@ -370,7 +468,7 @@ private:
 					definition.node = node;
 					definition.missingLibrary = missingLibraryOf(*node);
 					if (isFunction(definition)) readSignature(definition);
-					if (isClass(*node)) collectReferencedMembers(*node);
+					if (isClass(*node) || isInterface(*node)) collectReferencedMembers(*node);
 					const auto [existing, inserted] = definitions.emplace(node->text, ReferencedDefinition{ &definition, reference.ast.root->text });
 					if (!inserted) existing->second.isAmbiguous = true;
 				}
@@ -404,7 +502,7 @@ private:
 		}
 	}
 
-	/// <summary>参照する DLL のクラスのメンバーを集める。</summary>
+	/// <summary>参照する DLL のクラスまたはインタフェースのメンバーを集める。</summary>
 	void collectReferencedMembers(const Node& node)
 	{
 		ClassInfo& info = classes_[&node];
@@ -430,21 +528,23 @@ private:
 	}
 
 	/// <summary>参照する DLL の宣言が使う、別の DLL の型を決める。</summary>
-	/// <returns>決められなかった型のノードと、それを含む構造体・継承するクラスの宣言。値は、必要な DLL のファイル名。</returns>
+	/// <returns>決められなかった型のノードと、それを含む構造体・継承するクラスとインタフェースの宣言。値は、必要な DLL のファイル名。</returns>
 	std::unordered_map<const Node*, std::string_view> resolveExternalTypes()
 	{
 		std::unordered_map<const Node*, std::string_view> missing;
 		std::vector<const Node*> structures;
 		std::vector<const Node*> classes;
+		std::vector<const Node*> interfaces;
 		for (const Reference& reference : references_) {
 			for (const ExternalType& external : reference.externalTypes) {
 				external.node->type = findExternalType(external);
-				if (external.isOwner && external.node->type.kind != ValueType::Class) external.node->type = ValueType::Unknown;
+				if (external.isOwner && !isObject(external.node->type)) external.node->type = ValueType::Unknown;
 				if (external.node->type == ValueType::Unknown) missing.emplace(external.node, external.library);
 			}
 			for (const Node* package : reference.ast.root->children) {
 				std::copy_if(package->children.begin(), package->children.end(), std::back_inserter(structures), [](const Node* node) { return isStruct(*node); });
 				std::copy_if(package->children.begin(), package->children.end(), std::back_inserter(classes), [](const Node* node) { return isClass(*node); });
+				std::copy_if(package->children.begin(), package->children.end(), std::back_inserter(interfaces), [](const Node* node) { return isInterface(*node); });
 			}
 		}
 		// 別々に作り直した DLL の間では、循環や、構造体ではない継承元があり得る。使えないものとして扱う
@@ -453,6 +553,18 @@ private:
 			type.type = ValueType::Unknown;
 			missing.emplace(&type, unknownLibrary);
 		};
+		// 継承元の種類が、メタデータを作ったときと違うもの。クラスの継承元のうち、位置が 0 のものは基底クラス
+		const auto removeOtherKinds = [&](const std::vector<const Node*>& declarations) {
+			for (const Node* declaration : declarations) {
+				if (!declaration->children[0]) continue;
+				for (Node* type : declaration->children[0]->children) {
+					const ValueType expected = isClass(*declaration) && type->integerValue == 0 ? ValueType::Class : ValueType::Interface;
+					if (type->type.kind != expected && type->type != ValueType::Unknown) removeCycle(*declaration, *type);
+				}
+			}
+		};
+		removeOtherKinds(classes);
+		removeOtherKinds(interfaces);
 		structures = orderStructures(structures, removeCycle);
 		for (const Node* structure : structures) {
 			if (const Node* const base = structure->children[0]; base && base->type.kind == ValueType::Enum) missing.emplace(structure, unknownLibrary);
@@ -460,21 +572,38 @@ private:
 				if (!child) continue;
 				const Node& type = child->kind == NodeKind::Field ? *child->children[0] : *child;
 				child->type = type.type;
-				if (type.type.kind == ValueType::Class) missing.emplace(structure, unknownLibrary);
+				if (isObject(type.type)) missing.emplace(structure, unknownLibrary);
 				const auto found = missing.find(type.type.declaration ? type.type.declaration : &type);
 				if (found != missing.end()) missing.emplace(structure, std::string_view(found->second));
 			}
 		}
-		for (const Node* declaration : orderClasses(classes, removeCycle)) {
-			const Node* const type = baseTypeOf(*declaration);
-			if (!type) continue;
-			const Node* const base = baseClassOf(*declaration);
-			const auto found = missing.find(base ? base : type);
-			if (found != missing.end()) {
-				missing.emplace(declaration, std::string_view(found->second));
-			} else if (!base || !isLaidOutAfter(*declaration, *base)) {
-				missing.emplace(declaration, unknownLibrary);
+		const auto findMissing = [&](const Node* type) {
+			return type ? missing.find(type->type.declaration ? type->type.declaration : type) : missing.end();
+		};
+		for (const Node* declaration : orderInterfaces(interfaces, removeCycle)) {
+			// メンバーの型が分からないインタフェースは、実装が合っているかどうかを調べられない
+			const auto add = [&](const Node* type) {
+				if (const auto found = findMissing(type); found != missing.end()) missing.emplace(declaration, std::string_view(found->second));
+			};
+			if (declaration->children[0]) std::for_each(declaration->children[0]->children.begin(), declaration->children[0]->children.end(), add);
+			for (size_t i = 1; i < declaration->children.size(); ++i) {
+				const Node& member = *declaration->children[i];
+				if (isProperty(member)) {
+					add(member.children[0]);
+					continue;
+				}
+				for (const Node* parameter : member.children[0]->children) add(parameter->children[0]);
+				add(member.children[1]);
 			}
+		}
+		for (const Node* declaration : orderClasses(classes, removeCycle)) {
+			if (!declaration->children[0]) continue;
+			for (const Node* type : declaration->children[0]->children) {
+				if (const auto found = findMissing(type); found != missing.end()) missing.emplace(declaration, std::string_view(found->second));
+			}
+			if (missing.contains(declaration)) continue;
+			const Node* const base = baseClassOf(*declaration);
+			if ((base && !isLaidOutAfter(*declaration, *base)) || !isImplementedCorrectly(*declaration)) missing.emplace(declaration, unknownLibrary);
 		}
 		return missing;
 	}
@@ -516,7 +645,8 @@ private:
 
 		Package& package = packages_[packageName];
 		for (Node* child : root.children) {
-			if (child->kind == NodeKind::Function || child->kind == NodeKind::Struct || child->kind == NodeKind::Enum || child->kind == NodeKind::Class) {
+			if (child->kind == NodeKind::Function || child->kind == NodeKind::Struct || child->kind == NodeKind::Enum || child->kind == NodeKind::Class
+				|| child->kind == NodeKind::Interface) {
 				declare(packageName, package, *child);
 			} else if (child->kind == NodeKind::ImportDeclaration) {
 				for (Node* function : child->children) {
@@ -526,7 +656,7 @@ private:
 		}
 	}
 
-	/// <summary>関数・構造体・列挙・クラスを 1 つ登録する。</summary>
+	/// <summary>関数・構造体・列挙・クラス・インタフェースを 1 つ登録する。</summary>
 	void declare(std::string_view packageName, Package& package, Node& node)
 	{
 		Definition& definition = definitions_.emplace_back();
@@ -558,8 +688,8 @@ private:
 		const auto resolve = [&](Node& typeNode) {
 			const Type type = resolveType(typeNode);
 			checkExposure(isExposed, node, typeNode);
-			if (isExtern && type.kind == ValueType::Class) {
-				report(ErrorCode::ExternClassType, typeNode.position, "外部関数の引数と戻り値の型に、クラス " + quoted(type) + " は使えません");
+			if (isExtern && isObject(type)) {
+				report(ErrorCode::ExternClassType, typeNode.position, "外部関数の引数と戻り値の型に、" + quotedObject(type) + " は使えません");
 			}
 			return type;
 		};
@@ -579,12 +709,12 @@ private:
 		checkParameterNames(node);
 	}
 
-	/// <summary>名前に $ を付けた宣言の型が、クラスであることを調べる。</summary>
+	/// <summary>名前に $ を付けた宣言の型が、クラスまたはインタフェースであることを調べる。</summary>
 	/// <param name="declaration">変数・引数・プロパティ・関数・メソッド。</param>
 	/// <param name="type">変数などの型。関数とメソッドの場合は、戻り値の型。</param>
 	void checkOwnerType(const Node& declaration, Type type)
 	{
-		if (!declaration.has(NodeFlagOwner) || type == ValueType::Unknown || type.kind == ValueType::Class) return;
+		if (!declaration.has(NodeFlagOwner) || type == ValueType::Unknown || isObject(type)) return;
 		report(ErrorCode::OwnerOfNonClass, declaration.namePosition, type == ValueType::None
 			? "戻り値の無い '" + declaration.text + "' の名前に '$' は付けられません"
 			: "'" + declaration.text + "' の型 " + quoted(type) + " はクラスではないので、名前に '$' は付けられません");
@@ -612,35 +742,40 @@ private:
 		}
 	}
 
-	/// <summary>すべてのクラスの継承元を決める。</summary>
+	/// <summary>すべてのクラスとインタフェースの継承元を決める。</summary>
 	void resolveBaseClasses()
 	{
 		std::vector<const Node*> classes;
+		std::vector<const Node*> interfaces;
 		std::unordered_map<const Node*, size_t> sourceIndexes;
 		for (const Definition& definition : definitions_) {
-			if (definition.node->kind != NodeKind::Class || !definition.node->children[0]) continue;
+			const Node& node = *definition.node;
+			if ((node.kind != NodeKind::Class && node.kind != NodeKind::Interface) || !node.children[0]) continue;
 			sourceIndex_ = definition.sourceIndex;
-			classes.push_back(definition.node);
-			sourceIndexes.emplace(definition.node, sourceIndex_);
-			resolveBaseClass(*definition.node);
+			(node.kind == NodeKind::Class ? classes : interfaces).push_back(&node);
+			sourceIndexes.emplace(&node, sourceIndex_);
+			resolveBaseClass(node);
 		}
-		orderClasses(classes, [&](const Node& declaration, Node& type) {
+		const auto reportCycle = [&](const Node& declaration, Node& type) {
 			sourceIndex_ = sourceIndexes.at(&declaration);
-			report(ErrorCode::RecursiveStruct, type.position, "クラス '" + declaration.text + "' が自分自身を継承しています");
+			report(ErrorCode::RecursiveStruct, type.position, quotedObject(declaredType(declaration)) + " が自分自身を継承しています");
 			type.type = ValueType::Unknown;
-		});
+		};
+		orderInterfaces(interfaces, reportCycle);
+		orderClasses(classes, reportCycle);
 	}
 
-	/// <summary>クラス 1 つの継承元を決める。</summary>
+	/// <summary>クラスまたはインタフェース 1 つの継承元を決める。</summary>
 	void resolveBaseClass(const Node& node)
 	{
+		const bool isInterfaceNode = node.kind == NodeKind::Interface;
 		const std::vector<Node*>& bases = node.children[0]->children;
 		for (Node* base : bases) {
 			const Type type = resolveType(*base);
 			if (type == ValueType::Unknown) continue;
-			if (type.kind != ValueType::Class) {
-				report(ErrorCode::TypeNotFound, base->position, "継承元の " + quoted(type) + " はクラスではありません");
-			} else if (base != bases.front()) {
+			if (!isObject(type) || (isInterfaceNode && type.kind == ValueType::Class)) {
+				report(ErrorCode::TypeNotFound, base->position, "継承元の " + quoted(type) + (isInterfaceNode ? " はインタフェースではありません" : " はクラスまたはインタフェースではありません"));
+			} else if (type.kind == ValueType::Class && base != bases.front()) {
 				report(ErrorCode::InvalidBaseClass, base->position, "継承元のクラス " + quoted(type) + " は、1 つだけを先頭に書きます");
 			} else {
 				checkExposure(node.access == Access::Public, node, *base);
@@ -650,25 +785,87 @@ private:
 		}
 	}
 
-	/// <summary>クラスのメンバーが、参照できる基底クラスのメンバーと同じ名前ではないことを調べる。</summary>
-	void checkInheritedNames(const Definition& definition)
+	/// <summary>クラスのメンバーと基底クラスのメンバーの関係と、インタフェースの実装を調べる。</summary>
+	void checkImplementations(const Definition& definition)
 	{
 		const Node& node = *definition.node;
 		sourceIndex_ = definition.sourceIndex;
 		class_ = &node;
-		for (const Node* base = baseClassOf(node); base; base = baseClassOf(*base)) {
-			const auto& inherited = classes_.at(base).members;
-			for (size_t i = 1; i < node.children.size(); ++i) {
-				const Node& member = *node.children[i];
-				if (member.kind == NodeKind::Constructor || member.kind == NodeKind::Destructor) continue;
-				const auto found = inherited.find(member.text);
-				if (found == inherited.end() || !canAccess(*found->second, *base, nullptr, true)) continue;
-				report(ErrorCode::InheritedMemberName, member.namePosition, "'" + member.text + "' は、基底クラス '" + base->text + "' のメンバーと同じ名前です");
+		if (!node.children[0]) {
+			for (size_t i = 1; i < node.children.size(); ++i) checkOverride(*node.children[i], nullptr, true);
+			return;
+		}
+		const bool isBaseKnown = !hasUnknownBase(node);
+		const auto& members = classes_.at(&node).members;
+		for (size_t i = 1; i < node.children.size(); ++i) {
+			const Node& member = *node.children[i];
+			if (member.kind == NodeKind::Constructor || member.kind == NodeKind::Destructor || members.at(member.text) != &member) continue;
+			const Node* inherited = nullptr;
+			for (const Node* base = baseClassOf(node); base && !inherited; base = baseClassOf(*base)) {
+				const auto& candidates = classes_.at(base).members;
+				if (const auto found = candidates.find(member.text); found != candidates.end() && canAccess(*found->second, *base, nullptr, true)) inherited = found->second;
+			}
+			checkOverride(member, inherited, isBaseKnown);
+		}
+
+		std::unordered_set<std::string_view> reported;
+		for (const Node* item : newInterfacesOf(node)) {
+			for (size_t i = 1; i < item->children.size(); ++i) {
+				const Node& required = *item->children[i];
+				const Node* member = findMember(node, required.text);
+				if (member && !canAccess(*member, *memberClasses_.at(member), nullptr, true)) member = nullptr;
+				if (!member) {
+					if (isBaseKnown && reported.insert(required.text).second) {
+						report(isProperty(required) ? ErrorCode::InterfacePropertyMismatch : ErrorCode::InterfaceMethodMismatch, node.namePosition,
+							"クラス '" + node.text + "' に、インタフェース '" + item->text + "' の" + (isProperty(required) ? "プロパティ '" : "メソッド '") + required.text + "' の実装がありません");
+					}
+				} else if (const auto error = mismatchOf(*member, required, false); error && reported.insert(required.text).second) {
+					reportMismatch(*error, memberClasses_.at(member) == &node ? *member : node, required, "インタフェース '" + item->text + "'");
+				}
 			}
 		}
 	}
 
-	/// <summary>クラスのメンバーの、型と名前を調べる。</summary>
+	/// <summary>クラスのメンバーが、基底クラスのメンバーを正しく置き換えているか、または同じ名前ではないことを調べる。</summary>
+	/// <param name="member">クラスのメンバー。</param>
+	/// <param name="inherited">参照できる基底クラスの、同じ名前のメンバー。無い場合は nullptr。</param>
+	/// <param name="isBaseKnown">すべての継承元が分かっているかどうか。</param>
+	void checkOverride(const Node& member, const Node* inherited, bool isBaseKnown)
+	{
+		const bool isOverride = member.has(NodeFlagOverride);
+		if (!inherited) {
+			if (isOverride && isBaseKnown) report(ErrorCode::InvalidOverride, member.namePosition, "基底クラスに、override で置き換える '" + member.text + "' がありません");
+			return;
+		}
+		const Node& owner = *memberClasses_.at(inherited);
+		if (!isImplementation(*inherited, owner)) {
+			if (!isOverride) {
+				report(ErrorCode::InheritedMemberName, member.namePosition, "'" + member.text + "' は、基底クラス '" + owner.text + "' のメンバーと同じ名前です");
+			} else if (isBaseKnown) {
+				report(ErrorCode::OverrideOfNonImplementation, member.namePosition,
+					"基底クラス '" + owner.text + "' の '" + member.text + "' は、インタフェースの実装ではないので、override で置き換えられません");
+			}
+		} else if (!isOverride) {
+			report(ErrorCode::InvalidOverride, member.namePosition, "基底クラス '" + owner.text + "' の実装 '" + member.text + "' を置き換えるには、override が必要です");
+		} else if (const auto error = mismatchOf(member, *inherited, true)) {
+			reportMismatch(*error, member, *inherited, "基底クラス '" + owner.text + "'");
+		}
+	}
+
+	/// <summary>インタフェースの実装またはオーバーライドが、元の宣言に合わないことを報告する。</summary>
+	/// <param name="code">mismatchOf の結果。</param>
+	/// <param name="node">報告する位置のメンバーまたはクラス。</param>
+	/// <param name="required">元の宣言。</param>
+	/// <param name="owner">元の宣言のある、クラスまたはインタフェースの名前。</param>
+	void reportMismatch(ErrorCode code, const Node& node, const Node& required, const std::string& owner)
+	{
+		const std::string_view reason = code == ErrorCode::InterfaceMethodMismatch ? " の引数または戻り値の型が、"
+			: code == ErrorCode::InterfacePropertyMismatch ? " の型、アクセス修飾子、または set の有無が、"
+			: code == ErrorCode::InterfaceSetterAccess ? " の set のアクセス修飾子が、" : " のアクセス修飾子が、";
+		report(code, node.namePosition, "'" + required.text + "'" + std::string(reason) + owner + " の宣言と一致しません");
+	}
+
+	/// <summary>クラスまたはインタフェースのメンバーの、型と名前を調べる。</summary>
 	void resolveClass(const Definition& definition)
 	{
 		sourceIndex_ = definition.sourceIndex;
@@ -681,11 +878,13 @@ private:
 			memberClasses_.emplace(&member, &node);
 			switch (member.kind) {
 			case NodeKind::Property:
+			case NodeKind::InterfaceProperty:
 				addMember(info, member);
 				resolveProperty(member, isExposed);
 				break;
 			case NodeKind::Method:
 			case NodeKind::ClassFunction:
+			case NodeKind::InterfaceMethod:
 				addMember(info, member);
 				methods_.emplace(&member, &addMemberDefinition(definition, member, isExposed));
 				break;
@@ -708,7 +907,7 @@ private:
 	void addMember(ClassInfo& info, const Node& member)
 	{
 		if (info.members.emplace(member.text, &member).second) return;
-		report(ErrorCode::DuplicateClassMember, member.namePosition, "'" + member.text + "' は、同じクラスの中で既に使われています");
+		report(ErrorCode::DuplicateClassMember, member.namePosition, "'" + member.text + "' は、同じクラスまたはインタフェースの中で既に使われています");
 	}
 
 	/// <summary>メソッド・関数・コンストラクタの定義を作り、引数と戻り値の型を決める。</summary>
@@ -751,9 +950,9 @@ private:
 		checkExposure(isExposed, node, *node.children[0]);
 		checkOwnerType(node, node.type);
 		if (!node.has(NodeFlagAccessor)) {
-			if (node.type.kind == ValueType::Class && !node.has(NodeFlagOwner)) {
+			if (isObject(node.type) && !node.has(NodeFlagOwner)) {
 				report(ErrorCode::PropertyWithoutOwner, node.namePosition,
-					"クラス " + quoted(node.type) + " の値を保持するプロパティ '" + node.text + "' の名前には '$' が必要です");
+					quotedObject(node.type) + " の値を保持するプロパティ '" + node.text + "' の名前には '$' が必要です");
 			}
 			return;
 		}
@@ -866,8 +1065,8 @@ private:
 				type.type = ValueType::Unknown;
 				continue;
 			}
-			if (resolveType(type).kind == ValueType::Class) {
-				report(ErrorCode::InvalidFieldType, type.position, "構造体のフィールドの型に、クラス " + quoted(type.type) + " は使えません");
+			if (isObject(resolveType(type))) {
+				report(ErrorCode::InvalidFieldType, type.position, "構造体のフィールドの型に、" + quotedObject(type.type) + " は使えません");
 				type.type = ValueType::Unknown;
 			}
 			checkExposure(node.access == Access::Public, node, type);
@@ -1110,7 +1309,7 @@ private:
 		}
 		const Type type = checkValue(*value, node.type);
 		// 所有権のないクラス型のプロパティは、宣言の誤りとして報告済み
-		const bool isInvalid = node.type.kind == ValueType::Class && !node.has(NodeFlagOwner);
+		const bool isInvalid = isObject(node.type) && !node.has(NodeFlagOwner);
 		if (checkAssignable(*value, type, node.type) && !isInvalid) checkReceiver(*value, node.has(NodeFlagOwner) ? Receiver::OwnerVariable : Receiver::BorrowerVariable);
 		if (isStatic && type != ValueType::Unknown && !isStaticInitializer(*value)) {
 			report(ErrorCode::InvalidStaticInitializer, value->position,
@@ -1506,7 +1705,7 @@ private:
 			blocks.pop_back();
 			return;
 		}
-		if (node.type.kind != ValueType::Class) return;
+		if (!isObject(node.type)) return;
 		const bool isOwnerReceiver = receiver == Receiver::OwnerVariable || receiver == Receiver::OwnerArgument || receiver == Receiver::OwnerReturn;
 		switch (node.kind) {
 		case NodeKind::Variable:
@@ -1608,7 +1807,7 @@ private:
 			report(ErrorCode::MoveFromBorrower, node.namePosition, "'" + declaration.text + "' は、所有権を渡す関数ではありません");
 			return ValueType::Unknown;
 		}
-		if (type.kind != ValueType::Class) {
+		if (!isObject(type)) {
 			report(ErrorCode::OwnerOfNonClass, node.namePosition, "'" + target.text + "' の型 " + quoted(type) + " はクラスではないので、'$' は付けられません");
 			return ValueType::Unknown;
 		}
@@ -1668,7 +1867,7 @@ private:
 		if (initializer) {
 			for (Node* argument : initializer->children) checkValue(*argument, ValueType::Unknown);
 			// 継承元の誤りは報告済み
-			if (!owner.children[0]) {
+			if (!baseTypeOf(owner)) {
 				report(ErrorCode::BaseConstructorNotFound, initializer->position, "クラス '" + owner.text + "' には基底クラスがないので、base(...) は使えません");
 			}
 			return;
@@ -1758,9 +1957,18 @@ private:
 
 	// ---- クラスのメンバー ----
 
-	/// <summary>クラスのメンバーを、派生クラスから順に、基底クラスも含めて名前で探す。無い場合は nullptr。</summary>
+	/// <summary>クラスのメンバーを、派生クラスから順に、基底クラスも含めて名前で探す。インタフェースの場合は、継承元も含めて探す。無い場合は nullptr。</summary>
 	const Node* findMember(const Node& owner, std::string_view name) const
 	{
+		if (isInterface(owner)) {
+			std::vector<const Node*> interfaces = interfacesOf(owner);
+			interfaces.insert(interfaces.begin(), &owner);
+			for (const Node* item : interfaces) {
+				const auto& members = classes_.at(item).members;
+				if (const auto found = members.find(name); found != members.end()) return found->second;
+			}
+			return nullptr;
+		}
 		for (const Node* current = &owner; current; current = baseClassOf(*current)) {
 			const auto& members = classes_.at(current).members;
 			if (const auto found = members.find(name); found != members.end()) return found->second;
@@ -1776,12 +1984,12 @@ private:
 
 	/// <summary>メンバーを参照できるかどうかを返す（syntax.md の「7.1 参照できる範囲」）。</summary>
 	/// <param name="member">メンバーまたは Setter。</param>
-	/// <param name="owner">メンバーを宣言したクラス。</param>
+	/// <param name="owner">メンバーを宣言したクラスまたはインタフェース。</param>
 	/// <param name="object">メンバーを参照する式の左側の、オブジェクトのクラスまたはクラス名のクラス。自己アクセスの場合は使わない。</param>
 	/// <param name="isSelf">自己アクセスかどうか。</param>
 	bool canAccess(const Node& member, const Node& owner, const Node* object, bool isSelf) const
 	{
-		const bool isSameUnit = owner.kind == NodeKind::Class;
+		const bool isSameUnit = owner.kind == NodeKind::Class || owner.kind == NodeKind::Interface;
 		uint32_t column = isSameUnit ? 4 : 7;
 		if (class_ == &owner) {
 			column = isSelf ? 0 : 1;
@@ -1797,7 +2005,7 @@ private:
 	{
 		if (node.kind == NodeKind::Name) return class_;
 		const Node& object = withoutParentheses(*node.children[0]);
-		return object.type.kind == ValueType::Class ? object.type.declaration : object.declaration;
+		return isObject(object.type) ? object.type.declaration : object.declaration;
 	}
 
 	/// <summary>参照できないメンバーを使っていることを報告する。</summary>
@@ -2166,7 +2374,7 @@ private:
 			if (type == ValueType::Unknown) return {};
 			Node& member = *members[i - 1];
 			const Node* const field = type.kind == ValueType::Struct ? findField(type.declaration, member.text)
-				: type.kind == ValueType::Class ? findMember(*type.declaration, member.text) : nullptr;
+				: isObject(type) ? findMember(*type.declaration, member.text) : nullptr;
 			if (!field) {
 				report(ErrorCode::NameNotFound, member.namePosition, quoted(type) + " にメンバー '" + member.text + "' はありません");
 				return {};
@@ -2257,8 +2465,8 @@ private:
 		case NodeKind::Move:
 			return moveType(node);
 		case NodeKind::SizeOf:
-			if (const Type type = resolveType(*node.children[0]); type.kind == ValueType::Class) {
-				report(ErrorCode::SizeOfClass, node.children[0]->position, "sizeof にクラス " + quoted(type) + " は指定できません");
+			if (const Type type = resolveType(*node.children[0]); isObject(type)) {
+				report(ErrorCode::SizeOfClass, node.children[0]->position, "sizeof に" + quotedObject(type) + " は指定できません");
 			}
 			return ValueType::Int64;
 		case NodeKind::AddressOf:
@@ -2435,10 +2643,18 @@ private:
 			} else if (!setter) {
 				reportReadonly(node, property);
 			} else if (canAccess(*setter, *memberClasses_.at(&property), objectClassOf(storage), isSelf)) {
-				return true;
+				if (!isObject(property.type) || !isInterface(*memberClasses_.at(&property))) return true;
+				// 実装が値を保持する場合とアクセサの場合で、所有権の扱いが違う
+				report(ErrorCode::MoveFromBorrower, node.position, "インタフェースを通して、" + quotedObject(property.type) + " のプロパティ '" + property.text + "' に代入することはできません");
 			} else {
 				report(ErrorCode::InaccessibleName, node.position, "プロパティ '" + property.text + "' の set は、アクセス修飾子によって、ここからは参照できません");
 			}
+			return false;
+		}
+		const bool isInitializing = isSelf && isOwnMember(property) && (body_ == BodyKind::Constructor || body_ == BodyKind::Destructor);
+		if (isField && !property.has(NodeFlagStatic) && !isInitializing && isImplementation(property, *memberClasses_.at(&property))) {
+			// 派生クラスで置き換えられることがあるので、アクセサ付きプロパティと同じように、値の複製を読む
+			reportNotAssignable(node);
 			return false;
 		}
 		if (!property.has(NodeFlagReadonly)) return true;
@@ -2516,8 +2732,8 @@ private:
 	{
 		if (op == "<<" || op == ">>") return shiftType(node, left, right);
 		if (op == "==" || op == "!=") {
-			if (left.kind == ValueType::Class && right.kind == ValueType::Class && commonType(left, right)) {
-				report(ErrorCode::StructComparison, node.namePosition, "クラス " + quoted(*commonType(left, right)) + " どうしは比較できません");
+			if (isObject(left) && isObject(right) && commonType(left, right)) {
+				report(ErrorCode::StructComparison, node.namePosition, quotedObject(*commonType(left, right)) + " どうしは比較できません");
 			} else if (left != right && left != ValueType::Unknown && right != ValueType::Unknown) {
 				reportOperandPair(ErrorCode::EqualityTypeMismatch, node, left, right, " が異なります");
 			} else if (left == right && left.kind == ValueType::Struct) {

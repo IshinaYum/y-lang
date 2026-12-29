@@ -26,6 +26,7 @@ constexpr uint16_t structKind = 3;
 constexpr uint16_t enumKind = 4;
 constexpr uint16_t externalTypeKind = 5;
 constexpr uint16_t classKind = 6;
+constexpr uint16_t interfaceKind = 7;
 
 // 引数のレコードの isConst
 constexpr uint8_t constParameter = 1;
@@ -42,9 +43,11 @@ constexpr uint8_t staticProperty = 2;
 constexpr uint8_t readonlyProperty = 4;
 constexpr uint8_t accessorProperty = 8;
 constexpr uint8_t settableProperty = 16;
+constexpr uint8_t overrideProperty = 32;
 
 // メソッドの flags
 constexpr uint8_t classFunction = 1;
+constexpr uint8_t overrideMethod = 2;
 
 /// <summary>名前の順に並べた宣言。</summary>
 using Declarations = std::map<std::string_view, const yca::INode*>;
@@ -57,6 +60,8 @@ struct Package {
 	Declarations enumerations;
 	/// <summary>クラス。</summary>
 	Declarations classes;
+	/// <summary>インタフェース。</summary>
+	Declarations interfaces;
 	/// <summary>関数。</summary>
 	Declarations functions;
 };
@@ -176,7 +181,12 @@ public:
 		append(payload, static_cast<uint8_t>(base ? 1 : 0));
 		if (base) appendType(payload, *base);
 		append(payload, static_cast<uint32_t>(layouts_.ofObject(declaration).size));
-		append(payload, uint32_t{ 0 }); // 実装したインタフェースの数
+		const std::vector<const yca::INode*> interfaces = newInterfacesOf(declaration);
+		append(payload, static_cast<uint32_t>(interfaces.size()));
+		for (const yca::INode* target : interfaces) {
+			appendDeclaredType(payload, *target);
+			append(payload, static_cast<uint32_t>(layouts_.interfaceOffset(declaration, *target)));
+		}
 
 		std::string properties;
 		std::string constructors;
@@ -199,10 +209,7 @@ public:
 				break;
 			case yca::NodeKind::Method:
 			case yca::NodeKind::ClassFunction:
-				appendString(methods, textOf(member));
-				append(methods, visibilityOf(member.getAccess()));
-				append(methods, member.getKind() == yca::NodeKind::ClassFunction ? classFunction : uint8_t{ 0 });
-				appendSignature(methods, member);
+				appendMethod(methods, member);
 				++methodCount;
 				break;
 			default:
@@ -224,7 +231,36 @@ public:
 		return payload;
 	}
 
-	/// <summary>ここまでに、クラスを宣言または使用したかどうかを返す。</summary>
+	/// <summary>インタフェースのレコードの payload を作る。</summary>
+	/// <param name="packageIndex">所属パッケージのレコード番号。</param>
+	/// <param name="declaration">Interface のノード。</param>
+	std::string interfaceRecord(uint32_t packageIndex, const yca::INode& declaration)
+	{
+		usesClasses_ = true;
+		std::string payload = begin(packageIndex, declaration);
+		const yca::INode* const bases = declaration.getChild(0);
+		append(payload, bases ? bases->getChildCount() : 0);
+		for (uint32_t i = 0; bases && i < bases->getChildCount(); ++i) appendType(payload, *bases->getChild(i));
+
+		std::string properties;
+		std::string methods;
+		uint32_t propertyCount = 0;
+		for (uint32_t i = 1; i < declaration.getChildCount(); ++i) {
+			const yca::INode& member = *declaration.getChild(i);
+			if (isProperty(member)) {
+				appendProperty(properties, declaration, member);
+				++propertyCount;
+			} else {
+				appendMethod(methods, member);
+			}
+		}
+		append(payload, propertyCount);
+		payload += properties;
+		append(payload, declaration.getChildCount() - 1 - propertyCount);
+		return payload + methods;
+	}
+
+	/// <summary>ここまでに、クラスまたはインタフェースを宣言または使用したかどうかを返す。</summary>
 	bool usesClasses() const
 	{
 		return usesClasses_;
@@ -282,6 +318,15 @@ private:
 		}
 	}
 
+	/// <summary>メソッドまたはクラスの関数を追加する。</summary>
+	void appendMethod(std::string& payload, const yca::INode& method)
+	{
+		appendString(payload, textOf(method));
+		append(payload, visibilityOf(method.getAccess()));
+		append(payload, static_cast<uint8_t>((method.getKind() == yca::NodeKind::ClassFunction ? classFunction : 0) | (hasFlag(method, yca::NodeFlagOverride) ? overrideMethod : 0)));
+		appendSignature(payload, method);
+	}
+
 	/// <summary>プロパティを追加する。</summary>
 	void appendProperty(std::string& payload, const yca::INode& declaration, const yca::INode& property)
 	{
@@ -291,7 +336,8 @@ private:
 		append(payload, visibilityOf(property.getAccess()));
 		appendType(payload, property);
 		append(payload, static_cast<uint8_t>(bit(yca::NodeFlagOwner, ownerProperty) | bit(yca::NodeFlagStatic, staticProperty)
-			| bit(yca::NodeFlagReadonly, readonlyProperty) | bit(yca::NodeFlagAccessor, accessorProperty) | (setter ? settableProperty : 0)));
+			| bit(yca::NodeFlagReadonly, readonlyProperty) | bit(yca::NodeFlagAccessor, accessorProperty) | (setter ? settableProperty : 0)
+			| bit(yca::NodeFlagOverride, overrideProperty)));
 		append(payload, visibilityOf((setter ? *setter : property).getAccess()));
 		append(payload, isStoredProperty(property) ? static_cast<uint32_t>(layouts_.propertyOffset(declaration, property)) : uint32_t{ 0 });
 	}
@@ -304,10 +350,16 @@ private:
 			appendString(payload, primitiveTypeName(node.getType()));
 			return;
 		}
-		if (isClass(*declaration)) usesClasses_ = true;
-		const TypeOwner& owner = program_.ownerOf(*declaration);
-		appendString(payload, program_.declaredNameOf(*declaration));
-		if (!owner.library.empty()) externalTypes_.emplace(owner.package, textOf(*declaration), owner.library);
+		appendDeclaredType(payload, *declaration);
+	}
+
+	/// <summary>構造体・列挙・クラス・インタフェースの宣言が表す型の名前を追加する。</summary>
+	void appendDeclaredType(std::string& payload, const yca::INode& declaration)
+	{
+		if (isClass(declaration) || isInterface(declaration)) usesClasses_ = true;
+		const TypeOwner& owner = program_.ownerOf(declaration);
+		appendString(payload, program_.declaredNameOf(declaration));
+		if (!owner.library.empty()) externalTypes_.emplace(owner.package, textOf(declaration), owner.library);
 	}
 
 	const Program& program_;
@@ -338,6 +390,9 @@ std::map<std::string_view, Package> collectPackages(const std::vector<const yca:
 			case yca::NodeKind::Class:
 				package->classes.emplace(textOf(child), &child);
 				break;
+			case yca::NodeKind::Interface:
+				package->interfaces.emplace(textOf(child), &child);
+				break;
 			case yca::NodeKind::Function:
 				package->functions.emplace(textOf(child), &child);
 				break;
@@ -363,6 +418,7 @@ std::string createMetadata(const Program& program)
 	std::string packageRecords;
 	std::string structureRecords;
 	std::string enumerationRecords;
+	std::string interfaceRecords;
 	std::string classRecords;
 	std::string functionRecords;
 	PayloadWriter writer(program);
@@ -373,6 +429,7 @@ std::string createMetadata(const Program& program)
 		add(packageRecords, packageKind, payload);
 		for (const auto& [structureName, structure] : package.structures) add(structureRecords, structKind, writer.structure(packageIndex, *structure));
 		for (const auto& [enumerationName, enumeration] : package.enumerations) add(enumerationRecords, enumKind, writer.enumeration(packageIndex, *enumeration));
+		for (const auto& [interfaceName, declaration] : package.interfaces) add(interfaceRecords, interfaceKind, writer.interfaceRecord(packageIndex, *declaration));
 		for (const auto& [className, declaration] : package.classes) add(classRecords, classKind, writer.classRecord(packageIndex, *declaration));
 		for (const auto& [functionName, function] : package.functions) add(functionRecords, functionKind, writer.function(packageIndex, *function));
 		++packageIndex;
@@ -387,7 +444,7 @@ std::string createMetadata(const Program& program)
 	}
 
 	const bool hasTypes = !structureRecords.empty() || !enumerationRecords.empty() || !externalRecords.empty();
-	const std::string records = packageRecords + externalRecords + structureRecords + enumerationRecords + classRecords + functionRecords;
+	const std::string records = packageRecords + externalRecords + structureRecords + enumerationRecords + interfaceRecords + classRecords + functionRecords;
 	std::string result(magic);
 	append(result, writer.usesClasses() ? classMajorVersion : hasTypes ? typeMajorVersion : functionMajorVersion);
 	append(result, minorVersion);

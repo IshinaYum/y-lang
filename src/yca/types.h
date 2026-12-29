@@ -16,7 +16,7 @@ struct Node;
 struct Type {
 	/// <summary>種類。</summary>
 	ValueType kind = ValueType::None;
-	/// <summary>Struct・Enum・Class の場合の、宣言のノード。それ以外は nullptr。</summary>
+	/// <summary>Struct・Enum・Class・Interface の場合の、宣言のノード。それ以外は nullptr。</summary>
 	const Node* declaration = nullptr;
 
 	/// <summary>型の無い状態で作る。</summary>
@@ -25,7 +25,7 @@ struct Type {
 	constexpr Type(ValueType valueKind) : kind(valueKind)
 	{
 	}
-	/// <summary>構造体・列挙・クラスの型を作る。</summary>
+	/// <summary>構造体・列挙・クラス・インタフェースの型を作る。</summary>
 	constexpr Type(ValueType valueKind, const Node& node) : kind(valueKind), declaration(&node)
 	{
 	}
@@ -72,16 +72,22 @@ bool isEnum(const Node& declaration);
 /// <summary>クラスの宣言かどうかを返す。</summary>
 bool isClass(const Node& declaration);
 
+/// <summary>インタフェースの宣言かどうかを返す。</summary>
+bool isInterface(const Node& declaration);
+
+/// <summary>オブジェクトを指す型（クラスまたはインタフェース）かどうかを返す。</summary>
+bool isObject(Type type);
+
 /// <summary>別のコンパイル単位から参照できることがある、メンバーのアクセス修飾子かどうかを返す。</summary>
 bool isVisibleOutside(Access access);
 
-/// <summary>構造体・列挙・クラスの宣言が表す型を返す。それ以外の宣言の場合は None。</summary>
+/// <summary>構造体・列挙・クラス・インタフェースの宣言が表す型を返す。それ以外の宣言の場合は None。</summary>
 Type declaredType(const Node& declaration);
 
 /// <summary>構造体の継承元の宣言を返す。無い場合は nullptr。</summary>
 const Node* baseOf(const Node& structure);
 
-/// <summary>クラスの継承元のクラスを書いた、型のノードを返す。無い場合は nullptr。</summary>
+/// <summary>クラスの継承元のクラスを書いた、型のノードを返す。無い場合は nullptr。誤りのために型が決まらない場合も、そのノードを返す。</summary>
 Node* baseTypeOf(const Node& declaration);
 
 /// <summary>クラスの継承元のクラスの宣言を返す。無い場合と、継承元に誤りがある場合は nullptr。</summary>
@@ -89,6 +95,25 @@ const Node* baseClassOf(const Node& declaration);
 
 /// <summary>クラスが、指定したクラスと同じか、その派生クラスかどうかを返す。</summary>
 bool isSameOrDerived(const Node& declaration, const Node& base);
+
+/// <summary>宣言に書いたインタフェースと、その継承元のすべてを、重複を除いて返す。基底クラスのものは含まない。</summary>
+/// <param name="declaration">クラスまたはインタフェース。</param>
+std::vector<const Node*> interfacesOf(const Node& declaration);
+
+/// <summary>クラスが、基底クラスでは実装していない、新しく実装するインタフェースを返す。</summary>
+std::vector<const Node*> newInterfacesOf(const Node& declaration);
+
+/// <summary>基底クラスも含めて、インタフェースを実装または継承しているかどうかを返す。同じインタフェースの場合は true。</summary>
+/// <param name="declaration">クラスまたはインタフェース。</param>
+bool implements(const Node& declaration, const Node& target);
+
+/// <summary>クラスのメンバーが、インタフェースを実装したもので、派生クラスで置き換えられるかどうかを返す。</summary>
+/// <param name="member">プロパティ・メソッド・クラスの関数。</param>
+/// <param name="owner">メンバーを宣言したクラス。</param>
+bool isImplementation(const Node& member, const Node& owner);
+
+/// <summary>プロパティに代入できる範囲を返す。代入できないプロパティの場合は None。</summary>
+Access setterAccessOf(const Node& property);
 
 /// <summary>構造体のフィールドを、継承元も含めて名前で探す。無い場合は nullptr。</summary>
 const Node* findField(const Node* structure, std::string_view name);
@@ -107,5 +132,10 @@ std::vector<const Node*> orderStructures(const std::vector<const Node*>& structu
 /// <param name="classes">対象のクラス。継承元のクラスも結果に含める。</param>
 /// <param name="onCycle">循環の原因になった継承元の型のノードと、それを持つクラスを受け取る処理。</param>
 std::vector<const Node*> orderClasses(const std::vector<const Node*>& classes, const std::function<void(const Node& declaration, Node& type)>& onCycle);
+
+/// <summary>インタフェースを、継承元が先になる順に並べる。自分自身を継承する箇所は、並べる前に処理して取り除く。再帰は使わない。</summary>
+/// <param name="interfaces">対象のインタフェース。継承元のインタフェースも結果に含める。</param>
+/// <param name="onCycle">循環の原因になった継承元の型のノードと、それを持つインタフェースを受け取る処理。</param>
+std::vector<const Node*> orderInterfaces(const std::vector<const Node*>& interfaces, const std::function<void(const Node& declaration, Node& type)>& onCycle);
 
 } // namespace yca

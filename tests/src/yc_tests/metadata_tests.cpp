@@ -100,6 +100,38 @@ std::string describeSignature(Reader& payload)
 	return describeParameters(payload, parameterCount) + returnType;
 }
 
+/// <summary>クラスまたはインタフェースのプロパティの列を読み、1 つを 1 行にした文字列にする。</summary>
+std::string describeProperties(Reader& payload)
+{
+	std::string result;
+	const uint32_t count = payload.integer<uint32_t>();
+	for (uint32_t i = 0; i < count; ++i) {
+		result += "  prop " + payload.text();
+		result += " " + std::to_string(payload.integer<uint8_t>());
+		result += " " + payload.text();
+		result += " flags=" + std::to_string(payload.integer<uint8_t>());
+		result += " set=" + std::to_string(payload.integer<uint8_t>());
+		result += " at=" + std::to_string(payload.integer<uint32_t>()) + "\n";
+	}
+	return result;
+}
+
+/// <summary>クラスまたはインタフェースのメソッドの列を読み、1 つを 1 行にした文字列にする。</summary>
+std::string describeMethods(Reader& payload)
+{
+	constexpr const char* names[] = { "method", "func", "override" };
+	std::string result;
+	const uint32_t count = payload.integer<uint32_t>();
+	for (uint32_t i = 0; i < count; ++i) {
+		const std::string method = payload.text();
+		const int visibility = payload.integer<uint8_t>();
+		const int flags = payload.integer<uint8_t>();
+		Assert::IsTrue(flags <= 2);
+		result += "  " + std::string(names[flags]) + " " + std::to_string(visibility) + " " + method + describeSignature(payload) + "\n";
+	}
+	return result;
+}
+
 /// <summary>メタデータを meta-data.md の「4」に従って読み、1 レコードを 1 行にした文字列にする。</summary>
 /// <param name="metadata">メタデータの内容。</param>
 /// <param name="majorVersion">期待するメジャーバージョン。</param>
@@ -152,30 +184,28 @@ std::string describe(const std::string& metadata, int majorVersion = 1)
 			const std::string name = payload.text();
 			result += " " + std::to_string(payload.integer<uint8_t>()) + " " + name;
 			if (payload.integer<uint8_t>()) result += ":" + payload.text();
-			result += " size=" + std::to_string(payload.integer<uint32_t>()) + "\n";
-			Assert::AreEqual(0u, payload.integer<uint32_t>()); // インタフェース
-			const uint32_t propertyCount = payload.integer<uint32_t>();
-			for (uint32_t j = 0; j < propertyCount; ++j) {
-				result += "  prop " + payload.text();
-				result += " " + std::to_string(payload.integer<uint8_t>());
+			result += " size=" + std::to_string(payload.integer<uint32_t>());
+			const uint32_t interfaceCount = payload.integer<uint32_t>();
+			for (uint32_t j = 0; j < interfaceCount; ++j) {
 				result += " " + payload.text();
-				result += " flags=" + std::to_string(payload.integer<uint8_t>());
-				result += " set=" + std::to_string(payload.integer<uint8_t>());
-				result += " at=" + std::to_string(payload.integer<uint32_t>()) + "\n";
+				result += "@" + std::to_string(payload.integer<uint32_t>());
 			}
+			result += "\n" + describeProperties(payload);
 			const uint32_t constructorCount = payload.integer<uint32_t>();
 			for (uint32_t j = 0; j < constructorCount; ++j) {
 				result += "  new " + std::to_string(payload.integer<uint8_t>());
 				const uint16_t parameterCount = payload.integer<uint16_t>();
 				result += " " + describeParameters(payload, parameterCount) + "\n";
 			}
-			const uint32_t methodCount = payload.integer<uint32_t>();
-			for (uint32_t j = 0; j < methodCount; ++j) {
-				const std::string method = payload.text();
-				const int visibility = payload.integer<uint8_t>();
-				result += payload.integer<uint8_t>() ? "  func " : "  method ";
-				result += std::to_string(visibility) + " " + method + describeSignature(payload) + "\n";
-			}
+			result += describeMethods(payload);
+		} else if (kind == 7) {
+			result += "interface " + std::to_string(payload.integer<uint32_t>());
+			const std::string name = payload.text();
+			result += " " + std::to_string(payload.integer<uint8_t>()) + " " + name;
+			const uint32_t baseCount = payload.integer<uint32_t>();
+			for (uint32_t j = 0; j < baseCount; ++j) result += (j == 0 ? ":" : ",") + payload.text();
+			result += "\n" + describeProperties(payload);
+			result += describeMethods(payload);
 		} else {
 			Assert::AreEqual(2, static_cast<int>(kind));
 			const uint32_t package = payload.integer<uint32_t>();
@@ -327,6 +357,58 @@ public:
 		directory.write(L"d.y", "package d; using p; public class E: Sub { public prop w: int8 = 1i8; }");
 		compile(L"--target=dll -r a.dll d.y", directory);
 		Assert::AreEqual(std::string("package d\nexternal a.dll p Sub\nclass 0 1 E:p.Sub size=64\n  prop w 1 int8 flags=0 set=1 at=56\n  new 1 ()\n"), describe(readMetadata(directory.path() / L"d.dll"), 3));
+	}
+
+	/// <summary>インタフェースと、その実装、オーバーライドを記録すること。</summary>
+	TEST_METHOD(Interfaces)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"a.y", "package p;\n"
+			"public interface J { }\n"
+			"public interface I: J, K { method m($t: C, n: const int32): J; publicted prop x: int8; internal prop y: C { get; } protected prop z: int64 { get; set; } }\n"
+			"internal interface Only { }\n"
+			"public interface K { method k(); }\n"
+			"public class C: I {\n"
+			"	public prop head: int8 = 1i8;\n"
+			"	public method m($t: C, n: const int32): J { this }\n"
+			"	public method k() { }\n"
+			"	publicted prop x: int8 = 2i8;\n"
+			"	internal prop y: C { get { this } }\n"
+			"	protected prop z: int64 = 3i64;\n"
+			"}\n"
+			"public class D: C, K, L { public override method k() { } publicted override prop x: int8 = 4i8; public prop last: int8 = 5i8; }\n"
+			"public interface L { }\n");
+		compile(L"--target=dll a.y", directory);
+		Assert::AreEqual(std::string("package p\n"
+			"interface 0 1 I:p.J,p.K\n"
+			"  prop x 2 int8 flags=24 set=2 at=0\n"
+			"  prop y 3 p.C flags=8 set=3 at=0\n"
+			"  prop z 4 int64 flags=24 set=4 at=0\n"
+			"  method 1 m($t:p.C,n:const int32):p.J\n"
+			"interface 0 1 J\n"
+			"interface 0 1 K\n"
+			"  method 1 k()\n"
+			"interface 0 1 L\n"
+			"interface 0 3 Only\n"
+			"class 0 1 C size=48 p.I@8 p.J@16 p.K@24\n"
+			"  prop head 1 int8 flags=0 set=1 at=32\n"
+			"  prop x 2 int8 flags=0 set=2 at=33\n"
+			"  prop y 3 p.C flags=8 set=3 at=0\n"
+			"  prop z 4 int64 flags=0 set=4 at=40\n"
+			"  new 1 ()\n"
+			"  method 1 m($t:p.C,n:const int32):p.J\n"
+			"  method 1 k()\n"
+			"class 0 1 D:p.C size=64 p.L@48\n"
+			"  prop x 2 int8 flags=32 set=2 at=56\n"
+			"  prop last 1 int8 flags=0 set=1 at=57\n"
+			"  new 1 ()\n"
+			"  override 1 k()\n"), describe(readMetadata(directory.path() / L"a.dll"), 3));
+
+		// 名前を書いていない、継承元のインタフェースも記録する
+		directory.write(L"b.y", "package b; using p; public class E: I2 { public method k() { } } public interface I2: K { }");
+		compile(L"--target=dll -r a.dll b.y", directory);
+		Assert::AreEqual(std::string("package b\nexternal a.dll p K\ninterface 0 1 I2:p.K\nclass 0 1 E size=24 b.I2@8 p.K@16\n  new 1 ()\n  method 1 k()\n"),
+			describe(readMetadata(directory.path() / L"b.dll"), 3));
 	}
 
 	/// <summary>エイリアスは、オプションを適用した後の実際の型で記録すること。</summary>

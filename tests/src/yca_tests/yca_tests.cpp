@@ -118,7 +118,7 @@ struct PropertyItem {
 	uint8_t visibility;
 	/// <summary>型。</summary>
 	std::string type;
-	/// <summary>1 は所有者、2 は static、4 は readonly、8 はアクセサ、16 は set がある。</summary>
+	/// <summary>1 は所有者、2 は static、4 は readonly、8 はアクセサ、16 は set がある、32 は override。</summary>
 	uint8_t flags;
 	/// <summary>set の可視性の番号。</summary>
 	uint8_t setterVisibility;
@@ -140,7 +140,7 @@ struct MethodItem {
 	std::string name;
 	/// <summary>可視性の番号。</summary>
 	uint8_t visibility;
-	/// <summary>1 はクラスの関数。</summary>
+	/// <summary>1 はクラスの関数、2 は override。</summary>
 	uint8_t flags;
 	/// <summary>引数の型。所有者の場合は、先頭に「$」を付ける。</summary>
 	std::vector<std::string> parameters;
@@ -154,37 +154,65 @@ std::string withoutOwner(const std::string& type)
 	return type.starts_with('$') ? type.substr(1) : type;
 }
 
-/// <summary>クラスのレコードを作る。インタフェースは無い。</summary>
-/// <param name="base">継承元の型。無い場合は空。</param>
-std::string classRecord(uint32_t package, uint8_t visibility, std::string_view name, uint32_t size, const std::vector<PropertyItem>& properties,
-	const std::vector<ConstructorItem>& constructors, const std::vector<MethodItem>& methods, std::string_view base = {})
+/// <summary>クラスまたはインタフェースのレコードの、引数の列を作る。</summary>
+std::string parameterItems(const std::vector<std::string>& types)
 {
-	const auto parametersOf = [](const std::vector<std::string>& types) {
-		std::string result;
-		for (size_t i = 0; i < types.size(); ++i) {
-			result += metadataText("a" + std::to_string(i)) + little(static_cast<uint8_t>(types[i].starts_with('$') ? 2 : 0)) + metadataText(withoutOwner(types[i]));
-		}
-		return result;
-	};
+	std::string result;
+	for (size_t i = 0; i < types.size(); ++i) {
+		result += metadataText("a" + std::to_string(i)) + little(static_cast<uint8_t>(types[i].starts_with('$') ? 2 : 0)) + metadataText(withoutOwner(types[i]));
+	}
+	return result;
+}
+
+/// <summary>クラスまたはインタフェースのレコードの、プロパティの列を作る。</summary>
+std::string propertyItems(const std::vector<PropertyItem>& properties)
+{
+	std::string result = little(static_cast<uint32_t>(properties.size()));
+	for (const PropertyItem& item : properties) {
+		result += metadataText(item.name) + little(item.visibility) + metadataText(item.type) + little(item.flags) + little(item.setterVisibility) + little(item.offset);
+	}
+	return result;
+}
+
+/// <summary>クラスまたはインタフェースのレコードの、メソッドの列を作る。</summary>
+std::string methodItems(const std::vector<MethodItem>& methods)
+{
+	std::string result = little(static_cast<uint32_t>(methods.size()));
+	for (const MethodItem& item : methods) {
+		result += metadataText(item.name) + little(item.visibility) + little(item.flags)
+			+ little(static_cast<uint8_t>(item.returnType.empty() ? 0 : item.returnType.starts_with('$') ? 2 : 1)) + little(static_cast<uint16_t>(item.parameters.size()));
+		if (!item.returnType.empty()) result += metadataText(withoutOwner(item.returnType));
+		result += parameterItems(item.parameters);
+	}
+	return result;
+}
+
+/// <summary>クラスのレコードを作る。</summary>
+/// <param name="base">継承元の型。無い場合は空。</param>
+/// <param name="interfaces">新しく実装するインタフェースの型と、表へのポインタの位置。</param>
+std::string classRecord(uint32_t package, uint8_t visibility, std::string_view name, uint32_t size, const std::vector<PropertyItem>& properties,
+	const std::vector<ConstructorItem>& constructors, const std::vector<MethodItem>& methods, std::string_view base = {},
+	const std::vector<std::pair<std::string, uint32_t>>& interfaces = {})
+{
 	std::string payload = little(package) + metadataText(name) + little(visibility) + little(static_cast<uint8_t>(base.empty() ? 0 : 1));
 	if (!base.empty()) payload += metadataText(base);
-	payload += little(size) + little(uint32_t{ 0 });
-	payload += little(static_cast<uint32_t>(properties.size()));
-	for (const PropertyItem& item : properties) {
-		payload += metadataText(item.name) + little(item.visibility) + metadataText(item.type) + little(item.flags) + little(item.setterVisibility) + little(item.offset);
-	}
-	payload += little(static_cast<uint32_t>(constructors.size()));
+	payload += little(size) + little(static_cast<uint32_t>(interfaces.size()));
+	for (const auto& [type, offset] : interfaces) payload += metadataText(type) + little(offset);
+	payload += propertyItems(properties) + little(static_cast<uint32_t>(constructors.size()));
 	for (const ConstructorItem& item : constructors) {
-		payload += little(item.visibility) + little(static_cast<uint16_t>(item.parameters.size())) + parametersOf(item.parameters);
+		payload += little(item.visibility) + little(static_cast<uint16_t>(item.parameters.size())) + parameterItems(item.parameters);
 	}
-	payload += little(static_cast<uint32_t>(methods.size()));
-	for (const MethodItem& item : methods) {
-		payload += metadataText(item.name) + little(item.visibility) + little(item.flags)
-			+ little(static_cast<uint8_t>(item.returnType.empty() ? 0 : item.returnType.starts_with('$') ? 2 : 1)) + little(static_cast<uint16_t>(item.parameters.size()));
-		if (!item.returnType.empty()) payload += metadataText(withoutOwner(item.returnType));
-		payload += parametersOf(item.parameters);
-	}
-	return metadataRecord(6, payload);
+	return metadataRecord(6, payload + methodItems(methods));
+}
+
+/// <summary>インタフェースのレコードを作る。</summary>
+/// <param name="bases">継承元の型。</param>
+std::string interfaceRecord(uint32_t package, uint8_t visibility, std::string_view name, const std::vector<std::string>& bases,
+	const std::vector<PropertyItem>& properties, const std::vector<MethodItem>& methods)
+{
+	std::string payload = little(package) + metadataText(name) + little(visibility) + little(static_cast<uint32_t>(bases.size()));
+	for (const std::string& base : bases) payload += metadataText(base);
+	return metadataRecord(7, payload + propertyItems(properties) + methodItems(methods));
 }
 
 /// <summary>レコードにヘッダーを付けて、メタデータを作る。</summary>
@@ -783,7 +811,7 @@ public:
 	/// <summary>まだ対応していない構文は、1 件だけ報告して後ろの解析を続けること。</summary>
 	TEST_METHOD(UnsupportedSyntax)
 	{
-		assertSource("0:20002(1,19) 0:2000c(1,60)", "package p; public interface C { method x(): int32; { } }   func f() {}");
+		assertSource("0:20002(1,19) 0:2000c(1,60)", "package p; public abstract class C { method x(): int32; }  func f() {}");
 		assertBody("0:20002(2,1) 0:20005(3,5)", "switch (a) { case 1: b; }\na = ;");
 		assertBody("0:20002(2,1)", "try { a; } catch (e) { b; } finally { }");
 		assertBody("0:20002(2,5)", "a = null;");
@@ -1770,8 +1798,9 @@ public:
 		check("20002@3", "public prop x: int32 = if (true) { return; } else 1;");
 		check("", "public static readonly prop x: int32 = 1; public readonly static prop y: int32 = 2;");
 		check("20001@2 20001@4", "public class D { }\npublic var x: int32 = 0;");
-		// 段階 2 では対応していないもの
-		assertCodes("20002@2 20002@3", "package p;\npublic interface I { }\npublic class D { public override method f() { } }");
+		// override は、static と readonly の付かないメソッドとプロパティだけ
+		check("20002@3 20002@4 20002@5 20002@6", "public override func f() { }\npublic override static prop s: int8 = 0i8;\npublic readonly override prop r: int8 { get { 1i8 } }\npublic override C() { }");
+		check("20002@3", "public abstract method f() { }");
 		// 基底クラスのコンストラクタの呼び出し
 		constexpr const char* derived = "package p; public class B { public B(x: int32) { } } public class D: B { public D()\n";
 		const auto checkBase = [&](std::string_view expected, const std::string& initializer) { assertCodes(expected, derived + initializer + " { }\n}"); };
@@ -2303,7 +2332,7 @@ public:
 		check(yca::Status::InvalidMetadata, properties({ { "a", 1, "p.S", 0, 1, 8 }, { "b", 1, "p.S", 0, 1, 8 } }));
 		check(yca::Status::InvalidMetadata, properties({ { "a", 1, "int32", 2, 1, 8 } })); // 静的プロパティの位置は 0
 		// 修飾、型、名前
-		for (const uint8_t flags : { 1, 16, 20, 28, 32, 255 }) check(yca::Status::InvalidMetadata, properties({ { "a", 1, "int32", flags, 1, static_cast<uint32_t>(flags & 10 ? 0 : 8) } }));
+		for (const uint8_t flags : { 1, 16, 20, 28, 64, 255 }) check(yca::Status::InvalidMetadata, properties({ { "a", 1, "int32", flags, 1, static_cast<uint32_t>(flags & 10 ? 0 : 8) } }));
 		check(yca::Status::InvalidMetadata, properties({ { "a", 1, "p.D", 0, 1, 8 } })); // 所有者ではない
 		for (const uint8_t flags : { 3, 5, 9 }) check(yca::Status::InvalidMetadata, properties({ { "a", 1, "p.D", flags, 1, static_cast<uint32_t>(flags & 10 ? 0 : 8) } }));
 		check(yca::Status::InvalidMetadata, properties({ { "a", 1, "int8", 0, 1, 8 }, { "a", 1, "int8", 0, 1, 9 } }));
@@ -2320,7 +2349,7 @@ public:
 		check(yca::Status::InvalidMetadata, methods({}, {}));
 		check(yca::Status::InvalidMetadata, methods({ { 1, { "p.C" } }, { 8, { "$p.C" } } }, {}));
 		check(yca::Status::InvalidMetadata, methods(constructors, { { "x", 1, 0, {}, "" } }));
-		check(yca::Status::InvalidMetadata, methods(constructors, { { "m", 1, 2, {}, "" } }));
+		check(yca::Status::InvalidMetadata, methods(constructors, { { "m", 1, 4, {}, "" } }));
 		check(yca::Status::InvalidMetadata, methods(constructors, { { "m", 1, 0, { "$int32" }, "" } }));
 		check(yca::Status::InvalidMetadata, methods(constructors, { { "m", 1, 0, {}, "$int32" } }));
 		// 構造体のフィールドと、名前の重複
@@ -2342,10 +2371,316 @@ public:
 		check(yca::Status::InvalidMetadata, derived("p.B", 32, { { "x", 1, "int8", 0, 1, 24 } }));
 		for (const char* name : { "p.S", "p.C", "p.Z", "int32" }) check(yca::Status::InvalidMetadata, derived(name, 32));
 		check(yca::Status::InvalidMetadata, metadataOf({ package, classRecord(0, 1, "C", 8, {}, constructors, {}, "p.D"), classRecord(0, 1, "D", 8, {}, constructors, {}, "p.C") }, 3));
-		// インタフェースは、対応していないものとして扱う
-		std::string base = classRecord(0, 1, "C", 8, {}, constructors, {});
-		base[8 + 4 + 5 + 1 + 1 + 4] = 1;
-		check(yca::Status::UnsupportedMetadata, metadataOf({ package, base }, 3));
+	}
+
+	/// <summary>インタフェースの宣言の構文。</summary>
+	TEST_METHOD(InterfaceSyntax)
+	{
+		const auto check = [](std::string_view expected, std::string_view members) {
+			assertCodes(expected, "package p; public class M { }\npublic interface I {\n" + std::string(members) + "\n}\npublic func after(i: I) { }");
+		};
+		check("", "");
+		check("", "method f(); publicted method g($m: M, n: const int32): M; prop a: M; internal prop b: int8 { get; } protected prop c: int8 { get; set; } public method h();");
+		check("2001a@3 2001a@4 2001a@5", "private method f();\nowner prop a: int8;\npublic prop b: int8 { get; intected set; }");
+		// 本体、$、初期値、関数、コンストラクタは書けない
+		check("20002@3 20003@4 20003@6 20002@7", "method f() { }\nmethod $g(): M;\nmethod ok();\nprop $a: M;\nprop b: int8 = 1i8;");
+		check("20002@3 20002@4 20002@5", "func f();\nI();\nstatic prop s: int8;");
+		check("20002@3 20002@4", "prop a: int8 { set; }\nprop b: int8 { get { } }");
+		check("20001@3", "method f()\n");
+		// 後ろのメンバーの解析を続ける
+		assertCodes("20002@2 20002@4", "package p; public interface I {\nmethod f() { }\nmethod g();\nfunc h(); } public func t(i: I) { i.g(); }");
+	}
+
+	/// <summary>インタフェースの宣言の検査。</summary>
+	TEST_METHOD(InterfaceDeclarations)
+	{
+		const std::string types = "package p; public struct S { x: int8; } public class A { } internal class H { } internal interface N { } public interface J { }\n";
+		assertCodes("", types + "public interface I: J, L { method f(a: A, j: J): S; internal method h(h: H): N; } public interface L: J { } internal interface M: N { }");
+		// 継承元
+		assertCodes("30006@2 30006@3 30006@4 3005b@5", types + "public interface I1: A { }\npublic interface I2: J, S { }\npublic interface I3: Unknown { }\npublic interface I4: J, N { }");
+		assertCodes("30056@1", "package p; public interface I: I { method f(); } public func f(i: I) { i.f(); }");
+		assertCodes("30056@3 30056@5", "package p;\npublic interface I1: I2 { }\npublic interface I2: I1 { }\npublic interface I3: I1 { }\npublic interface I4: I3, I4 { }");
+		assertCodes("30006@2 3004e@3 3005b@4", types + "public class C1: S, J { }\npublic class C2: J, A { }\npublic class C3: A, J, N { }");
+		// メンバー
+		assertCodes("30031@3 30032@4 3005b@5 3005b@6 30060@7", types + "public interface I { method f();\nprop f: int8;\nprop value: int8;\nmethod g(h: H);\npublicted prop h: N;\nmethod i($n: int32); }");
+		assertCodes("30033@2", "package p; public interface I { internal prop a: int8 { get;\npublic set; } }");
+		// インタフェースを使えない箇所
+		assertCodes("3005a@2 30063@3 3000c@4 30064@5 30054@6 30034@7 30036@7", "package p; public interface I { } public class C: I { } public func f(i: I, c: C) {\ni == c;\nsizeof(I);\n"
+			"const $n: I = new(); }\nimport \"a.dll\" { public func e(i: I); }\npublic struct S { i: I; }\npublic class D { public prop i: I; }");
+	}
+
+	/// <summary>インタフェースの実装の検査。</summary>
+	TEST_METHOD(Implementations)
+	{
+		const std::string declarations = "package p; public class T { } public interface I {\n"
+			"method m(a: int32, $t: T): T; internal method n(); prop x: int32; prop r: int32 { get; } prop s: int32 { get; internal set; } prop t: T { get; } }\n";
+		// 1 つずつ置き換えて、誤りを確認する
+		const std::vector<std::string> members = { "public method m(b: const int32, $u: T): T { t }", "internal method n() { }", "public prop x: int32 = 0;", "public readonly prop r: int32;",
+			"public prop s: int32 { get { 1 } internal set { } }", "public prop $t: T = new();" };
+		const auto check = [&](const std::string& expected, size_t index, const std::string& member) {
+			std::string source = declarations + "public class C: I { public C() { }\n";
+			for (size_t i = 0; i < members.size(); ++i) {
+				if (i == 3 && index != 3) source += "public prop r: int32 = 0; ";
+				else source += (i == index ? member : members[i]) + " ";
+			}
+			assertCodes(expected, source + "}");
+		};
+		check("", 0, members[0]);
+		check("30044@3", 0, "");
+		check("30044@4", 0, "public method m(b: int32, u: T): T { u }");
+		check("30044@4", 0, "public method m(b: int64, $u: T): T { this.t }");
+		check("30044@4", 0, "public method m(b: int32): T { t }");
+		check("30044@4", 0, "public method m(b: int32, $u: T) { }");
+		check("30044@4", 0, "public method $m(b: int32, $u: T): T { $u }");
+		check("30044@4", 0, "public func m(b: int32, $u: T): T { loop { } }");
+		check("30044@4", 0, "public prop m: int32 = 0;");
+		check("30048@4", 0, "publicted method m(b: int32, $u: T): T { t }");
+		check("30048@4", 1, "public method n() { }");
+		check("3004f@3", 2, "");
+		check("3004f@4", 2, "public prop x: int64 = 0i64;");
+		check("3004f@4", 2, "internal prop x: int32 = 0;");
+		check("3004f@4", 2, "public static prop x: int32 = 0;");
+		check("3004f@4", 2, "public method x(): int32 { 0 }");
+		check("3004f@4", 2, "public prop x: int32 { get { 0 } }");
+		check("30050@4", 2, "public prop x: int32 { get { 0 } private set { } }");
+		check("", 3, "public prop r: int32 { get { 0 } }");
+		check("", 3, "public prop r: int32 { get { 0 } private set { } }");
+		check("", 4, "public prop s: int32 { internal set { } get { 0 } }");
+		check("30050@4", 4, "public prop s: int32 = 0;");
+		check("", 5, "public prop t: T { get { x; loop { } } }");
+		// 誤りのある型は、重ねて報告しない
+		check("30006@4", 0, "public method m(b: int32, $u: Unknown): T { this.t }");
+		assertCodes("30006@2", "package p; public interface I { method m(); }\npublic class C: Unknown, I { }");
+		assertCodes("20016@2", "package p; public interface I { method m(); } public class C: I {\nmethod m() { } }");
+		// 複数のインタフェースの同じ名前のメンバーは、1 つの実装で兼ねる
+		const std::string interfaces = "package p; public interface A { method f(); prop x: int8 { get; } } public interface B: A { method f(); prop x: int8; } public interface D { method f(n: int8); }\n";
+		assertCodes("", interfaces + "public class C: A, B { public method f() { } public prop x: int8 = 0i8; }");
+		assertCodes("30044@2 30044@3", interfaces + "public class C1: B { public prop x: int8 = 0i8; }\npublic class C2: D { public method f() { } }");
+		assertCodes("30044@3", interfaces + "public class C: A, D { public prop x: int8 = 0i8;\npublic method f() { } }");
+		// 基底クラスから継承したメンバーによる実装
+		const std::string inherited = "package p; public interface I { method f(); prop x: int8; }\n";
+		assertCodes("", inherited + "public class A { public method f() { } public prop x: int8 = 0i8; } public class B: A, I { } public class C: B, I { }");
+		assertCodes("3004f@3", inherited + "public class A { public method f() { } public readonly prop x: int8; public A() { x = 1i8; } }\npublic class B: A, I { }");
+		assertCodes("30044@3", inherited + "public class A { private method f() { } public prop x: int8 = 0i8; }\npublic class B: A, I { }");
+	}
+
+	/// <summary>オーバーライドの検査。</summary>
+	TEST_METHOD(Overrides)
+	{
+		const std::string declarations = "package p; public class T { } public interface I { method f(n: int32): int32; prop x: int32 { get; } prop y: T { get; } }\n"
+			"public class A: I { public method f(n: int32): int32 { n } public prop x: int32 = 0; public prop $y: T = new(); public method plain() { } public prop own: int8 = 0i8; } public class B: A {\n";
+		const auto check = [&](std::string_view expected, const std::string& members) { assertCodes(expected, declarations + members + " }"); };
+		check("", "public override method f(m: int32): int32 { m } public override prop x: int32 { get { 1 } set { } } public override prop $y: T = new();");
+		check("30066@3 30066@4", "public method f(n: int32): int32 { n }\npublic prop x: int32 = 0;");
+		check("30066@3 30066@4", "public override method g() { }\npublic override prop z: int32 = 0;");
+		check("3004d@3 3004d@4", "public override method plain() { }\npublic override prop own: int8 = 0i8;");
+		check("30051@3", "public method plain() { }");
+		check("30044@3", "public override method f(n: int64): int32 { 0 }");
+		check("30048@3", "internal override method f(n: int32): int32 { 0 }");
+		check("3004f@3 3004f@4", "public override prop x: int32 { get { 1 } }\npublic override prop y: T { get { loop { } } }");
+		check("30050@3", "public override prop x: int32 { get { 1 } private set { } }");
+		check("30066@3", "public prop z: int32 = 0; } public class C { public override method f() { }");
+		// 何段離れていても、置き換えたものをさらに置き換えられる
+		check("", "public prop z: int32 = 0; } public class C: B { public override method f(n: int32): int32 { 1 } } public class D: C, I { public override method f(n: int32): int32 { 2 }");
+		// set を加えて置き換えたプロパティは、その派生クラスでも set が必要
+		assertCodes("3004f@3", "package p; public interface I { prop x: int32 { get; } } public class A: I { public prop x: int32 { get { 1 } } }\n"
+			"public class B: A { public override prop x: int32 { get { 1 } set { } } }\npublic class C: B { public override prop x: int32 { get { 1 } } }");
+		// 継承したメンバーで実装したものは、インタフェースの実装として宣言されていないので、置き換えられない
+		assertCodes("3004d@3", "package p; public interface I { method f(); } public class A { public method f() { } }\npublic class B: A, I { } public class C: B {\npublic override method f() { } }");
+		// 継承元に誤りがある場合は、重ねて報告しない
+		assertCodes("30006@2", "package p;\npublic class A: Unknown { public override method f() { } }");
+	}
+
+	/// <summary>インタフェースへの変換、メンバーの参照、所有権。</summary>
+	TEST_METHOD(InterfaceUse)
+	{
+		const auto check = [](std::string_view expected, const std::string& body) {
+			assertCodes(expected, "package p; public class T { public prop v: int8 = 0i8; } public struct S { a: int8; } public interface J { method j(); prop item: T; }\n"
+				"public interface I: J { method i(): I; prop s: S; prop n: int32 { get; } internal method hidden(); protected method guarded(); prop closed: int8 { get; protected set; } }\n"
+				"public class A: I { public method j() { } public prop $item: T = new(); public method i(): I { this } public prop s: S = { a = 0i8 }; public prop n: int32 = 0; internal method hidden() { }"
+				" protected method guarded() { guarded(); } public prop closed: int8 { get { 1i8 } protected set { } } } public class B: A { } public interface Other { } public func pick(): bool { true }\n"
+				"public func take($i: J) { } public func borrow(i: J) { } public func $make(): I { const $a: A = new(); $a }\n"
+				"public func f(i: I, j: J, a: A, b: B, $x: A, $y: I, o: Other) {\n" + body + "\n}");
+		};
+		check("", "var v: J = a; v = i; v = b; borrow(a); borrow(i); take($x); take($y); const $m: J = $make(); cast<J>(i).j(); cast<I>(b).i().i().j(); i.item.v = 1i8; i.s = { a = 1i8 }; const c = i.s.a; i.hidden();");
+		check("40001@6 40001@7", "const v: J = if (pick()) a else i;\nconst w = if (pick()) i else j;");
+		check("3000c@6 3000d@7 30028@8 30028@9 30028@10", "var v: I = j;\nborrow(o);\ncast<A>(i);\ncast<I>(j);\ncast<Other>(a);");
+		check("3005a@6 3005a@7 3001a@8", "i == i;\na == j;\ni == o;");
+		// 所有権
+		check("30041@6 30042@7 3003e@8 3003d@9 3003b@10 30040@11", "const $m: J = x;\ntake(y);\ntake(i);\nconst n: J = make();\nborrow($make());\ntake($x); x.j();");
+		check("3003b@6", "$make();");
+		check("3003e@6 3003e@7 3003e@8", "i.item = new();\nj.item = i.item;\nconst $z: J = $i;");
+		check("", "a.item = new(); b.item = $a2(); } public func $a2(): T { new() } public func g() {");
+		// メンバー
+		check("30007@6 30007@7 30049@8 30009@9 30009@10 30015@11", "j.i();\ni.zzz;\ni.n = 1;\ni.guarded();\ni.closed = 1i8;\ni.s.a = 1i8;");
+		// 値を保持するプロパティでも、インタフェースを実装している場合は、構造体のフィールドだけを変更できない
+		check("30015@6 30015@7", "a.s.a = 1i8;\nb.s.a += 1i8;");
+		assertCodes("30015@3 30015@3", "package p; public struct S { a: int8; } public interface I { prop s: S; }\n"
+			"public class A: I { public prop s: S = { a = 0i8 }; public prop own: S = { a = 0i8 }; public A() { s.a = 1i8; this.s.a = 1i8; own.a = 1i8; } public ~A() { s.a = 2i8; }\n"
+			"public method m() { s.a = 1i8; this.s.a = 1i8; own.a = 1i8; } }");
+		// 値として書けない名前と、クラス名のような使い方
+		check("30007@6 30007@7", "I;\nI.i();");
+	}
+
+	/// <summary>インタフェースのノードとトークン。</summary>
+	TEST_METHOD(InterfaceNodes)
+	{
+		const Analysis analysis({ "package p; public interface J { } public interface I: J { method m(n: int8): J; prop x: int8; internal prop y: int8 { get; } } "
+			"public class C: I { public method m(n: int8): J { this } public prop x: int8 = 0i8; internal prop y: int8 = 0i8; } public class D: C { public override prop x: int8 = 0i8; public override method m(n: int8): J { this } } "
+			"public func f(c: C): I { c }" });
+		Assert::AreEqual(std::string(), analysis.errors());
+		const yca::INode* root = nullptr;
+		assertStatus(yca::Status::Ok, analysis.result().getRoot(0, &root));
+		const yca::INode* const base = root->getChild(1);
+		const yca::INode* const node = root->getChild(2);
+		const yca::INode* const owner = root->getChild(3);
+		Assert::IsTrue(node->getKind() == yca::NodeKind::Interface && textOf(node) == "I" && node->getAccess() == yca::Access::Public && !base->getChild(0));
+		Assert::IsTrue(node->getChild(0)->getKind() == yca::NodeKind::BaseList && node->getChild(0)->getChild(0)->getTypeDeclaration() == base);
+		const yca::INode* const method = node->getChild(1);
+		Assert::IsTrue(method->getKind() == yca::NodeKind::InterfaceMethod && method->getAccess() == yca::Access::Public && method->getChildCount() == 2
+			&& method->getChild(1)->getType() == yca::ValueType::Interface && method->getChild(1)->getTypeDeclaration() == base);
+		const yca::INode* const property = node->getChild(2);
+		Assert::IsTrue(property->getKind() == yca::NodeKind::InterfaceProperty && property->getChildCount() == 4 && property->getChild(3)->getKind() == yca::NodeKind::Setter
+			&& property->getChild(3)->getAccess() == yca::Access::Public && !property->getChild(3)->getChild(1));
+		Assert::AreEqual(static_cast<uint32_t>(yca::NodeFlagAccessor), property->getFlags());
+		Assert::IsTrue(node->getChild(3)->getAccess() == yca::Access::Internal && !node->getChild(3)->getChild(3));
+		Assert::IsTrue(owner->getChild(0)->getChild(0)->getType() == yca::ValueType::Interface && owner->getChild(0)->getChild(0)->getTypeDeclaration() == node);
+		Assert::AreEqual(static_cast<uint32_t>(yca::NodeFlagOverride), root->getChild(4)->getChild(1)->getFlags());
+		Assert::AreEqual(static_cast<uint32_t>(yca::NodeFlagOverride), root->getChild(4)->getChild(2)->getFlags());
+		const yca::INode* const value = root->getChild(5)->getChild(2)->getChild(0);
+		Assert::IsTrue(value->getTypeDeclaration() == owner && value->getConvertedType() == yca::ValueType::Interface && value->getConvertedTypeDeclaration() == node);
+		const auto kindAt = [&](std::string_view text, size_t occurrence) { return static_cast<uint32_t>(analysis.token(text, occurrence).kind); };
+		for (size_t i = 0; i < 3; ++i) Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::Interface), kindAt(i == 0 ? "J" : "I", i));
+		Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::Method), kindAt("m", 0));
+		Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::Property), kindAt("x", 0));
+		Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::Keyword), kindAt("get", 0));
+	}
+
+	/// <summary>参照する DLL のインタフェースと実装、別々に作り直した DLL の組み合わせ。</summary>
+	TEST_METHOD(InterfaceReferences)
+	{
+		const std::vector<ConstructorItem> constructors = { { 1, {} } };
+		const PropertyItem required = { "x", 1, "int32", 24, 1, 0 };
+		const PropertyItem stored = { "x", 1, "int32", 0, 1, 24 };
+		const std::string standard = metadataOf({ packageRecord("a"), interfaceRecord(0, 1, "J", {}, {}, { { "j", 1, 0, { "int32" }, "" } }),
+			interfaceRecord(0, 1, "I", { "a.J" }, { required }, { { "f", 1, 0, {}, "" }, { "secret", 3, 0, {}, "" } }) }, 3);
+		const auto implementation = [&](const std::vector<PropertyItem>& properties, const std::vector<MethodItem>& methods, const std::vector<std::pair<std::string, uint32_t>>& interfaces = { { "a.I", 8 }, { "a.J", 16 } }) {
+			return metadataOf({ packageRecord("b"), externalRecord("0.dll", "a", "I"), externalRecord("0.dll", "a", "J"),
+				classRecord(0, 1, "B", 32, properties, constructors, methods, "", interfaces), functionRecord(0, 1, "own", {}, "") }, 3);
+		};
+		const std::vector<MethodItem> methods = { { "j", 1, 0, { "int32" }, "" }, { "f", 1, 0, {}, "" }, { "secret", 3, 0, {}, "" } };
+		const std::string library = implementation({ stored }, methods);
+		const std::string source = "package p; using a; using b; public class C: B { public override method f() { } public override prop x: int32 { get { 1 } set { } } }\n"
+			"public class D: I { public method j(n: int32) { } public prop x: int32 = 0; public method f() { } internal method secret() { } }\n"
+			"public func f(b: B, c: C): J { const i: I = b; i.x += 1; i.f(); i.j(1); b.f(); c }\npublic func g(i: I) {\ni.secret(); }";
+		Assert::AreEqual(std::string("30009@5"), Analysis({ source }, {}, { standard, library }).codes());
+		// 別の単位の internal なメンバーとは、同じ名前を使える
+		Assert::AreEqual(std::string("30066@2"), Analysis({ "package p; using b; public class C: B {\npublic method f() { }\npublic prop secret: int8 = 0i8; }" }, {}, { standard, library }).codes());
+
+		const std::string user = "package p; using b; public func g() { own(); }\npublic func f(\nb: B) { }";
+		const auto isRejected = [&](const std::string& first, const std::string& second) {
+			Assert::AreEqual(std::string("3005c@3"), Analysis({ user }, {}, { first, second }).codes());
+		};
+		Assert::AreEqual(std::string(), Analysis({ user }, {}, { standard, library }).codes());
+		isRejected(metadataOf({ packageRecord("c") }, 3), library); // インタフェースのある DLL を参照していない
+		// 実装が無いか、合わなくなった場合
+		isRejected(standard, implementation({}, methods));
+		isRejected(standard, implementation({ { "x", 1, "int64", 0, 1, 24 } }, methods));
+		isRejected(standard, implementation({ { "x", 1, "int32", 8, 1, 0 } }, methods));
+		isRejected(standard, implementation({ stored }, { methods[0], methods[2] }));
+		isRejected(standard, implementation({ stored }, { methods[0], methods[1], { "secret", 1, 0, {}, "" } }));
+		isRejected(standard, implementation({ stored }, { { "j", 1, 0, { "int32" }, "int32" }, methods[1], methods[2] }));
+		isRejected(standard, implementation({ stored }, { { "j", 1, 1, { "int32" }, "" }, methods[1], methods[2] }));
+		// 継承元のインタフェースの場所が無いか、重複している場合
+		isRejected(standard, implementation({ stored }, methods, { { "a.I", 8 } }));
+		isRejected(standard, implementation({ stored }, methods, { { "a.I", 8 }, { "a.I", 16 } }));
+		// 置き換える実装が無い override
+		isRejected(standard, implementation({ stored }, { methods[0], methods[1], methods[2], { "z", 1, 2, {}, "" } }));
+		// インタフェースではなくなった場合と、循環している場合
+		isRejected(metadataOf({ packageRecord("a"), classRecord(0, 1, "I", 8, {}, constructors, {}), interfaceRecord(0, 1, "J", {}, {}, { { "j", 1, 0, { "int32" }, "" } }) }, 3), library);
+		isRejected(metadataOf({ packageRecord("a"), externalRecord("1.dll", "b", "B"), interfaceRecord(0, 1, "J", { "b.B" }, {}, {}), interfaceRecord(0, 1, "I", { "a.J" }, { required }, {}) }, 3), library);
+		const auto cyclic = [](std::string_view package, std::string_view name, std::string_view otherLibrary, std::string_view otherPackage, std::string_view other) {
+			return metadataOf({ packageRecord(package), externalRecord(otherLibrary, otherPackage, other), interfaceRecord(0, 1, name, { std::string(otherPackage) + "." + std::string(other) }, {}, {}) }, 3);
+		};
+		Assert::AreEqual(std::string("3005c@2"), Analysis({ "package p; using a; public func f(\ni: X) { }" }, {}, { cyclic("a", "X", "1.dll", "b", "Y"), cyclic("b", "Y", "0.dll", "a", "X") }).codes());
+		// メンバーの型のある DLL を参照していないインタフェース
+		Assert::AreEqual(std::string("3005c@2"), Analysis({ "package p; using a; public func f(\ni: X) { }" }, {},
+			{ metadataOf({ packageRecord("a"), externalRecord("z.dll", "z", "Z"), interfaceRecord(0, 1, "X", {}, {}, { { "m", 1, 0, { "z.Z" }, "" } }) }, 3) }).codes());
+	}
+
+	/// <summary>インタフェースの壊れたメタデータを拒否すること。</summary>
+	TEST_METHOD(InvalidInterfaceMetadata)
+	{
+		const yca::Options options;
+		yca::IAnalyzer* created = nullptr;
+		assertStatus(yca::Status::Ok, ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
+		const std::unique_ptr<yca::IAnalyzer, Releaser> analyzer(created);
+		const auto check = [&](yca::Status expected, const std::string& metadata) { assertStatus(expected, addReference(*analyzer, "a.dll", metadata)); };
+		const std::vector<ConstructorItem> constructors = { { 1, {} } };
+		const auto library = [&](const std::string& declaration) {
+			return metadataOf({ packageRecord("p"), externalRecord("b.dll", "q", "X"), interfaceRecord(0, 1, "J", {}, {}, {}), interfaceRecord(0, 3, "H", {}, {}, {}),
+				classRecord(0, 1, "A", 8, {}, constructors, {}), structRecord(0, 1, "S", "", { { "x", "int8" } }), declaration }, 3);
+		};
+		const auto interfaceOf = [&](const std::vector<std::string>& bases, const std::vector<PropertyItem>& properties = {}, const std::vector<MethodItem>& methods = {}, uint8_t visibility = 1) {
+			return library(interfaceRecord(0, visibility, "I", bases, properties, methods));
+		};
+		const auto classOf = [&](uint32_t size, const std::vector<std::pair<std::string, uint32_t>>& interfaces, const std::vector<PropertyItem>& properties = {}, std::string_view base = {}, uint8_t visibility = 1) {
+			return library(classRecord(0, visibility, "C", size, properties, constructors, {}, base, interfaces));
+		};
+
+		const std::string valid = metadataOf({ packageRecord("p"), externalRecord("b.dll", "q", "X"),
+			interfaceRecord(0, 1, "I", { "p.J", "q.X" }, { { "x", 1, "p.J", 24, 3, 0 }, { "y", 4, "int8", 8, 4, 0 } }, { { "m", 2, 0, { "$p.I", "int32" }, "p.I" } }),
+			interfaceRecord(0, 1, "J", {}, {}, {}),
+			classRecord(0, 1, "C", 40, { { "x", 1, "p.J", 1, 1, 24 }, { "y", 4, "int8", 40, 4, 0 }, { "z", 1, "int8", 32, 1, 32 } }, constructors, { { "m", 1, 2, {}, "" }, { "n", 1, 1, {}, "$p.I" } }, "", { { "p.J", 8 }, { "q.X", 16 } }) }, 3);
+		check(yca::Status::Ok, valid);
+		for (size_t length = 24; length < valid.size(); ++length) {
+			std::string cut = valid.substr(0, length);
+			cut.replace(12, 4, little(static_cast<uint32_t>(length)));
+			check(yca::Status::InvalidMetadata, cut);
+		}
+		// どのバイトが変わっていても、異常終了しないこと
+		for (size_t i = 0; i < valid.size(); ++i) {
+			for (const char mask : { '\xFF', '\x01', '\x02' }) {
+				std::string broken = valid;
+				broken[i] ^= mask;
+				addReference(*analyzer, "a.dll", broken);
+			}
+		}
+
+		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), interfaceRecord(0, 1, "I", {}, {}, {}) }, 2)); // バージョン 2 には無いレコード
+		// 継承元
+		check(yca::Status::Ok, interfaceOf({ "p.J", "q.X" }));
+		check(yca::Status::Ok, interfaceOf({ "p.H" }, {}, {}, 3));
+		for (const char* base : { "p.H", "p.A", "p.S", "p.I", "p.Z", "int32" }) check(yca::Status::InvalidMetadata, interfaceOf({ base }));
+		// プロパティは、アクセサと set だけ
+		check(yca::Status::Ok, interfaceOf({}, { { "x", 1, "int8", 8, 1, 0 } }));
+		for (const uint8_t flags : { 0, 1, 2, 9, 10, 12, 16, 40, 64 }) check(yca::Status::InvalidMetadata, interfaceOf({}, { { "x", 1, "int8", flags, 1, 0 } }));
+		check(yca::Status::InvalidMetadata, interfaceOf({}, { { "x", 1, "int8", 8, 1, 8 } }));
+		for (const uint8_t visibility : { 0, 5, 6, 7, 8, 9, 10 }) {
+			check(yca::Status::InvalidMetadata, interfaceOf({}, { { "x", visibility, "int8", 8, 1, 0 } }));
+			check(yca::Status::InvalidMetadata, interfaceOf({}, { { "x", 1, "int8", 24, visibility, 0 } }));
+			check(yca::Status::InvalidMetadata, interfaceOf({}, {}, { { "m", visibility, 0, {}, "" } }));
+		}
+		// メソッド
+		for (const uint8_t flags : { 1, 2, 4 }) check(yca::Status::InvalidMetadata, interfaceOf({}, {}, { { "m", 1, flags, {}, "" } }));
+		check(yca::Status::InvalidMetadata, interfaceOf({}, {}, { { "m", 1, 0, {}, "$p.A" } }));
+		check(yca::Status::InvalidMetadata, interfaceOf({}, { { "m", 1, "int8", 8, 1, 0 } }, { { "m", 1, 0, {}, "" } }));
+		check(yca::Status::InvalidMetadata, interfaceOf({}, {}, { { "m", 1, 0, { "p.H" }, "" } }));
+		check(yca::Status::Ok, interfaceOf({}, {}, { { "m", 3, 0, { "p.H" }, "" } }));
+		// クラスの表の位置
+		check(yca::Status::Ok, classOf(24, { { "p.J", 8 }, { "q.X", 16 } }));
+		check(yca::Status::Ok, classOf(24, { { "p.J", 8 } }, { { "x", 1, "int8", 0, 1, 16 } }, "p.A"));
+		check(yca::Status::Ok, classOf(16, { { "p.H", 8 } }, {}, "", 3));
+		check(yca::Status::InvalidMetadata, classOf(16, { { "p.H", 8 } }));
+		for (const uint32_t offset : { 0u, 4u, 12u, 24u, UINT32_MAX - 7 }) check(yca::Status::InvalidMetadata, classOf(24, { { "p.J", offset } }));
+		check(yca::Status::InvalidMetadata, classOf(24, { { "p.J", 8 }, { "q.X", 8 } }));
+		check(yca::Status::InvalidMetadata, classOf(24, { { "p.J", 8 } }, { { "x", 1, "int8", 0, 1, 8 } }));
+		check(yca::Status::InvalidMetadata, classOf(24, {}, {}, "p.J"));
+		for (const char* type : { "p.A", "p.S", "p.C", "int32" }) check(yca::Status::InvalidMetadata, classOf(24, { { type, 8 } }));
+		// override の付けられない組み合わせ
+		check(yca::Status::Ok, classOf(16, {}, { { "x", 1, "int8", 32, 1, 8 } }));
+		for (const uint8_t flags : { 34, 36, 64 }) check(yca::Status::InvalidMetadata, classOf(16, {}, { { "x", 1, "int8", flags, 1, static_cast<uint32_t>(flags == 34 ? 0 : 8) } }));
+		check(yca::Status::InvalidMetadata, library(classRecord(0, 1, "C", 8, {}, constructors, { { "m", 1, 3, {}, "" } })));
 	}
 };
 

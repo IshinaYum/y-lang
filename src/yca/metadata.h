@@ -22,7 +22,7 @@ struct ExternalType {
 	std::string package;
 	/// <summary>型の名前。</summary>
 	std::string name;
-	/// <summary>所有者を表す箇所で使われていて、クラスでなければならないかどうか。</summary>
+	/// <summary>所有者を表す箇所または継承元に使われていて、クラスまたはインタフェースでなければならないかどうか。</summary>
 	bool isOwner = false;
 };
 

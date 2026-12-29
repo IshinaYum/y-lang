@@ -174,7 +174,7 @@ enum class ValueType : uint32_t {
 	VariablePointer = 22, // addressof（変数）の結果
 	FunctionPointer = 23, // addressof（関数）の結果
 	Class = 24, // クラス。値はオブジェクトへのポインタ。宣言は INode::getTypeDeclaration
-	Interface = 25, // インタフェース（未対応）
+	Interface = 25, // インタフェース
 };
 
 /// <summary>
@@ -232,7 +232,7 @@ enum class NodeKind : uint32_t {
 	ReferenceStruct = 46, // 構造体名 [継承元の型?, Field...]
 	ReferenceEnum = 47, // 列挙名 [EnumMember...]
 	Class = 48, // クラス名 [BaseList?, メンバー...]。メンバーは Property・Constructor・Destructor・Method・ClassFunction
-	BaseList = 49, // [型...]。継承元のクラスは先頭
+	BaseList = 49, // [型...]。継承元のクラスは先頭。ReferenceClass では、インタフェースの型の getIntegerValue が、オブジェクトの先頭から表へのポインタまでの位置
 	Property = 50, // プロパティ名 [型, 初期値?, get の Block?, Setter?]。get がある場合は NodeFlagAccessor
 	Setter = 51, // [Parameter（value）, Block?]。参照する DLL の宣言には Block が無い
 	Constructor = 52, // クラス名 [ParameterList, BaseInitializer?, Block]
@@ -243,11 +243,11 @@ enum class NodeKind : uint32_t {
 	This = 57,
 	New = 58, // [引数...]。getDeclaration は、呼び出すコンストラクタ。クラスがコンストラクタを省略している場合は nullptr
 	Move = 59, // [式]。所有権を移す「$x」（Name または Member）と、所有権を受け取る「$f()」（Call）
-	Interface = 60, // 60〜62 はインタフェースのために予約（未対応）
-	InterfaceMethod = 61,
-	InterfaceProperty = 62,
+	Interface = 60, // インタフェース名 [BaseList?, InterfaceMethod・InterfaceProperty...]
+	InterfaceMethod = 61, // メソッド名 [ParameterList, 戻り値の型?]
+	InterfaceProperty = 62, // プロパティ名 [型, nullptr, nullptr, Setter?]。必ず NodeFlagAccessor
 	ReferenceClass = 63, // クラス名 [BaseList?, ReferenceProperty・ReferenceConstructor・ReferenceMethod...]。getIntegerValue は、オブジェクトのサイズ
-	ReferenceInterface = 64, // 予約（未対応）
+	ReferenceInterface = 64, // インタフェース名 [BaseList?, ReferenceProperty・ReferenceMethod...]
 	ReferenceProperty = 65, // プロパティ名 [型, nullptr, nullptr, Setter?]。getIntegerValue は、オブジェクトの先頭からの位置
 	ReferenceConstructor = 66, // クラス名 [ParameterList]
 	ReferenceMethod = 67, // メソッド名または関数名 [ParameterList, 戻り値の型?]。クラスの関数の場合は NodeFlagStatic
@@ -273,7 +273,7 @@ enum NodeFlag : uint32_t {
 	NodeFlagOwner = 1, // 名前に「$」が付いている
 	NodeFlagStatic = 2, // インスタンスに属さない（Property・Setter・ReferenceProperty・ReferenceMethod）
 	NodeFlagReadonly = 4,
-	NodeFlagOverride = 8, // 予約（未対応）
+	NodeFlagOverride = 8, // 基底クラスの、インタフェースの実装を置き換える
 	NodeFlagAccessor = 16, // 値を保持せず、get と set で読み書きするプロパティ
 };
 

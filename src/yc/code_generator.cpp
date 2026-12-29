@@ -2,6 +2,7 @@
 // LLVM のヘッダーと windows.h のマクロが衝突するので、pch.h を使わない
 #include "code_generator.h"
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <optional>
@@ -33,6 +34,7 @@ constexpr const char* stringEqualsName = "$yc.stringEquals";
 constexpr const char* allocateName = "$yc.allocate";
 constexpr const char* freeName = "$yc.free";
 constexpr const char* destroyName = "$yc.destroy";
+constexpr const char* destroyInterfaceName = "$yc.destroyInterface";
 
 // 文字列の値が指す位置より前にある、長さのバイト数
 constexpr uint64_t stringHeaderSize = 8;
@@ -94,14 +96,6 @@ const INode& withoutParentheses(const INode& node)
 	return *result;
 }
 
-/// <summary>値を保持しないプロパティを指す式の場合に、プロパティの宣言を返す。それ以外は nullptr。</summary>
-const INode* accessorOf(const INode& node)
-{
-	if (node.getKind() != NodeKind::Name && node.getKind() != NodeKind::Member) return nullptr;
-	const INode* const declaration = node.getDeclaration();
-	return hasFlag(*declaration, yca::NodeFlagAccessor) ? declaration : nullptr;
-}
-
 /// <summary>if を含む式かどうかを返す。if の中では return などによって、式の途中で抜けることがある。</summary>
 bool containsIf(const INode& node)
 {
@@ -141,6 +135,7 @@ Signature signatureOf(const INode& function)
 	};
 	switch (function.getKind()) {
 	case NodeKind::Property:
+	case NodeKind::InterfaceProperty:
 	case NodeKind::ReferenceProperty:
 		result.hasThis = !hasFlag(function, yca::NodeFlagStatic);
 		result.result = function.getChild(0);
@@ -158,6 +153,7 @@ Signature signatureOf(const INode& function)
 		addParameters();
 		break;
 	case NodeKind::Method:
+	case NodeKind::InterfaceMethod:
 	case NodeKind::ReferenceMethod:
 		result.hasThis = !hasFlag(function, yca::NodeFlagStatic);
 		[[fallthrough]];
@@ -167,6 +163,16 @@ Signature signatureOf(const INode& function)
 		break;
 	}
 	return result;
+}
+
+/// <summary>クラスまたはインタフェースのメンバーを使う関数の、引数と戻り値を返す。</summary>
+/// <param name="member">メソッドまたはプロパティ。</param>
+/// <param name="kind">関数の種類。</param>
+Signature signatureOf(const INode& member, MemberFunction kind)
+{
+	if (kind != MemberFunction::Setter) return signatureOf(member);
+	if (const INode* const setter = member.getChild(3)) return signatureOf(*setter);
+	return { true, { &member }, nullptr };
 }
 
 /// <summary>別の DLL にある関数かどうかを返す。</summary>
@@ -311,11 +317,17 @@ public:
 	/// <param name="function">関数を表す宣言（signatureOf を参照）。</param>
 	llvm::Function* functionOf(const INode& function) const
 	{
-		std::string name = program_.symbolOf(function);
+		return functionOf(program_.symbolOf(function), signatureOf(function));
+	}
+
+	/// <summary>名前から y-lang の関数を返す。まだ無い場合は宣言する。</summary>
+	/// <param name="name">シンボル名。</param>
+	/// <param name="signature">引数と戻り値。</param>
+	llvm::Function* functionOf(std::string name, const Signature& signature) const
+	{
 		// 組み込み関数と解釈されないように、LLVM の名前の変換を止める
 		if (name.starts_with("llvm.")) name.insert(0, 1, '\1');
 		if (llvm::Function* existing = module_.getFunction(name)) return existing;
-		const Signature signature = signatureOf(function);
 		llvm::Function* const result = createFunction(name, functionTypeOf(signature));
 		if (returnsIndirectly(signature)) result->addParamAttr(signature.hasThis ? 1 : 0, returnAreaAttribute(signature));
 		return result;
@@ -342,6 +354,12 @@ public:
 		return program_.declaredNameOf(declaration) + std::string(suffix);
 	}
 
+	/// <summary>クラスが使う、インタフェースの表の名前を返す。</summary>
+	std::string tableNameOf(const INode& declaration, const INode& target) const
+	{
+		return classSymbolOf(declaration, "$$table$") + program_.declaredNameOf(target);
+	}
+
 	/// <summary>値を保持する静的プロパティの変数を返す。まだ無い場合は宣言する。別の DLL にある場合は使わない。</summary>
 	llvm::GlobalVariable* staticPropertyOf(const INode& property) const
 	{
@@ -359,6 +377,12 @@ public:
 		} else if (options_.isWholeProgram) {
 			value.setLinkage(llvm::GlobalValue::InternalLinkage);
 		}
+	}
+
+	/// <summary>コンパイル単位全体の情報を返す。</summary>
+	const Program& program() const
+	{
+		return program_;
 	}
 
 	/// <summary>追加先のモジュールを返す。</summary>
@@ -481,6 +505,7 @@ public:
 	/// <param name="name">デバッグ情報に使う名前。</param>
 	void generateConstructor(const INode& node, const std::string& name)
 	{
+		isConstruction_ = true;
 		llvm::BasicBlock* const body = begin(node, name);
 		setLocation(node.getLocation());
 		if (const INode* const base = baseClassOf(*owner_)) {
@@ -510,6 +535,7 @@ public:
 	/// <param name="name">デバッグ情報に使う名前。</param>
 	void generateDrop(const INode* destructor, const std::string& name)
 	{
+		isConstruction_ = true;
 		llvm::BasicBlock* const body = begin(destructor ? *destructor : *owner_, name);
 		setLocation((destructor ? *destructor : *owner_).getLocation());
 		emitTypeStore();
@@ -527,11 +553,45 @@ public:
 		for (uint32_t i = owner_->getChildCount(); i > 1; --i) {
 			const INode& property = *owner_->getChild(i - 1);
 			if (!isStoredProperty(property) || !hasFlag(property, yca::NodeFlagOwner)) continue;
-			emitDestroy(load(fieldAddress(this_, module_.layouts().propertyOffset(*owner_, property)), property));
+			emitDestroy(load(fieldAddress(this_, module_.layouts().propertyOffset(*owner_, property)), property), property.getType() == ValueType::Interface);
 		}
 		if (const INode* const base = baseClassOf(*owner_)) emitBaseDrop(*base);
 		builder_.CreateRetVoid();
 		llvm::IRBuilder<>(entry_).CreateBr(body);
+	}
+
+	/// <summary>値を保持するプロパティを読み書きする関数の本体を生成する。表を通して使う。</summary>
+	/// <param name="property">プロパティ。基底クラスのものでもよい。</param>
+	/// <param name="isSetter">書き込む関数かどうか。</param>
+	void generatePropertyAccess(const INode& property, bool isSetter)
+	{
+		builder_.SetInsertPoint(entry_);
+		llvm::Value* const address = fieldAddress(function_->getArg(0), module_.layouts().propertyOffset(*owner_, property));
+		if (isSetter) {
+			llvm::Value* const previous = hasFlag(property, yca::NodeFlagOwner) ? load(address, property) : nullptr;
+			storeAbi(function_->getArg(1), address, property);
+			if (previous) emitDestroy(previous, property.getType() == ValueType::Interface);
+			builder_.CreateRetVoid();
+			return;
+		}
+		if (module_.returnsIndirectly(signature_)) returnArea_ = function_->getArg(1);
+		emitReturn(property.getType() == ValueType::Struct ? address : load(address, property));
+	}
+
+	/// <summary>同じ引数で別の関数を呼び出す関数の本体を生成する。</summary>
+	/// <param name="target">呼び出す関数を表す宣言（signatureOf を参照）。</param>
+	void generateForward(const INode& target)
+	{
+		builder_.SetInsertPoint(entry_);
+		std::vector<llvm::Value*> arguments;
+		for (llvm::Argument& argument : function_->args()) arguments.push_back(&argument);
+		llvm::CallInst* const call = builder_.CreateCall(function_->getFunctionType(), calleeOf(target), arguments);
+		if (module_.returnsIndirectly(signature_)) call->addParamAttr(signature_.hasThis ? 1 : 0, module_.returnAreaAttribute(signature_));
+		if (call->getType()->isVoidTy()) {
+			builder_.CreateRetVoid();
+		} else {
+			builder_.CreateRet(call);
+		}
 	}
 
 	/// <summary>静的プロパティの初期値を、実行せずに求める。</summary>
@@ -563,17 +623,19 @@ private:
 	struct Cleanup {
 		/// <summary>オブジェクトへのポインタを置いた領域。所有していない場合は 0 が入る。</summary>
 		llvm::AllocaInst* slot;
+		/// <summary>インタフェース型の値かどうか。</summary>
+		bool isInterface;
 		/// <summary>式の途中の値かどうか。評価されない場合に備えて、使わない間は 0 にしておく。</summary>
 		bool isTemporary;
 	};
 
 	/// <summary>値を読み書きする対象。</summary>
 	struct Place {
-		/// <summary>値を置いた領域。アクセサ付きプロパティの場合は nullptr。</summary>
+		/// <summary>値を置いた領域。関数を通して読み書きするプロパティの場合は nullptr。</summary>
 		llvm::Value* address = nullptr;
-		/// <summary>アクセサ付きプロパティ。それ以外は nullptr。</summary>
+		/// <summary>関数を通して読み書きするプロパティ。それ以外は nullptr。</summary>
 		const INode* property = nullptr;
-		/// <summary>アクセサに渡すオブジェクト。静的プロパティの場合は nullptr。</summary>
+		/// <summary>プロパティを持つオブジェクト（objectOf を参照）。静的プロパティの場合は nullptr。</summary>
 		llvm::Value* object = nullptr;
 	};
 
@@ -632,7 +694,7 @@ private:
 			const INode& parameter = *signature_.parameters[i];
 			llvm::AllocaInst* const slot = createVariable(parameter, firstNumber + i);
 			storeAbi(function_->getArg(firstArgument + i), slot, parameter);
-			if (hasFlag(parameter, yca::NodeFlagOwner)) cleanups_.push_back({ slot, false });
+			if (hasFlag(parameter, yca::NodeFlagOwner)) cleanups_.push_back({ slot, parameter.getType() == ValueType::Interface, false });
 		}
 		return body;
 	}
@@ -766,10 +828,74 @@ private:
 
 	// ---- オブジェクト ----
 
-	/// <summary>オブジェクトの先頭に、このクラスの型の情報を書く。</summary>
+	/// <summary>オブジェクトに、このクラスの型の情報と、すべてのインタフェースの表を書く。</summary>
 	void emitTypeStore()
 	{
 		builder_.CreateStore(module_.module().getNamedGlobal(module_.classSymbolOf(*owner_, "$$type")), this_);
+		for (const INode* current = owner_; current; current = baseClassOf(*current)) {
+			for (const INode* target : newInterfacesOf(*current)) {
+				llvm::Value* const address = fieldAddress(this_, module_.layouts().interfaceOffset(*owner_, *target));
+				builder_.CreateStore(module_.module().getNamedGlobal(module_.tableNameOf(*owner_, *target)), address);
+			}
+		}
+	}
+
+	/// <summary>値を保持するプロパティを、表を通さずに読み書きするかどうかを返す。</summary>
+	/// <param name="node">プロパティを指す Name または Member。</param>
+	/// <remarks>自分のクラスのコンストラクタとデストラクタの間は、派生クラスの部分が無いので、置き換えられることがない。</remarks>
+	bool isDirect(const INode& node) const
+	{
+		const bool isSelf = node.getKind() == NodeKind::Name || withoutParentheses(*node.getChild(0)).getKind() == NodeKind::This;
+		return isConstruction_ && isSelf && &module_.program().memberOwnerOf(*node.getDeclaration()) == owner_;
+	}
+
+	/// <summary>関数を通して読み書きするプロパティを指す式の場合に、プロパティの宣言を返す。それ以外は nullptr。</summary>
+	const INode* accessorOf(const INode& node) const
+	{
+		if (node.getKind() != NodeKind::Name && node.getKind() != NodeKind::Member) return nullptr;
+		const INode& declaration = *node.getDeclaration();
+		if (hasFlag(declaration, yca::NodeFlagAccessor)) return &declaration;
+		return isStoredProperty(declaration) && module_.program().isImplementation(declaration) && !isDirect(node) ? &declaration : nullptr;
+	}
+
+	/// <summary>表へのポインタから、インタフェースの表の項目を読む。</summary>
+	/// <param name="type">項目の型。64 ビットの整数またはポインタ。</param>
+	llvm::Value* loadTable(llvm::Value* table, uint32_t index, llvm::Type* type)
+	{
+		return builder_.CreateLoad(type, fieldAddress(table, uint64_t{ index } * 8));
+	}
+
+	/// <summary>オブジェクトへのポインタを、変換先のクラスまたはインタフェースの値にする。</summary>
+	/// <param name="value">変換する値。</param>
+	/// <param name="from">変換する前の型の宣言。</param>
+	/// <param name="to">変換した後の型の宣言。</param>
+	llvm::Value* convertObject(llvm::Value* value, const INode& from, const INode& to)
+	{
+		// 基底クラスのオブジェクトは先頭にあるので、クラスどうしの変換では値が変わらない
+		if (&from == &to || !isInterface(to)) return value;
+		if (!isInterface(from)) return fieldAddress(value, module_.layouts().interfaceOffset(from, to));
+		const std::vector<const INode*> bases = interfacesOf(from);
+		const auto index = static_cast<uint32_t>(std::find(bases.begin(), bases.end(), &to) - bases.begin());
+		llvm::Value* const table = builder_.CreateLoad(builder_.getPtrTy(), value);
+		return builder_.CreatePtrAdd(value, loadTable(table, 1 + index, builder_.getInt64Ty()));
+	}
+
+	/// <summary>クラスまたはインタフェースのメンバーを使う関数を呼び出す。</summary>
+	/// <param name="member">メソッドまたはプロパティ。</param>
+	/// <param name="kind">関数の種類。</param>
+	/// <param name="object">メンバーを持つオブジェクト（objectOf を参照）。無い場合は nullptr。</param>
+	/// <param name="values">this を除く引数。</param>
+	/// <param name="destination">構造体の戻り値を書き込む領域。戻り値が構造体でない場合は nullptr。</param>
+	/// <returns>戻り値。値を返さない場合と、構造体を返す場合は nullptr。</returns>
+	llvm::Value* emitMemberCall(const INode& member, MemberFunction kind, llvm::Value* object, const std::vector<llvm::Value*>& values, llvm::Value* destination)
+	{
+		const std::optional<Dispatch> dispatch = module_.program().dispatchOf(member);
+		if (!dispatch) return emitCallTo(kind == MemberFunction::Setter ? *member.getChild(3) : member, object, values, destination);
+		llvm::Value* const address = dispatch->owner ? fieldAddress(object, module_.layouts().interfaceOffset(*dispatch->owner, *dispatch->target)) : object;
+		llvm::Value* const table = builder_.CreateLoad(builder_.getPtrTy(), address);
+		llvm::Value* const callee = loadTable(table, dispatch->index + (kind == MemberFunction::Setter ? 1 : 0), builder_.getPtrTy());
+		llvm::Value* const self = dispatch->owner ? object : builder_.CreatePtrAdd(address, builder_.CreateNeg(loadTable(table, 0, builder_.getInt64Ty())));
+		return emitInvoke(signatureOf(member, kind), callee, self, values, destination);
 	}
 
 	/// <summary>this の基底クラスの部分を、基底クラスのコンストラクタで初期化する。</summary>
@@ -801,9 +927,10 @@ private:
 	}
 
 	/// <summary>オブジェクトを破棄する。ポインタが 0 の場合は何もしない。</summary>
-	void emitDestroy(llvm::Value* object)
+	/// <param name="isInterfaceValue">インタフェース型の値かどうか。</param>
+	void emitDestroy(llvm::Value* object, bool isInterfaceValue)
 	{
-		builder_.CreateCall(module_.pointerFunction(destroyName), { object });
+		builder_.CreateCall(module_.pointerFunction(isInterfaceValue ? destroyInterfaceName : destroyName), { object });
 	}
 
 	/// <summary>cleanups_ の、指定した番号以降のものを、後に加えた順に破棄する。cleanups_ は変えない。</summary>
@@ -811,7 +938,7 @@ private:
 	{
 		for (size_t i = cleanups_.size(); i > first; --i) {
 			const Cleanup& cleanup = cleanups_[i - 1];
-			emitDestroy(cleanup.isTemporary ? takeObject(cleanup.slot) : builder_.CreateLoad(builder_.getPtrTy(), cleanup.slot));
+			emitDestroy(cleanup.isTemporary ? takeObject(cleanup.slot) : builder_.CreateLoad(builder_.getPtrTy(), cleanup.slot), cleanup.isInterface);
 		}
 	}
 
@@ -832,14 +959,15 @@ private:
 	}
 
 	/// <summary>オブジェクトを、式全体の評価が終わるまで所有する領域に入れる。</summary>
-	llvm::AllocaInst* holdObject(llvm::Value* object)
+	/// <param name="isInterfaceValue">インタフェース型の値かどうか。</param>
+	llvm::AllocaInst* holdObject(llvm::Value* object, bool isInterfaceValue)
 	{
 		llvm::IRBuilder<> entry(entry_);
 		llvm::AllocaInst* const slot = entry.CreateAlloca(entry.getPtrTy());
 		// 評価されない場合や、途中で抜ける場合があるので、先に 0 にしておく
 		entry.CreateStore(llvm::ConstantPointerNull::get(entry.getPtrTy()), slot);
 		builder_.CreateStore(object, slot);
-		cleanups_.push_back({ slot, true });
+		cleanups_.push_back({ slot, isInterfaceValue, true });
 		return slot;
 	}
 
@@ -868,11 +996,14 @@ private:
 		endCleanups(first);
 	}
 
-	/// <summary>メンバーを持つオブジェクトを返す。</summary>
+	/// <summary>メンバーを持つオブジェクトを返す。インタフェースのメンバーの場合は、それを宣言したインタフェースの値を返す。</summary>
 	/// <param name="node">インスタンスのメンバーを指す Name または Member。</param>
 	llvm::Value* objectOf(const INode& node)
 	{
-		return node.getKind() == NodeKind::Name ? this_ : emitValue(*node.getChild(0));
+		if (node.getKind() == NodeKind::Name) return this_;
+		llvm::Value* const object = emitValue(*node.getChild(0));
+		const INode& type = *withoutParentheses(*node.getChild(0)).getTypeDeclaration();
+		return isInterface(type) ? convertObject(object, type, module_.program().memberOwnerOf(*node.getDeclaration())) : object;
 	}
 
 	/// <summary>値を保持するプロパティの領域を返す。</summary>
@@ -900,21 +1031,21 @@ private:
 	/// <summary>対象から値を読む。構造体ではないものに使う。</summary>
 	llvm::Value* readPlace(const Place& place, const INode& node)
 	{
-		return place.address ? load(place.address, node) : emitCallTo(*place.property, place.object, {}, nullptr);
+		return place.address ? load(place.address, node) : emitMemberCall(*place.property, MemberFunction::Getter, place.object, {}, nullptr);
 	}
 
 	/// <summary>対象に値を書く。所有者の場合は、元のオブジェクトを後で破棄する。</summary>
 	void writePlace(const Place& place, llvm::Value* value, const INode& node)
 	{
 		if (!place.address) {
-			emitCallTo(*place.property->getChild(3), place.object, { toAbi(value, node) }, nullptr);
+			emitMemberCall(*place.property, MemberFunction::Setter, place.object, { toAbi(value, node) }, nullptr);
 			return;
 		}
 		const INode& target = withoutParentheses(node);
-		const bool isOwner = node.getType() == ValueType::Class && hasFlag(*target.getDeclaration(), yca::NodeFlagOwner);
+		const bool isOwner = isObject(node.getType()) && hasFlag(*target.getDeclaration(), yca::NodeFlagOwner);
 		llvm::Value* const previous = isOwner ? builder_.CreateLoad(builder_.getPtrTy(), place.address) : nullptr;
 		store(value, place.address, node);
-		if (previous) emitDestroy(previous);
+		if (previous) emitDestroy(previous, node.getType() == ValueType::Interface);
 	}
 
 	/// <summary>new() を生成する。</summary>
@@ -1015,7 +1146,7 @@ private:
 		llvm::Value* const value = emitFullValue(initializer);
 		slot = createVariable(node, 0);
 		store(value, slot, node);
-		if (hasFlag(node, yca::NodeFlagOwner)) cleanups_.push_back({ slot, false });
+		if (hasFlag(node, yca::NodeFlagOwner)) cleanups_.push_back({ slot, node.getType() == ValueType::Interface, false });
 	}
 
 	/// <summary>return 文を生成する。</summary>
@@ -1153,7 +1284,9 @@ private:
 			return slot;
 		}
 		llvm::Value* const value = emitExpression(node);
-		return value ? convert(value, node.getType(), node.getConvertedType()) : nullptr;
+		if (!value) return nullptr;
+		if (isObject(node.getType())) return convertObject(value, *node.getTypeDeclaration(), *node.getConvertedTypeDeclaration());
+		return convert(value, node.getType(), node.getConvertedType());
 	}
 
 	/// <summary>構造体の式を評価し、領域に書き込む。</summary>
@@ -1175,7 +1308,7 @@ private:
 		case NodeKind::Name:
 		case NodeKind::Member:
 			if (const INode* const property = accessorOf(node)) {
-				emitCallTo(*property, hasFlag(*property, yca::NodeFlagStatic) ? nullptr : objectOf(node), {}, destination);
+				emitMemberCall(*property, MemberFunction::Getter, hasFlag(*property, yca::NodeFlagStatic) ? nullptr : objectOf(node), {}, destination);
 			} else {
 				store(addressOf(node), destination, node);
 			}
@@ -1287,10 +1420,14 @@ private:
 		case NodeKind::Call: {
 			llvm::Value* const value = emitCall(node, nullptr);
 			// $ の無い呼び出しで返されたオブジェクトは、式全体の評価が終わった後に破棄する
-			if (hasFlag(*withoutParentheses(*node.getChild(0)).getDeclaration(), yca::NodeFlagOwner)) holdObject(value);
+			if (hasFlag(*withoutParentheses(*node.getChild(0)).getDeclaration(), yca::NodeFlagOwner)) holdObject(value, node.getType() == ValueType::Interface);
 			return value;
 		}
 		case NodeKind::Cast:
+			if (isObject(node.getType())) {
+				const INode& operand = *node.getChild(1);
+				return convertObject(emitValue(operand), *operand.getConvertedTypeDeclaration(), *node.getTypeDeclaration());
+			}
 			return convert(emitValue(*node.getChild(1)), node.getChild(1)->getConvertedType(), node.getType());
 		case NodeKind::IfStatement:
 		case NodeKind::IfExpression:
@@ -1496,7 +1633,7 @@ private:
 		llvm::Value* const object = signature.hasThis ? objectOf(callee) : nullptr;
 		std::vector<llvm::Value*> arguments;
 		emitArguments(node, 1, signature, arguments);
-		return emitCallTo(function, object, arguments, destination);
+		return object ? emitMemberCall(function, MemberFunction::Method, object, arguments, destination) : emitCallTo(function, nullptr, arguments, destination);
 	}
 
 	/// <summary>呼び出しの引数を、左から順に評価する。</summary>
@@ -1515,7 +1652,7 @@ private:
 			const INode& argument = *node.getChild(i);
 			llvm::Value* const value = emitValue(argument);
 			if (hasFlag(*signature.parameters[i - first], yca::NodeFlagOwner) && i + 1 < jumpEnd) {
-				held.emplace_back(arguments.size(), holdObject(value));
+				held.emplace_back(arguments.size(), holdObject(value, argument.getConvertedType() == ValueType::Interface));
 			}
 			arguments.push_back(toAbi(value, argument));
 		}
@@ -1530,7 +1667,26 @@ private:
 	/// <returns>戻り値。値を返さない場合と、構造体を返す場合は nullptr。</returns>
 	llvm::Value* emitCallTo(const INode& function, llvm::Value* object, const std::vector<llvm::Value*>& values, llvm::Value* destination)
 	{
-		const Signature signature = signatureOf(function);
+		return emitInvoke(signatureOf(function), calleeOf(function), object, values, destination);
+	}
+
+	/// <summary>直接呼び出す関数のアドレスを返す。</summary>
+	/// <param name="function">関数を表す宣言（signatureOf を参照）。</param>
+	llvm::Value* calleeOf(const INode& function)
+	{
+		if (!isImported(function)) return module_.functionOf(function);
+		return builder_.CreateLoad(builder_.getPtrTy(), module_.importAddressOf(function));
+	}
+
+	/// <summary>アドレスの分かっている関数を呼び出す。</summary>
+	/// <param name="signature">関数の引数と戻り値。</param>
+	/// <param name="callee">関数のアドレス。</param>
+	/// <param name="object">this として渡すオブジェクト。無い場合は nullptr。</param>
+	/// <param name="values">this を除く引数。</param>
+	/// <param name="destination">構造体の戻り値を書き込む領域。戻り値が構造体でない場合は nullptr。</param>
+	/// <returns>戻り値。値を返さない場合と、構造体を返す場合は nullptr。</returns>
+	llvm::Value* emitInvoke(const Signature& signature, llvm::Value* callee, llvm::Value* object, const std::vector<llvm::Value*>& values, llvm::Value* destination)
+	{
 		const bool isIndirect = module_.returnsIndirectly(signature);
 		std::vector<llvm::Value*> arguments;
 		if (signature.hasThis) arguments.push_back(object);
@@ -1538,12 +1694,6 @@ private:
 		arguments.insert(arguments.end(), values.begin(), values.end());
 
 		llvm::FunctionType* const type = module_.functionTypeOf(signature);
-		llvm::Value* callee = nullptr;
-		if (isImported(function)) {
-			callee = builder_.CreateLoad(builder_.getPtrTy(), module_.importAddressOf(function));
-		} else {
-			callee = module_.functionOf(function);
-		}
 		llvm::CallInst* const call = builder_.CreateCall(type, callee, arguments);
 		if (isIndirect) call->addParamAttr(signature.hasThis ? 1 : 0, module_.returnAreaAttribute(signature));
 		if (type->getReturnType()->isVoidTy()) return nullptr;
@@ -1568,6 +1718,7 @@ private:
 	llvm::Value* this_ = nullptr;
 	llvm::Value* returnArea_ = nullptr; // 戻り値を書き込む領域。直接返す場合は nullptr
 	llvm::BasicBlock* exitBlock_ = nullptr; // return の移動先。関数から戻る場合は nullptr
+	bool isConstruction_ = false; // コンストラクタまたは $$drop かどうか
 	std::string_view constantName_; // 初期値を計算している静的プロパティの名前。それ以外は空
 };
 
@@ -1589,7 +1740,9 @@ public:
 		for (uint32_t i = 1; i < node_.getChildCount(); ++i) {
 			if (node_.getChild(i)->getKind() == NodeKind::Destructor) destructor = node_.getChild(i);
 		}
+		generateTables();
 		generateDestruction(destructor);
+		for (const InheritedImplementation& item : module_.program().inheritedImplementationsOf(node_)) generateInherited(item);
 		for (uint32_t i = 1; i < node_.getChildCount(); ++i) {
 			const INode& member = *node_.getChild(i);
 			switch (member.getKind()) {
@@ -1599,7 +1752,7 @@ public:
 				break;
 			case NodeKind::Method:
 			case NodeKind::ClassFunction:
-				generateFunction(member, member, textOf(member), *member.getChild(2));
+				generateFunction(member, member, textOf(member), *member.getChild(2), module_.program().isImplementation(member));
 				break;
 			case NodeKind::Property:
 				generateProperty(member);
@@ -1616,6 +1769,67 @@ private:
 	bool isExposed(yca::Access access) const
 	{
 		return node_.getAccess() == yca::Access::Public && isVisibleOutside(access);
+	}
+
+	/// <summary>クラスと基底クラスが実装した、すべてのインタフェースの表を生成する。</summary>
+	void generateTables()
+	{
+		Layouts& layouts = module_.layouts();
+		llvm::Type* const int64 = llvm::Type::getInt64Ty(module_.context());
+		llvm::PointerType* const pointer = llvm::PointerType::getUnqual(module_.context());
+		for (const INode* current = &node_; current; current = baseClassOf(*current)) {
+			for (const INode* target : newInterfacesOf(*current)) {
+				const uint64_t offset = layouts.interfaceOffset(node_, *target);
+				std::vector<llvm::Constant*> items{ llvm::ConstantInt::get(int64, offset) };
+				for (const INode* base : interfacesOf(*target)) items.push_back(llvm::ConstantInt::get(int64, layouts.interfaceOffset(node_, *base) - offset));
+				for (const TableFunction& function : module_.program().tableOf(node_, *target)) items.push_back(tableFunctionOf(function, pointer));
+				llvm::Constant* const data = llvm::ConstantStruct::getAnon(items);
+				auto* const table = new llvm::GlobalVariable(module_.module(), data->getType(), true, llvm::GlobalValue::InternalLinkage, data,
+					module_.tableNameOf(node_, *target));
+				table->setAlignment(llvm::Align(8));
+			}
+		}
+	}
+
+	/// <summary>インタフェースの表に入れる、関数のアドレスを返す。</summary>
+	llvm::Constant* tableFunctionOf(const TableFunction& function, llvm::PointerType* pointer) const
+	{
+		if (!function.member) return llvm::ConstantPointerNull::get(pointer);
+		// 別の DLL の関数の場合は、インポートライブラリにある中継の関数になる。呼び出す側が型を決めるので、宣言の型は使わない
+		return module_.functionOf(function.symbol, function.isImported ? Signature{} : signatureOf(*function.member, function.kind));
+	}
+
+	/// <summary>インタフェースの表に入れる関数の、公開するかどうかを決める。別の DLL の派生クラスが使うので、アクセス修飾子によらない。</summary>
+	llvm::Function* implementationFunction(const INode& member, MemberFunction kind)
+	{
+		llvm::Function* const function = module_.functionOf(module_.program().functionNameOf(node_, member, kind), signatureOf(member, kind));
+		module_.setVisibility(*function, isExposed(yca::Access::Public));
+		return function;
+	}
+
+	/// <summary>基底クラスから継承したメンバーを使う関数を、このクラスの実装として生成する。</summary>
+	void generateInherited(const InheritedImplementation& item)
+	{
+		const INode& member = *item.member;
+		if (isStoredProperty(member)) {
+			generatePropertyAccess(member, item.hasSetter);
+			return;
+		}
+		const auto generate = [&](MemberFunction kind, const INode& target) {
+			FunctionGenerator(module_, implementationFunction(member, kind), signatureOf(member, kind), nullptr, &node_).generateForward(target);
+		};
+		generate(isProperty(member) ? MemberFunction::Getter : MemberFunction::Method, member);
+		if (item.hasSetter) generate(MemberFunction::Setter, *member.getChild(3));
+	}
+
+	/// <summary>値を保持するプロパティを読み書きする関数を生成する。</summary>
+	void generatePropertyAccess(const INode& property, bool hasSetter)
+	{
+		FunctionGenerator(module_, implementationFunction(property, MemberFunction::Getter), signatureOf(property, MemberFunction::Getter), nullptr, &node_)
+			.generatePropertyAccess(property, false);
+		if (!hasSetter) return;
+		FunctionGenerator(module_, implementationFunction(property, MemberFunction::Setter), signatureOf(property, MemberFunction::Setter), nullptr, &node_)
+			.generatePropertyAccess(property, true);
 	}
 
 	/// <summary>破棄する関数と、型の情報を生成する。</summary>
@@ -1652,10 +1866,11 @@ private:
 	/// <param name="node">デバッグ情報の行に使うノード。</param>
 	/// <param name="name">デバッグ情報に使う、クラスの中での名前。</param>
 	/// <param name="block">本体。</param>
-	void generateFunction(const INode& function, const INode& node, std::string_view name, const INode& block)
+	/// <param name="isImplementation">インタフェースを実装したメンバーの関数かどうか。別の DLL の派生クラスが使うので、アクセス修飾子によらずに公開する。</param>
+	void generateFunction(const INode& function, const INode& node, std::string_view name, const INode& block, bool isImplementation)
 	{
 		llvm::Function* const result = module_.functionOf(function);
-		module_.setVisibility(*result, isExposed(function.getAccess()));
+		module_.setVisibility(*result, isExposed(isImplementation ? yca::Access::Public : function.getAccess()));
 		FunctionGenerator(module_, result, signatureOf(function), debug_, &node_).generate(node, name_ + std::string(name), block);
 	}
 
@@ -1663,11 +1878,13 @@ private:
 	void generateProperty(const INode& property)
 	{
 		const std::string name(textOf(property));
+		const bool isImplementation = module_.program().isImplementation(property);
 		if (hasFlag(property, yca::NodeFlagAccessor)) {
-			generateFunction(property, *property.getChild(2), "get." + name, *property.getChild(2));
-			if (const INode* const setter = property.getChild(3)) generateFunction(*setter, *setter, "set." + name, *setter->getChild(1));
+			generateFunction(property, *property.getChild(2), "get." + name, *property.getChild(2), isImplementation);
+			if (const INode* const setter = property.getChild(3)) generateFunction(*setter, *setter, "set." + name, *setter->getChild(1), isImplementation);
 			return;
 		}
+		if (isImplementation) generatePropertyAccess(property, isSettable(property));
 		if (!hasFlag(property, yca::NodeFlagStatic)) return;
 		llvm::GlobalVariable* const variable = module_.staticPropertyOf(property);
 		llvm::Function* const scratch = module_.createFunction("$yc.constant", llvm::FunctionType::get(llvm::Type::getVoidTy(module_.context()), false));
@@ -1749,6 +1966,20 @@ void generateObjectFunctions(llvm::Module& module, const ModuleGenerator& genera
 	builder.CreateCall(destroy->getFunctionType(), builder.CreateLoad(builder.getPtrTy(), type), { object });
 	builder.CreateBr(end);
 	builder.SetInsertPoint(end);
+	builder.CreateRetVoid();
+
+	// インタフェース型の値の場合は、表にある「先頭までの距離」を引いて、オブジェクトの先頭を求める
+	llvm::Function* const destroyInterface = generator.pointerFunction(destroyInterfaceName);
+	builder.SetInsertPoint(begin(destroyInterface));
+	llvm::Value* const value = destroyInterface->getArg(0);
+	llvm::BasicBlock* const ownedInterface = llvm::BasicBlock::Create(generator.context(), "owned", destroyInterface);
+	llvm::BasicBlock* const endInterface = llvm::BasicBlock::Create(generator.context(), "end", destroyInterface);
+	builder.CreateCondBr(builder.CreateIsNull(value), endInterface, ownedInterface);
+	builder.SetInsertPoint(ownedInterface);
+	llvm::Value* const distance = builder.CreateLoad(builder.getInt64Ty(), builder.CreateLoad(builder.getPtrTy(), value));
+	builder.CreateCall(destroy, { builder.CreatePtrAdd(value, builder.CreateNeg(distance)) });
+	builder.CreateBr(endInterface);
+	builder.SetInsertPoint(endInterface);
 	builder.CreateRetVoid();
 }
 

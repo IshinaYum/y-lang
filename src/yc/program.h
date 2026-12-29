@@ -1,9 +1,11 @@
 ﻿// program.h : コード生成の対象になる、コンパイル単位全体の情報
 #pragma once
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "yca.h"
@@ -22,11 +24,24 @@ bool hasFlag(const yca::INode& node, yca::NodeFlag flag);
 /// <summary>クラスの宣言かどうかを返す。</summary>
 bool isClass(const yca::INode& node);
 
+/// <summary>インタフェースの宣言かどうかを返す。</summary>
+bool isInterface(const yca::INode& node);
+
+/// <summary>オブジェクトを指す型（クラスまたはインタフェース）かどうかを返す。</summary>
+bool isObject(yca::ValueType type);
+
 /// <summary>クラスの継承元のクラスを書いた、型のノードを返す。無い場合は nullptr。</summary>
 const yca::INode* baseTypeOf(const yca::INode& declaration);
 
 /// <summary>クラスの継承元のクラスの宣言を返す。無い場合は nullptr。</summary>
 const yca::INode* baseClassOf(const yca::INode& declaration);
+
+/// <summary>宣言に書いたインタフェースと、その継承元のすべてを、重複を除いて返す。基底クラスのものは含まない。</summary>
+/// <param name="declaration">クラスまたはインタフェース。</param>
+std::vector<const yca::INode*> interfacesOf(const yca::INode& declaration);
+
+/// <summary>クラスが、基底クラスでは実装していない、新しく実装するインタフェースを返す。</summary>
+std::vector<const yca::INode*> newInterfacesOf(const yca::INode& declaration);
 
 /// <summary>プロパティの宣言かどうかを返す。</summary>
 bool isProperty(const yca::INode& node);
@@ -34,13 +49,53 @@ bool isProperty(const yca::INode& node);
 /// <summary>オブジェクトの中に領域を持つプロパティの宣言かどうかを返す。</summary>
 bool isStoredProperty(const yca::INode& node);
 
+/// <summary>代入できるプロパティの宣言かどうかを返す。アクセス修飾子は調べない。</summary>
+bool isSettable(const yca::INode& property);
+
 /// <summary>別のコンパイル単位から参照できることがある、クラスのメンバーのアクセス修飾子かどうかを返す。</summary>
 bool isVisibleOutside(yca::Access access);
 
 /// <summary>プリミティブ型の、エイリアスではない名前を返す。それ以外の型の場合は FatalError を投げる。</summary>
 std::string_view primitiveTypeName(yca::ValueType type);
 
-/// <summary>構造体・列挙・クラスを定義している場所。</summary>
+/// <summary>クラスまたはインタフェースのメンバーを使う関数の種類。</summary>
+enum class MemberFunction {
+	Method, // メソッドまたはクラスの関数
+	Getter, // プロパティの get
+	Setter, // プロパティの set
+};
+
+/// <summary>実行時に呼び出し先が決まるメンバーの、関数のある場所。</summary>
+struct Dispatch {
+	/// <summary>表へのポインタを持つクラス。インタフェースのメンバーの場合は nullptr。</summary>
+	const yca::INode* owner = nullptr;
+	/// <summary>表の種類になるインタフェース。</summary>
+	const yca::INode* target = nullptr;
+	/// <summary>表の中での番号。プロパティの場合は get の番号で、次の番号が set。</summary>
+	uint32_t index = 0;
+};
+
+/// <summary>インタフェースの表に入れる関数。</summary>
+struct TableFunction {
+	/// <summary>実装。プロパティに set が無い場合は nullptr。</summary>
+	const yca::INode* member = nullptr;
+	/// <summary>関数の種類。</summary>
+	MemberFunction kind = MemberFunction::Method;
+	/// <summary>シンボル名。</summary>
+	std::string symbol;
+	/// <summary>別の DLL にあるかどうか。</summary>
+	bool isImported = false;
+};
+
+/// <summary>基底クラスから継承したメンバーによる、インタフェースの実装。</summary>
+struct InheritedImplementation {
+	/// <summary>基底クラスのメンバー。</summary>
+	const yca::INode* member = nullptr;
+	/// <summary>プロパティの set を、インタフェースが要求しているかどうか。</summary>
+	bool hasSetter = false;
+};
+
+/// <summary>構造体・列挙・クラス・インタフェースを定義している場所。</summary>
 struct TypeOwner {
 	/// <summary>DLL のファイル名。ソースで定義している場合は空。</summary>
 	std::string_view library;
@@ -76,19 +131,49 @@ public:
 		return symbols_.at(&declaration);
 	}
 
-	/// <summary>式や宣言のノードが表す型の名前を返す。構造体・列挙・クラスの場合は「パッケージ名.型名」。</summary>
+	/// <summary>式や宣言のノードが表す型の名前を返す。構造体・列挙・クラス・インタフェースの場合は「パッケージ名.型名」。</summary>
 	std::string typeNameOf(const yca::INode& node) const;
 
-	/// <summary>構造体・列挙・クラスの宣言の、「パッケージ名.型名」の形の名前を返す。</summary>
+	/// <summary>構造体・列挙・クラス・インタフェースの宣言の、「パッケージ名.型名」の形の名前を返す。</summary>
 	std::string declaredNameOf(const yca::INode& declaration) const;
 
-	/// <summary>クラスを使うことがあるかどうかを返す。</summary>
+	/// <summary>クラスまたはインタフェースが宣言したメンバーから、その宣言を返す。</summary>
+	const yca::INode& memberOwnerOf(const yca::INode& member) const
+	{
+		return *memberOwners_.at(&member);
+	}
+
+	/// <summary>メンバーの呼び出し先が実行時に決まる場合に、関数のある場所を返す。決まらない場合は空。</summary>
+	/// <param name="member">クラスまたはインタフェースの、メソッドまたはプロパティ。</param>
+	std::optional<Dispatch> dispatchOf(const yca::INode& member) const;
+
+	/// <summary>クラスのメンバーが、インタフェースを実装したものかどうかを返す。</summary>
+	bool isImplementation(const yca::INode& member) const
+	{
+		return implementations_.contains(&member);
+	}
+
+	/// <summary>クラスが使う、インタフェースの表の関数を、番号の順に返す。</summary>
+	/// <param name="declaration">クラス。</param>
+	/// <param name="target">クラスまたは基底クラスが実装したインタフェース。</param>
+	std::vector<TableFunction> tableOf(const yca::INode& declaration, const yca::INode& target) const;
+
+	/// <summary>クラスが新しく実装するインタフェースのうち、基底クラスから継承したメンバーで実装するものを返す。</summary>
+	std::vector<InheritedImplementation> inheritedImplementationsOf(const yca::INode& declaration) const;
+
+	/// <summary>クラスのメンバーを使う関数のシンボル名を返す。</summary>
+	/// <param name="owner">関数を持つクラス。</param>
+	/// <param name="member">メンバー。</param>
+	/// <param name="kind">関数の種類。</param>
+	std::string functionNameOf(const yca::INode& owner, const yca::INode& member, MemberFunction kind) const;
+
+	/// <summary>クラスまたはインタフェースを使うことがあるかどうかを返す。</summary>
 	bool usesClasses() const noexcept
 	{
 		return usesClasses_;
 	}
 
-	/// <summary>構造体・列挙・クラスの宣言から、定義している場所を返す。</summary>
+	/// <summary>構造体・列挙・クラス・インタフェースの宣言から、定義している場所を返す。</summary>
 	const TypeOwner& ownerOf(const yca::INode& type) const
 	{
 		return typeOwners_.at(&type);
@@ -123,9 +208,26 @@ private:
 	/// <param name="library">クラスのある DLL の名前（小文字にしたもの）。ソースで定義している場合は空。</param>
 	void addClass(const yca::INode& declaration, const std::string& library);
 
+	/// <summary>インタフェース 1 つのメンバーの、表の中での番号を決める。</summary>
+	void addInterface(const yca::INode& declaration);
+
+	/// <summary>クラス 1 つのメンバーを、名前から探せるようにする。</summary>
+	void addMembers(const yca::INode& declaration);
+
+	/// <summary>クラスまたはインタフェースが宣言したメンバーを、名前で探す。コンストラクタとデストラクタは除く。無い場合は nullptr。</summary>
+	const yca::INode* findDeclared(const yca::INode& declaration, std::string_view name) const;
+
+	/// <summary>クラスのメンバーを、基底クラスも含めて名前で探す。無い場合は nullptr。</summary>
+	/// <param name="declaration">最初に探すクラス。nullptr でもよい。</param>
+	const yca::INode* findMember(const yca::INode* declaration, std::string_view name) const;
+
 	std::vector<const yca::INode*> sources_;
 	std::unordered_map<const yca::INode*, std::string> symbols_;
 	std::unordered_map<const yca::INode*, TypeOwner> typeOwners_;
+	std::unordered_map<const yca::INode*, const yca::INode*> memberOwners_;
+	std::unordered_map<const yca::INode*, std::unordered_map<std::string_view, const yca::INode*>> members_; // クラスとインタフェースの、名前の付いたメンバー
+	std::unordered_map<const yca::INode*, uint32_t> tableIndexes_; // インタフェースのメンバーの、表の中での番号
+	std::unordered_set<const yca::INode*> implementations_; // インタフェースを実装した、クラスのメンバー
 	std::map<std::string, ImportedNames> imports_;
 	const yca::INode* entrypoint_ = nullptr;
 	bool usesClasses_ = false;

@@ -450,6 +450,7 @@ private:
 		if (keyword.is("struct")) return parseStruct();
 		if (keyword.is("enum")) return parseEnum();
 		if (keyword.is("class")) return parseClass();
+		if (keyword.is("interface")) return parseInterface();
 		if (isTypeDeclaration(keyword)) return parseUnsupportedType();
 		if (!isAccessModifier(current()) && !current().is("func")) {
 			failUnexpected();
@@ -637,17 +638,34 @@ private:
 		const LexToken& name = parseDeclaredName(TokenKind::Class);
 		Node* node = setName(ast_.create(NodeKind::Class, begin, name.text, { nullptr }), name);
 		node->access = access;
-		if (current().is(":")) {
-			node->children[0] = ast_.create(NodeKind::BaseList, take().begin);
-			do {
-				node->children[0]->children.push_back(parseType());
-			} while (accept(","));
-		}
+		node->children[0] = parseBaseList();
+		parseObjectMembers(*node, [&] { return parseClassMember(node->text); });
+		return node;
+	}
+
+	/// <summary>クラスまたはインタフェースの継承元を、「:」から読む。</summary>
+	/// <returns>BaseList。継承元が無い場合は nullptr。</returns>
+	Node* parseBaseList()
+	{
+		if (!current().is(":")) return nullptr;
+		Node* const list = ast_.create(NodeKind::BaseList, take().begin);
+		do {
+			list->children.push_back(parseType());
+		} while (accept(","));
+		return list;
+	}
+
+	/// <summary>クラスまたはインタフェースのメンバーの並びを、{ から } まで読む。</summary>
+	/// <param name="declaration">メンバーを子ノードに加える宣言。</param>
+	/// <param name="parseMember">メンバーを 1 つ読む処理。</param>
+	template <typename Function>
+	void parseObjectMembers(Node& declaration, Function&& parseMember)
+	{
 		expect("{");
 		while (!atEnd() && !current().is("}") && !isNextDeclaration()) {
 			const size_t start = index_;
 			try {
-				node->children.push_back(parseClassMember(node->text));
+				declaration.children.push_back(parseMember());
 			} catch (const SyntaxError&) {
 				skipToMember(start);
 			}
@@ -655,7 +673,85 @@ private:
 		if (!accept("}")) {
 			report(ErrorCode::MissingToken, previousEnd(), "'}' がありません");
 		}
+	}
+
+	/// <summary>インタフェースの宣言を読む。</summary>
+	Node* parseInterface()
+	{
+		const SourcePosition begin = current().begin;
+		const Access access = parseAccess("インタフェース");
+		expect("interface");
+		const LexToken& name = parseDeclaredName(TokenKind::Interface);
+		Node* node = setName(ast_.create(NodeKind::Interface, begin, name.text, { nullptr }), name);
+		node->access = access;
+		node->children[0] = parseBaseList();
+		parseObjectMembers(*node, [&] { return parseInterfaceMember(); });
 		return node;
+	}
+
+	/// <summary>インタフェースのメンバーのアクセス修飾子を読む。</summary>
+	/// <param name="omitted">省略した場合の値。</param>
+	Access parseInterfaceAccess(Access omitted)
+	{
+		if (!isAccessModifier(current())) return omitted;
+		const LexToken& modifier = take();
+		if (isAny(modifier, { "public", "publicted", "internal", "protected" })) return accessOf(modifier);
+		report(ErrorCode::InterfaceMemberAccess, modifier.begin, "アクセス修飾子 '" + std::string(modifier.text) + "' はインタフェースのメンバーに使えません");
+		return omitted;
+	}
+
+	/// <summary>インタフェースのメンバーを 1 つ読む。</summary>
+	Node* parseInterfaceMember()
+	{
+		const SourcePosition begin = current().begin;
+		const Access access = parseInterfaceAccess(Access::Public);
+		if (accept("method")) {
+			const LexToken& name = parseDeclaredName(TokenKind::Method);
+			Node* const node = setName(ast_.create(NodeKind::InterfaceMethod, begin, name.text), name);
+			node->access = access;
+			node->children = { parseParameterList(false), nullptr };
+			if (accept(":")) node->children[1] = parseType();
+			if (current().is("{")) failUnexpected();
+			expectSemicolon();
+			return node;
+		}
+		if (!accept("prop")) failUnexpected();
+		const LexToken& name = parseDeclaredName(TokenKind::Property);
+		expect(":");
+		Node* const type = parseType();
+		if (current().is("[")) failUnsupported();
+		Node* const node = setName(ast_.create(NodeKind::InterfaceProperty, begin, name.text, { type, nullptr, nullptr, nullptr }), name);
+		node->access = access;
+		node->flags = NodeFlagAccessor;
+		const auto addSetter = [&](const SourcePosition& position, Access setterAccess) {
+			Node* const parameter = ast_.create(NodeKind::Parameter, position, "value", { type });
+			node->children[3] = ast_.create(NodeKind::Setter, position, {}, { parameter, nullptr });
+			node->children[3]->access = setterAccess;
+		};
+		if (!accept("{")) {
+			expectSemicolon();
+			addSetter(name.begin, access);
+			return node;
+		}
+		parseAccessorName("get");
+		if (!current().is("}")) {
+			const SourcePosition setPosition = current().begin;
+			const Access setterAccess = parseInterfaceAccess(access);
+			parseAccessorName("set");
+			addSetter(setPosition, setterAccess);
+		}
+		expect("}");
+		return node;
+	}
+
+	/// <summary>インタフェースのプロパティの、「get;」または「set;」を読む。</summary>
+	void parseAccessorName(std::string_view expected)
+	{
+		const LexToken& name = current();
+		if (name.kind != LexKind::Identifier || name.text != expected) failUnexpected();
+		take();
+		classify(name, TokenKind::Keyword, TokenModifierNone);
+		expectSemicolon();
 	}
 
 	/// <summary>クラスのメンバーではなく、ファイルの直下に書く宣言が続いているかどうかを返す。</summary>
@@ -669,8 +765,8 @@ private:
 	/// <summary>誤りのあったクラスのメンバーを、次のメンバーの始まりまで読み飛ばす。</summary>
 	void skipToMember(size_t start)
 	{
-		if (index_ == start) take();
 		int depth = 0;
+		if (index_ == start && take().is("{")) ++depth;
 		while (!atEnd() && !isMemberStart(current()) && !isDeclarationStart(current())) {
 			if (current().is("}") && depth == 0) return;
 			const LexToken& token = take();
@@ -693,11 +789,17 @@ private:
 		const LexToken& modifier = current();
 		uint32_t flags = NodeFlagNone;
 		while (isMemberModifier(current())) {
-			if (isAny(current(), { "override", "abstract" })) reportUnsupported();
+			if (current().is("abstract")) reportUnsupported();
 			const uint32_t flag = current().is("static") ? NodeFlagStatic : current().is("readonly") ? NodeFlagReadonly : NodeFlagOverride;
 			if ((flags & flag) != 0) failUnexpected();
 			flags |= flag;
 			take();
+		}
+
+		const bool isInvalidOverride = (flags & NodeFlagOverride) != 0 && ((flags & (NodeFlagStatic | NodeFlagReadonly)) != 0 || !isAny(current(), { "prop", "method" }));
+		if (isInvalidOverride) {
+			report(ErrorCode::UnexpectedToken, modifier.begin, "override は、static と readonly の付かないメソッドとプロパティだけに付けられます");
+			flags &= ~static_cast<uint32_t>(NodeFlagOverride);
 		}
 
 		Node* node = nullptr;
@@ -708,6 +810,7 @@ private:
 				report(ErrorCode::MethodModifier, modifier.begin, "'" + std::string(current().text) + "' に '" + std::string(modifier.text) + "' は付けられません");
 			}
 			node = parseFunctionRest(current().is("method") ? NodeKind::Method : NodeKind::ClassFunction, begin);
+			node->flags |= flags & NodeFlagOverride;
 		} else if (flags == NodeFlagNone && (current().is("~") || (current().kind == LexKind::Identifier && next().is("(")))) {
 			node = parseConstructorOrDestructor(className);
 		} else {

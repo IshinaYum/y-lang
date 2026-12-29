@@ -25,6 +25,12 @@ std::string toLower(std::string_view name)
 	return result;
 }
 
+/// <summary>別の DLL のクラスかどうかを返す。</summary>
+bool isImportedClass(const yca::INode& declaration)
+{
+	return declaration.getKind() == yca::NodeKind::ReferenceClass;
+}
+
 /// <summary>参照していない DLL の型を使う引数があるかどうかを返す。その関数は、意味解析で使えないことを確認済み。</summary>
 bool hasUnknownType(const yca::INode& parameters)
 {
@@ -60,6 +66,16 @@ bool isClass(const yca::INode& node)
 	return node.getKind() == yca::NodeKind::Class || node.getKind() == yca::NodeKind::ReferenceClass;
 }
 
+bool isInterface(const yca::INode& node)
+{
+	return node.getKind() == yca::NodeKind::Interface || node.getKind() == yca::NodeKind::ReferenceInterface;
+}
+
+bool isObject(yca::ValueType type)
+{
+	return type == yca::ValueType::Class || type == yca::ValueType::Interface;
+}
+
 const yca::INode* baseTypeOf(const yca::INode& declaration)
 {
 	const yca::INode* const list = declaration.getChild(0);
@@ -74,14 +90,50 @@ const yca::INode* baseClassOf(const yca::INode& declaration)
 	return type ? type->getTypeDeclaration() : nullptr;
 }
 
+std::vector<const yca::INode*> interfacesOf(const yca::INode& declaration)
+{
+	std::vector<const yca::INode*> result;
+	std::unordered_set<const yca::INode*> found;
+	std::vector<const yca::INode*> stack{ &declaration };
+	while (!stack.empty()) {
+		const yca::INode& current = *stack.back();
+		stack.pop_back();
+		if (&current != &declaration) {
+			if (!found.insert(&current).second) continue;
+			result.push_back(&current);
+		}
+		const yca::INode* const list = current.getChild(0);
+		for (uint32_t i = list ? list->getChildCount() : 0; i > 0; --i) {
+			const yca::INode& type = *list->getChild(i - 1);
+			if (type.getType() == yca::ValueType::Interface) stack.push_back(type.getTypeDeclaration());
+		}
+	}
+	return result;
+}
+
+std::vector<const yca::INode*> newInterfacesOf(const yca::INode& declaration)
+{
+	std::vector<const yca::INode*> result = interfacesOf(declaration);
+	for (const yca::INode* base = baseClassOf(declaration); base && !result.empty(); base = baseClassOf(*base)) {
+		const std::vector<const yca::INode*> inherited = interfacesOf(*base);
+		std::erase_if(result, [&](const yca::INode* item) { return std::find(inherited.begin(), inherited.end(), item) != inherited.end(); });
+	}
+	return result;
+}
+
 bool isProperty(const yca::INode& node)
 {
-	return node.getKind() == yca::NodeKind::Property || node.getKind() == yca::NodeKind::ReferenceProperty;
+	return node.getKind() == yca::NodeKind::Property || node.getKind() == yca::NodeKind::InterfaceProperty || node.getKind() == yca::NodeKind::ReferenceProperty;
 }
 
 bool isStoredProperty(const yca::INode& node)
 {
 	return isProperty(node) && !hasFlag(node, yca::NodeFlagAccessor) && !hasFlag(node, yca::NodeFlagStatic);
+}
+
+bool isSettable(const yca::INode& property)
+{
+	return property.getChild(3) || (isStoredProperty(property) && !hasFlag(property, yca::NodeFlagReadonly));
 }
 
 bool isVisibleOutside(yca::Access access)
@@ -155,12 +207,17 @@ Program::Program(std::vector<const yca::INode*> sources, const std::vector<const
 				typeOwners_.emplace(&child, TypeOwner{ {}, package });
 				classes.push_back(&child);
 				break;
+			case yca::NodeKind::Interface:
+				typeOwners_.emplace(&child, TypeOwner{ {}, package });
+				addInterface(child);
+				break;
 			default:
 				break;
 			}
 		}
 	}
 	for (const yca::INode* reference : references) addReferencedTypes(*reference);
+	for (const yca::INode* declaration : classes) addMembers(*declaration);
 	for (const yca::INode* reference : references) addReference(*reference);
 	for (const yca::INode* declaration : classes) addClass(*declaration, {});
 	if (usesClasses_) {
@@ -179,18 +236,170 @@ std::string Program::typeNameOf(const yca::INode& node) const
 	return declaration ? declaredNameOf(*declaration) : std::string(primitiveTypeName(node.getType()));
 }
 
+const yca::INode* Program::findDeclared(const yca::INode& declaration, std::string_view name) const
+{
+	const auto& members = members_.at(&declaration);
+	const auto found = members.find(name);
+	return found == members.end() ? nullptr : found->second;
+}
+
+const yca::INode* Program::findMember(const yca::INode* declaration, std::string_view name) const
+{
+	const yca::INode* result = nullptr;
+	for (; declaration && !result; declaration = baseClassOf(*declaration)) result = findDeclared(*declaration, name);
+	return result;
+}
+
+std::optional<Dispatch> Program::dispatchOf(const yca::INode& member) const
+{
+	const yca::INode* owner = memberOwners_.at(&member);
+	if (isInterface(*owner)) return Dispatch{ nullptr, owner, tableIndexes_.at(&member) };
+	if (!isImplementation(member)) return std::nullopt;
+	// 置き換えたメンバーは、最初に実装したクラスの表を使う
+	for (const yca::INode* current = &member; hasFlag(*current, yca::NodeFlagOverride); owner = memberOwners_.at(current)) {
+		current = findMember(baseClassOf(*owner), textOf(member));
+	}
+	for (const yca::INode* target : newInterfacesOf(*owner)) {
+		if (const yca::INode* const required = findDeclared(*target, textOf(member))) return Dispatch{ owner, target, tableIndexes_.at(required) };
+	}
+	throw FatalError(ExitCode::InternalError, "内部エラーが発生しました（実装したインタフェースが見つかりません）");
+}
+
+std::vector<InheritedImplementation> Program::inheritedImplementationsOf(const yca::INode& declaration) const
+{
+	std::vector<InheritedImplementation> result;
+	for (const yca::INode* target : newInterfacesOf(declaration)) {
+		for (uint32_t i = 1; i < target->getChildCount(); ++i) {
+			const yca::INode& required = *target->getChild(i);
+			if (findDeclared(declaration, textOf(required))) continue;
+			// 参照する DLL の、使えないクラスの場合は、見つからないことがある
+			const yca::INode* const member = findMember(baseClassOf(declaration), textOf(required));
+			if (!member) continue;
+			const bool hasSetter = isProperty(required) && required.getChild(3);
+			const auto existing = std::find_if(result.begin(), result.end(), [&](const InheritedImplementation& item) { return item.member == member; });
+			if (existing == result.end()) {
+				result.push_back({ member, hasSetter });
+			} else {
+				existing->hasSetter = existing->hasSetter || hasSetter;
+			}
+		}
+	}
+	return result;
+}
+
+std::string Program::functionNameOf(const yca::INode& owner, const yca::INode& member, MemberFunction kind) const
+{
+	const std::string_view prefix = kind == MemberFunction::Getter ? "get." : kind == MemberFunction::Setter ? "set." : "";
+	const std::string name = declaredNameOf(owner) + "$" + std::string(prefix) + std::string(textOf(member));
+	const std::string_view library = ownerOf(owner).library;
+	return library.empty() ? name : importSymbol(toLower(library), name);
+}
+
+std::vector<TableFunction> Program::tableOf(const yca::INode& declaration, const yca::INode& target) const
+{
+	// 派生クラスから、インタフェースを実装したクラスまで
+	std::vector<const yca::INode*> classes;
+	for (const yca::INode* current = &declaration; current; current = baseClassOf(*current)) {
+		classes.push_back(current);
+		const std::vector<const yca::INode*> interfaces = newInterfacesOf(*current);
+		if (std::find(interfaces.begin(), interfaces.end(), &target) != interfaces.end()) break;
+	}
+	const std::vector<InheritedImplementation> inherited = inheritedImplementationsOf(*classes.back());
+
+	std::vector<TableFunction> result;
+	const auto add = [&](const yca::INode& required) {
+		const yca::INode* owner = classes.back();
+		const yca::INode* member = findMember(owner, textOf(required));
+		const yca::INode* nearest = member;
+		for (size_t i = classes.size() - 1; i > 0; --i) {
+			const yca::INode* const other = findDeclared(*classes[i - 1], textOf(required));
+			if (!other) continue;
+			if (nearest == member && hasFlag(*other, yca::NodeFlagOverride)) {
+				member = other;
+				owner = classes[i - 1];
+			}
+			nearest = other;
+		}
+		const auto addFunction = [&](MemberFunction kind) {
+			result.push_back({ member, kind, functionNameOf(*owner, *member, kind), isImportedClass(*owner) });
+		};
+		if (!isProperty(required)) {
+			addFunction(MemberFunction::Method);
+			return;
+		}
+		addFunction(MemberFunction::Getter);
+		const auto item = std::find_if(inherited.begin(), inherited.end(), [&](const InheritedImplementation& other) { return other.member == member; });
+		const bool isRelayed = owner == classes.back() && item != inherited.end();
+		if (isRelayed ? item->hasSetter : isSettable(*member)) {
+			addFunction(MemberFunction::Setter);
+		} else {
+			result.emplace_back();
+		}
+	};
+	for (const bool isPropertyTurn : { true, false }) {
+		for (uint32_t i = 1; i < target.getChildCount(); ++i) {
+			if (isProperty(*target.getChild(i)) == isPropertyTurn) add(*target.getChild(i));
+		}
+	}
+	return result;
+}
+
+void Program::addInterface(const yca::INode& declaration)
+{
+	usesClasses_ = true;
+	auto& members = members_[&declaration];
+	// 先頭には、オブジェクトの先頭までの距離と、継承元のインタフェースの位置がある
+	uint32_t index = 1 + static_cast<uint32_t>(interfacesOf(declaration).size());
+	for (const bool isPropertyTurn : { true, false }) {
+		for (uint32_t i = 1; i < declaration.getChildCount(); ++i) {
+			const yca::INode& member = *declaration.getChild(i);
+			if (isProperty(member) != isPropertyTurn) continue;
+			members.emplace(textOf(member), &member);
+			memberOwners_.emplace(&member, &declaration);
+			tableIndexes_.emplace(&member, index);
+			index += isPropertyTurn ? 2 : 1;
+		}
+	}
+}
+
+void Program::addMembers(const yca::INode& declaration)
+{
+	auto& members = members_[&declaration];
+	for (uint32_t i = 1; i < declaration.getChildCount(); ++i) {
+		const yca::INode& member = *declaration.getChild(i);
+		memberOwners_.emplace(&member, &declaration);
+		const yca::NodeKind kind = member.getKind();
+		if (kind == yca::NodeKind::Constructor || kind == yca::NodeKind::ReferenceConstructor || kind == yca::NodeKind::Destructor) continue;
+		members.emplace(textOf(member), &member);
+		if (hasFlag(member, yca::NodeFlagOverride)) implementations_.insert(&member);
+	}
+	for (const yca::INode* target : newInterfacesOf(declaration)) {
+		for (uint32_t i = 1; i < target->getChildCount(); ++i) {
+			if (const auto found = members.find(textOf(*target->getChild(i))); found != members.end()) implementations_.insert(found->second);
+		}
+	}
+}
+
 void Program::addClass(const yca::INode& declaration, const std::string& library)
 {
 	usesClasses_ = true;
 	const std::string prefix = declaredNameOf(declaration) + "$";
-	const auto add = [&](const yca::INode& node, const std::string& name, bool isData) {
+	// インタフェースの実装は、参照できないメンバーでも、派生クラスの表に入れることがある
+	const auto add = [&](const yca::INode& node, const std::string& name, bool isData, bool isRequired = false) {
 		if (library.empty()) {
 			symbols_.emplace(&node, prefix + name);
-		} else if (isVisibleOutside(node.getAccess())) {
+		} else if (isRequired || isVisibleOutside(node.getAccess())) {
 			imports_[library].emplace(prefix + name, isData);
 			symbols_.emplace(&node, importSymbol(library, prefix + name));
 		}
 	};
+	if (!library.empty()) {
+		for (const auto& [member, hasSetter] : inheritedImplementationsOf(declaration)) {
+			const std::string name(textOf(*member));
+			imports_[library].emplace(prefix + (isProperty(*member) ? "get." : "") + name, false);
+			if (hasSetter) imports_[library].emplace(prefix + "set." + name, false);
+		}
+	}
 	if (library.empty()) {
 		add(declaration, "$new", false);
 		if (const yca::INode* const base = baseClassOf(declaration); base && base->getKind() == yca::NodeKind::ReferenceClass) {
@@ -203,11 +412,17 @@ void Program::addClass(const yca::INode& declaration, const std::string& library
 	for (uint32_t i = 1; i < declaration.getChildCount(); ++i) {
 		const yca::INode& member = *declaration.getChild(i);
 		const std::string name(textOf(member));
+		const bool isRequired = isImplementation(member);
 		if (isProperty(member)) {
 			const yca::INode* const setter = member.getChild(3);
-			if (setter) add(*setter, "set." + name, false);
+			if (setter) add(*setter, "set." + name, false, isRequired);
+			if (isRequired && isStoredProperty(member) && !library.empty()) {
+				// 値を保持するプロパティも、表を通して使えるように、読み書きする関数がある
+				imports_[library].emplace(prefix + "get." + name, false);
+				if (isSettable(member)) imports_[library].emplace(prefix + "set." + name, false);
+			}
 			const bool isAccessor = hasFlag(member, yca::NodeFlagAccessor);
-			if (isAccessor || hasFlag(member, yca::NodeFlagStatic)) add(member, isAccessor ? "get." + name : name, !isAccessor);
+			if (isAccessor || hasFlag(member, yca::NodeFlagStatic)) add(member, isAccessor ? "get." + name : name, !isAccessor, isRequired);
 		} else if (member.getKind() == yca::NodeKind::Constructor || member.getKind() == yca::NodeKind::ReferenceConstructor) {
 			const yca::INode& parameters = *member.getChild(0);
 			if (!library.empty() && (!isVisibleOutside(member.getAccess()) || hasUnknownType(parameters))) continue;
@@ -215,7 +430,7 @@ void Program::addClass(const yca::INode& declaration, const std::string& library
 			for (uint32_t j = 0; j < parameters.getChildCount(); ++j) symbol += "$" + typeNameOf(*parameters.getChild(j));
 			add(member, symbol, false);
 		} else if (member.getKind() != yca::NodeKind::Destructor) {
-			add(member, name, false);
+			add(member, name, false, isRequired);
 		}
 	}
 }
@@ -252,6 +467,8 @@ void Program::addReferencedTypes(const yca::INode& reference)
 			const yca::INode& definition = *package.getChild(j);
 			if (definition.getKind() == yca::NodeKind::ReferenceFunction) continue;
 			typeOwners_.emplace(&definition, TypeOwner{ textOf(reference), textOf(package) });
+			if (isInterface(definition)) addInterface(definition);
+			if (isClass(definition)) addMembers(definition);
 		}
 	}
 }

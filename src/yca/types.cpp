@@ -2,7 +2,9 @@
 #include "pch.h"
 #include "types.h"
 
+#include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "ast.h"
 
@@ -54,6 +56,48 @@ bool isCharacter(Type type)
 bool isPointer(Type type)
 {
 	return type == ValueType::VariablePointer || type == ValueType::FunctionPointer;
+}
+
+/// <summary>型の宣言を、使われる側が先になる順に並べる。型が多数連なる場合があるので、再帰を使わない。</summary>
+/// <param name="starts">対象の宣言。使われている宣言も結果に含める。</param>
+/// <param name="kind">たどる型の種類。</param>
+/// <param name="count">宣言が使う型の数を返す処理。</param>
+/// <param name="typeAt">宣言が使う型のノードを、番号から返す処理。無い場合は nullptr を返す。</param>
+/// <param name="onCycle">循環の原因になった型のノードと、それを使う宣言を受け取る処理。</param>
+template <typename Count, typename TypeAt>
+std::vector<const Node*> orderDeclarations(const std::vector<const Node*>& starts, ValueType kind, Count count, TypeAt typeAt,
+	const std::function<void(const Node& declaration, Node& type)>& onCycle)
+{
+	struct Item {
+		const Node* declaration;
+		size_t next; // 次に調べる型の番号
+	};
+	std::vector<const Node*> result;
+	std::unordered_map<const Node*, bool> isFinished; // 調べている途中の宣言は false
+	std::vector<Item> stack;
+	for (const Node* start : starts) {
+		if (!isFinished.emplace(start, false).second) continue;
+		stack.push_back({ start, 0 });
+		while (!stack.empty()) {
+			Item& item = stack.back();
+			const Node& declaration = *item.declaration;
+			if (item.next == count(declaration)) {
+				isFinished[&declaration] = true;
+				result.push_back(&declaration);
+				stack.pop_back();
+				continue;
+			}
+			Node* const type = typeAt(declaration, item.next++);
+			if (!type || type->type.kind != kind) continue;
+			const auto [found, inserted] = isFinished.emplace(type->type.declaration, false);
+			if (inserted) {
+				stack.push_back({ type->type.declaration, 0 });
+			} else if (!found->second) {
+				onCycle(declaration, *type);
+			}
+		}
+	}
+	return result;
 }
 
 } // namespace
@@ -123,6 +167,7 @@ bool canConvert(Type from, Type to)
 	if (from == ValueType::Float) return to == ValueType::Double;
 	if (isPointer(from)) return to == ValueType::Handle;
 	if (from.kind == ValueType::Class && to.kind == ValueType::Class) return isSameOrDerived(*from.declaration, *to.declaration);
+	if (isObject(from) && to.kind == ValueType::Interface) return implements(*from.declaration, *to.declaration);
 	if (!isInteger(from)) return false;
 
 	const uint32_t bits = integerBits(from);
@@ -141,7 +186,7 @@ bool canCast(Type from, Type to)
 	if (isCharacter(from)) return isInteger(to) || isCharacter(to);
 	if (isPointer(from)) return to == ValueType::Handle;
 	if (from.kind == ValueType::Enum) return isInteger(to);
-	if (from.kind == ValueType::Class) return canConvert(from, to);
+	if (isObject(from)) return canConvert(from, to);
 	return from == ValueType::Handle && isInteger(to);
 }
 
@@ -168,6 +213,16 @@ bool isClass(const Node& declaration)
 	return declaration.kind == NodeKind::Class || declaration.kind == NodeKind::ReferenceClass;
 }
 
+bool isInterface(const Node& declaration)
+{
+	return declaration.kind == NodeKind::Interface || declaration.kind == NodeKind::ReferenceInterface;
+}
+
+bool isObject(Type type)
+{
+	return type.kind == ValueType::Class || type.kind == ValueType::Interface;
+}
+
 bool isVisibleOutside(Access access)
 {
 	return access == Access::Public || access == Access::Publicted || access == Access::Protected || access == Access::Instance;
@@ -178,6 +233,7 @@ Type declaredType(const Node& declaration)
 	if (isStruct(declaration)) return { ValueType::Struct, declaration };
 	if (isEnum(declaration)) return { ValueType::Enum, declaration };
 	if (isClass(declaration)) return { ValueType::Class, declaration };
+	if (isInterface(declaration)) return { ValueType::Interface, declaration };
 	return {};
 }
 
@@ -190,7 +246,7 @@ const Node* baseOf(const Node& structure)
 Node* baseTypeOf(const Node& declaration)
 {
 	const Node* const list = declaration.children[0];
-	return list ? list->children[0] : nullptr;
+	return list && list->children[0]->type.kind != ValueType::Interface ? list->children[0] : nullptr;
 }
 
 const Node* baseClassOf(const Node& declaration)
@@ -204,6 +260,63 @@ bool isSameOrDerived(const Node& declaration, const Node& base)
 	const Node* current = &declaration;
 	while (current && current != &base) current = baseClassOf(*current);
 	return current != nullptr;
+}
+
+std::vector<const Node*> interfacesOf(const Node& declaration)
+{
+	std::vector<const Node*> result;
+	std::unordered_set<const Node*> found;
+	std::vector<const Node*> stack{ &declaration };
+	while (!stack.empty()) {
+		const Node& current = *stack.back();
+		stack.pop_back();
+		if (&current != &declaration) {
+			if (!found.insert(&current).second) continue;
+			result.push_back(&current);
+		}
+		if (!current.children[0]) continue;
+		const std::vector<Node*>& types = current.children[0]->children;
+		for (auto type = types.rbegin(); type != types.rend(); ++type) {
+			if ((*type)->type.kind == ValueType::Interface) stack.push_back((*type)->type.declaration);
+		}
+	}
+	return result;
+}
+
+std::vector<const Node*> newInterfacesOf(const Node& declaration)
+{
+	std::vector<const Node*> result = interfacesOf(declaration);
+	if (const Node* const base = result.empty() ? nullptr : baseClassOf(declaration)) {
+		std::erase_if(result, [&](const Node* item) { return implements(*base, *item); });
+	}
+	return result;
+}
+
+bool implements(const Node& declaration, const Node& target)
+{
+	for (const Node* current = &declaration; current; current = baseClassOf(*current)) {
+		if (current == &target) return true;
+		if (!current->children[0]) continue;
+		const std::vector<const Node*> interfaces = interfacesOf(*current);
+		if (std::find(interfaces.begin(), interfaces.end(), &target) != interfaces.end()) return true;
+	}
+	return false;
+}
+
+bool isImplementation(const Node& member, const Node& owner)
+{
+	if (member.has(NodeFlagOverride)) return true;
+	if (!owner.children[0]) return false;
+	for (const Node* item : newInterfacesOf(owner)) {
+		if (std::any_of(item->children.begin() + 1, item->children.end(), [&](const Node* required) { return required->text == member.text; })) return true;
+	}
+	return false;
+}
+
+Access setterAccessOf(const Node& property)
+{
+	if (property.children[3]) return property.children[3]->access;
+	return property.has(NodeFlagAccessor) || property.has(NodeFlagReadonly) ? Access::None : property.access;
 }
 
 const Node* findField(const Node* structure, std::string_view name)
@@ -227,37 +340,17 @@ const Node* findEnumMember(const Node& enumeration, std::string_view name)
 
 std::vector<const Node*> orderStructures(const std::vector<const Node*>& structures, const std::function<void(const Node& structure, Node& type)>& onCycle)
 {
-	struct Item {
-		const Node* structure;
-		size_t next; // 次に調べる子の番号
+	const auto typeAt = [](const Node& structure, size_t index) {
+		Node* const child = structure.children[index];
+		return child && child->kind == NodeKind::Field ? child->children[0] : child;
 	};
-	std::vector<const Node*> result;
-	std::unordered_map<const Node*, bool> isFinished; // 調べている途中の構造体は false
-	std::vector<Item> stack;
-	for (const Node* start : structures) {
-		if (!isFinished.emplace(start, false).second) continue;
-		stack.push_back({ start, 0 });
-		while (!stack.empty()) {
-			Item& item = stack.back();
-			const Node& structure = *item.structure;
-			if (item.next == structure.children.size()) {
-				isFinished[&structure] = true;
-				result.push_back(&structure);
-				stack.pop_back();
-				continue;
-			}
-			Node* type = structure.children[item.next++];
-			if (type && type->kind == NodeKind::Field) type = type->children[0];
-			if (!type || type->type.kind != ValueType::Struct) continue;
-			const auto [found, inserted] = isFinished.emplace(type->type.declaration, false);
-			if (inserted) {
-				stack.push_back({ type->type.declaration, 0 });
-			} else if (!found->second) {
-				onCycle(structure, *type);
-			}
-		}
-	}
-	return result;
+	return orderDeclarations(structures, ValueType::Struct, [](const Node& structure) { return structure.children.size(); }, typeAt, onCycle);
+}
+
+std::vector<const Node*> orderInterfaces(const std::vector<const Node*>& interfaces, const std::function<void(const Node& declaration, Node& type)>& onCycle)
+{
+	const auto count = [](const Node& declaration) { return declaration.children[0] ? declaration.children[0]->children.size() : 0; };
+	return orderDeclarations(interfaces, ValueType::Interface, count, [](const Node& declaration, size_t index) { return declaration.children[0]->children[index]; }, onCycle);
 }
 
 std::vector<const Node*> orderClasses(const std::vector<const Node*>& classes, const std::function<void(const Node& declaration, Node& type)>& onCycle)

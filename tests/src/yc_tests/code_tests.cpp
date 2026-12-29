@@ -1212,6 +1212,196 @@ public:
 		program.run();
 	}
 
+	/// <summary>インタフェースの実装、変換、呼び出し、オーバーライド。</summary>
+	TEST_METHOD(Interfaces)
+	{
+		CheckProgram program(
+			"internal struct Pair { x: int32; y: int64; }\n"
+			"internal struct Wide { a: int64; b: int64; c: int64; }\n"
+			"internal interface Named { method name(): string; }\n"
+			"internal interface Shape: Named {\n"
+			"	method area(scale: int32): int32;\n"
+			"	prop size: int32;\n"
+			"	prop kind: int8 { get; }\n"
+			"	prop pair: Pair { get; set; }\n"
+			"	method wide(w: Wide, flag: bool): Wide;\n"
+			"	method isBig(): bool;\n"
+			"	prop enabled: bool;\n"
+			"	prop total: Wide;\n"
+			"}\n"
+			"internal interface Counted { prop count: int32 { get; } method bump(); method area(scale: int32): int32; }\n"
+			"internal class Square: Shape, Counted {\n"
+			"	public prop size: int32 = 3;\n"
+			"	public readonly prop kind: int8;\n"
+			"	public prop pair: Pair = { x = 1, y = 2i64 };\n"
+			"	public prop enabled: bool = true;\n"
+			"	public prop total: Wide = { a = 1i64 };\n"
+			"	public prop count: int32 = 0;\n"
+			"	public Square() { kind = 4i8; size += 2; this.pair.x = 7; }\n"
+			"	public method name(): string { \"square\" }\n"
+			"	public method area(scale: int32): int32 { size * size * scale }\n"
+			"	public method wide(w: Wide, flag: bool): Wide { { a = w.c, b = w.a, c = if (flag) 1i64 else 2i64 } }\n"
+			"	public method isBig(): bool { area(1) > 100 }\n"
+			"	public method bump() { ++count; count += 1; }\n"
+			"	public method self(): Square { this }\n"
+			"	public method asShape(): Shape { this }\n"
+			"}\n"
+			"internal class Tall: Square {\n"
+			"	public prop height: int32 = 10;\n"
+			"	public prop reads: int32 = 0;\n"
+			"	public override method area(scale: int32): int32 { size * height * scale }\n"
+			"	public override method name(): string { \"tall\" }\n"
+			"	public override prop size: int32 { get { ++reads; height / 2 } set { height = value * 2; } }\n"
+			"	public override prop count: int32 = 100;\n"
+			"}\n"
+			"internal class Taller: Tall, Extra {\n"
+			"	public override method area(scale: int32): int32 { -1 }\n"
+			"	public method extra(): int32 { 77 }\n"
+			"}\n"
+			"internal interface Extra { method extra(): int32; method name(): string; }\n"
+			"internal func areaOf(s: Shape): int32 { s.area(2) }\n"
+			"internal func nameOf(n: Named): string { n.name() }\n"
+			"internal func bumpTwice(c: Counted): int32 { c.bump(); c.bump(); c.count }\n"
+			"internal func same(s: Shape): Shape { ++calls.n; s }\n"
+			"internal class calls { public static prop n: int32 = 0; }\n");
+		program.statement("const $q: Square = new(); const s: Shape = q; const n: Named = s; const c: Counted = q;");
+		program.check("s.area(1) == 25 && areaOf(q) == 50 && areaOf(s) == 50 && c.area(1) == 25 && n.name() == \"square\" && nameOf(q) == \"square\" && nameOf(s) == \"square\" && s.name() == \"square\"");
+		program.check("s.size == 5 && s.kind == 4i8 && s.pair.x == 7 && s.pair.y == 2i64 && s.enabled && q.total.a == 1i64 && s.total.a == 1i64 && s.total.c == 0i64");
+		program.statement("s.size = 6; s.pair = { x = 8, y = 9i64 }; s.enabled = false; s.total = { b = 5i64, c = 6i64 };");
+		program.check("q.size == 6 && q.pair.x == 8 && q.pair.y == 9i64 && !q.enabled && q.total.a == 0i64 && q.total.b == 5i64 && q.total.c == 6i64");
+		program.statement("calls.n = 0; same(s).size += 4; ++same(q).size;");
+		program.check("calls.n == 2 && q.size == 11 && s.isBig() && s.size++ == 11 && --s.size == 11 && (s.size = 2) == 2 && q.size == 2");
+		program.check("s.wide({ a = 3i64, c = 4i64 }, true).a == 4i64 && s.wide({ a = 3i64 }, true).b == 3i64 && s.wide({ a = 3i64 }, false).c == 2i64 && q.wide({ a = 3i64 }, false).c == 2i64");
+		program.check("bumpTwice(q) == 4 && c.count == 4 && q.count == 4 && q.self().asShape().size == 2 && cast<Named>(q).name() == \"square\" && cast<Named>(cast<Shape>(q)).name() == \"square\"");
+		// 派生クラスの実装に置き換わる。クラス型を通した場合も、基底クラスの中からの呼び出しも同じ
+		program.statement("const $t: Tall = new(); const b: Square = t; const ts: Shape = b;");
+		program.check("t.reads == 0 && t.height == 10 && t.size == 5 && b.size == 5 && ts.size == 5 && t.reads == 3");
+		program.check("b.area(1) == 50 && ts.area(1) == 50 && b.name() == \"tall\" && nameOf(b) == \"tall\" && b.isBig() == false && t.self().area(2) == 100");
+		program.statement("b.size = 30; ts.size += 1;");
+		program.check("t.height == 62 && b.isBig() && ts.isBig()");
+		program.check("b.count == 100 && bumpTwice(b) == 104 && t.count == 104");
+		program.statement("const $z: Taller = new(); const zs: Square = z; const e: Extra = z;");
+		program.check("zs.area(1) == -1 && areaOf(z) == -1 && cast<Counted>(z).area(3) == -1 && e.extra() == 77 && e.name() == \"tall\" && zs.size == 5 && zs.asShape().name() == \"tall\"");
+		// if の値の変換。else if が続く場合も、すべての分岐を変換する
+		for (const char* index : { "1", "2", "3" }) {
+			program.declare("internal func pick" + std::string(index) + "(n: int32, q: Square, t: Tall, z: Taller): Named { if (n == 1) q else if (n == 2) { t } else z }\n");
+		}
+		program.check("pick1(1, q, t, z).name() == \"square\" && pick2(2, q, t, z).name() == \"tall\" && pick3(3, q, t, z).name() == \"tall\"");
+		program.statement("const p: Shape = if (q.size == 2) s else ts; const r: Shape = if (q.size == 3) q else if (q.size == 4) q else t; var v: Named = q; v = t;");
+		program.check("p.size == 2 && r.name() == \"tall\" && v.name() == \"tall\"");
+		program.run();
+	}
+
+	/// <summary>インタフェース型の所有者の破棄と、生成・破棄の途中の呼び出し。</summary>
+	TEST_METHOD(InterfaceOwnership)
+	{
+		CheckProgram program(std::string(traceDeclarations) +
+			"internal interface I { method id(): uint32; prop item: T { get; } }\n"
+			"internal interface J: I { method set($t: T); prop part: T; }\n"
+			"internal class A: J {\n"
+			"	public prop $part: T = new(1u32);\n"
+			"	public prop item: T { get { part } }\n"
+			"	public method id(): uint32 { 2u32 }\n"
+			"	public method set($t: T) { part = $t; }\n"
+			"	public A() { log(id()); }\n"
+			"	public ~A() { log(id()); }\n"
+			"}\n"
+			"internal class B: A {\n"
+			"	public prop $own: T = new(4u32);\n"
+			"	public override method id(): uint32 { 3u32 }\n"
+			"	public B() { log(id()); }\n"
+			"	public ~B() { log(id()); }\n"
+			"}\n"
+			"internal class C: A {\n"
+			"	public override prop $part: T = new(5u32);\n"
+			"	public C() { part = new(6u32); }\n"
+			"	public ~C() { const $p: T = $part; log(7u32); }\n"
+			"}\n"
+			"internal class Keeper { public prop $i: I; public Keeper($j: J) { i = $j; } public method change($n: I) { i = $n; } }\n"
+			"internal class Copy: Hold { public prop $i: I = $makeA(); }\n"
+			"internal interface Hold { prop i: I { get; } }\n"
+			"internal func $makeA(): A { new() }\n"
+			"internal func $makeB(): J { const $b: B = new(); $b }\n"
+			"internal func takeI($i: I) { log(i.id()); }\n"
+			"internal func takeBoth($i: I, $j: I) { }\n"
+			"internal func use(i: I): uint32 { i.id() }\n"
+			"internal func $pickOne(n: int32): I { if (n == 1) $makeB() else if (n == 2) $makeB() else $makeB() }\n");
+		int index = 0;
+		const auto check = [&](const std::string& order, const std::string& body, int n = 0) {
+			const std::string name = "f" + std::to_string(index++);
+			program.declare("internal func " + name + "(n: int32) { " + body + " }\n");
+			program.statement("Log.order = 0u64; " + name + "(" + std::to_string(n) + ");");
+			program.check("Log.order == " + order + "u64 && Log.live == 0");
+		};
+		// コンストラクタとデストラクタの間は、そのクラスの実装を呼び出す
+		check("23934210", "const $b: B = new(); log(9u32); if (true) { const $x: J = $b; } log(0u32);");
+		check("2303421", "const $j: J = $makeB(); log(0u32);");
+		check("23303421", "const $j: I = $makeB(); log(j.id()); log(0u32);");
+		check("22210", "takeI($makeA()); log(0u32);");
+		check("230334219", "const $b: B = new(); log(0u32); takeI($b); log(9u32);");
+		// 受け取らない戻り値は、式全体の評価が終わった後
+		check("2334210", "makeB().id(); log(0u32);");
+		check("23334210", "log(use(makeB())); log(0u32);");
+		check("2303421", "const $k: Keeper = new($makeB()); log(0u32);");
+		check("2323421021", "const $k: Keeper = new($makeB()); k.change($makeA()); log(0u32);");
+		check("2303421", "const $i: I = $pickOne(n); log(0u32);", 2);
+		check("2303421", "const $i: I = $pickOne(n); log(0u32);", 3);
+		check("2021", "const $c: Copy = new(); log(0u32);");
+		check("221", "takeBoth($makeA(), if (n == 1) { return; } else $makeB());", 1);
+		// インタフェースを通した代入はできないので、メソッドで所有権を渡す
+		check("21028", "const $a: A = new(); const j: J = a; j.set(new(8u32)); log(0u32);");
+		check("2118028", "const $a: A = new(); log(a.item.id); a.part = new(8u32); log(cast<I>(a).item.id); log(0u32);");
+		// 置き換えたプロパティは、基底クラスのものとは別の領域を持ち、クラスごとに破棄する
+		check("2566607621", "const $c: C = new(); const a: A = c; log(a.part.id); log(cast<J>(c).part.id); log(a.item.id); log(0u32);");
+		check("25607921", "const $c: C = new(); const a: A = c; a.part = new(9u32); log(0u32);");
+		program.run();
+	}
+
+	/// <summary>基底クラスから継承したメンバーによる、インタフェースの実装。</summary>
+	TEST_METHOD(InheritedImplementation)
+	{
+		CheckProgram program(
+			"internal struct Big { a: int64; b: int64; c: int64; }\n"
+			"internal interface I { method m(b: Big, n: int32): Big; prop stored: int32; prop big: Big; prop computed: int32; method late(): int32; prop fixed: int32 { get; } }\n"
+			"internal interface J { method late(): int32; }\n"
+			"internal class A: J {\n"
+			"	public method m(b: Big, n: int32): Big { { a = b.b, b = cast<int64>(n), c = cast<int64>(stored) } }\n"
+			"	public prop stored: int32 = 5;\n"
+			"	public prop big: Big = { b = 6i64 };\n"
+			"	public prop computed: int32 { get { stored * 2 } set { stored = value / 2; } }\n"
+			"	public method late(): int32 { 1 }\n"
+			"	public readonly prop fixed: int32;\n"
+			"	public A() { fixed = 12; }\n"
+			"}\n"
+			"internal class B: A, I { public prop tail: int32 = 3; }\n"
+			"internal class C: B { public override method late(): int32 { 2 } }\n");
+		program.statement("const $b: B = new(); const i: I = b; const $c: C = new(); const ci: I = c; const cj: J = c;");
+		program.check("i.m({ b = 4i64 }, 8).a == 4i64 && i.m({ b = 4i64 }, 8).b == 8i64 && i.m({ b = 4i64 }, 8).c == 5i64 && i.stored == 5 && i.big.b == 6i64 && i.computed == 10 && i.fixed == 12");
+		program.statement("i.stored = 9; i.big = { c = 1i64 }; i.computed += 2;");
+		program.check("b.stored == 10 && b.big.b == 0i64 && b.big.c == 1i64 && b.tail == 3 && i.late() == 1 && b.late() == 1");
+		program.check("ci.late() == 2 && cj.late() == 2 && c.late() == 2 && ci.stored == 5 && ci.computed == 10");
+		program.run();
+	}
+
+	/// <summary>別のソースのインタフェースとクラス。</summary>
+	TEST_METHOD(InterfaceSources)
+	{
+		for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g ", L"-g -O2 " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"main.y", "package app; using lib;\n"
+				"internal class Last: Middle { public override method value(): int32 { step * 2 } }\n"
+				"internal func read(v: Value): int32 { v.value() + v.step }\n"
+				"internal func $make(): Value { const $l: Last = new(); l.step = 8; $l }\n"
+				"internal func test(): int32 { const $v: Value = $make(); const $m: Middle = new(); read(v) + read(m) }\n"
+				"public func entrypoint(): int32 { const result = test(); result + Middle.dropped }");
+			directory.write(L"middle.y", "package lib;\npublic class Middle: Value { public prop step: int32 = 2; public method value(): int32 { step + 1 } public static prop dropped: int32 = 0; public ~Middle() { ++dropped; } }\n");
+			directory.write(L"value.y", "package lib;\npublic interface Value { method value(): int32; prop step: int32; }\n");
+			const ProcessResult result = runCompiler(option + L"main.y middle.y value.y", directory);
+			Assert::AreEqual(0, result.exitCode, widen(result.error).c_str());
+			Assert::AreEqual(31, runProcess(directory.path() / L"main.exe", L"", directory).exitCode, option.c_str());
+		}
+	}
+
 	/// <summary>別のソースのクラスの継承。</summary>
 	TEST_METHOD(InheritanceSources)
 	{

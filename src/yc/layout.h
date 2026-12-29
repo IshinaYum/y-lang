@@ -1,7 +1,9 @@
 ﻿// layout.h : 構造体とオブジェクトのメモリ上の配置
 #pragma once
 #include <cstdint>
+#include <map>
 #include <unordered_map>
+#include <utility>
 
 #include "yca.h"
 
@@ -33,6 +35,11 @@ public:
 	/// <summary>Class または ReferenceClass の、オブジェクトの配置を返す。大きすぎる場合は FatalError を投げる。</summary>
 	TypeLayout ofObject(const yca::INode& declaration);
 
+	/// <summary>インタフェースの表へのポインタの、オブジェクトの先頭からの位置を返す。</summary>
+	/// <param name="declaration">Class または ReferenceClass。</param>
+	/// <param name="target">declaration またはその基底クラスが実装したインタフェース。</param>
+	uint64_t interfaceOffset(const yca::INode& declaration, const yca::INode& target);
+
 	/// <summary>値を保持するインスタンスのプロパティの、オブジェクトの先頭からの位置を返す。</summary>
 	/// <param name="declaration">プロパティを持つクラス。プロパティを宣言したクラスの派生クラスでもよい。</param>
 	/// <param name="property">Property または ReferenceProperty のノード。</param>
@@ -44,6 +51,7 @@ private:
 
 	std::unordered_map<const yca::INode*, TypeLayout> structures_; // 構造体と、ソースで定義しているクラスのオブジェクト
 	std::unordered_map<const yca::INode*, uint64_t> offsets_;
+	std::map<std::pair<const yca::INode*, const yca::INode*>, uint64_t> interfaceOffsets_; // キーは、インタフェースを新しく実装した、ソースのクラスとインタフェース
 };
 
 } // namespace yc

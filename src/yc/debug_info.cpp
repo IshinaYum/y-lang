@@ -120,6 +120,9 @@ llvm::DIType* DebugInfo::typeOf(yca::ValueType type, const yca::INode* declarati
 		incompleteStructures_.emplace_back(declaration, structure);
 		result = structure;
 		if (type == yca::ValueType::Class) result = builder_.createPointerType(structure, 64);
+	} else if (type == yca::ValueType::Interface) {
+		// 指しているのは、オブジェクトの中にある、表へのポインタ
+		result = builder_.createPointerType(createStructure(*declaration), 64);
 	} else {
 		result = type == yca::ValueType::Enum ? createEnumeration(*declaration) : createType(type);
 	}
@@ -129,7 +132,7 @@ llvm::DIType* DebugInfo::typeOf(yca::ValueType type, const yca::INode* declarati
 
 llvm::DICompositeType* DebugInfo::createStructure(const yca::INode& declaration)
 {
-	const TypeLayout layout = isClass(declaration) ? layouts_.ofObject(declaration) : layouts_.ofStructure(declaration);
+	const TypeLayout layout = isInterface(declaration) ? TypeLayout{ 8, 8 } : isClass(declaration) ? layouts_.ofObject(declaration) : layouts_.ofStructure(declaration);
 	const std::string name = program_.declaredNameOf(declaration);
 	// 別のソースや DLL で宣言している場合があるので、行は記録しない。識別子は、別の DLL の同じ名前の型と区別するためのもの
 	return builder_.createStructType(file_, name, file_, 0, layout.size * bitsPerByte, static_cast<uint32_t>(layout.alignment * bitsPerByte),

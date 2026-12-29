@@ -461,6 +461,47 @@ public:
 		});
 	}
 
+	/// <summary>インタフェース型の変数と、インタフェースを実装したクラスを読めること。</summary>
+	TEST_METHOD(Interfaces)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"main.y", "package t;\n"
+			"internal interface Base { }\n"
+			"internal interface Item: Base { method stop(zero: int32, item: Item, base: Base): int32; prop number: int32; }\n"
+			"internal class Box: Item {\n"
+			"	public prop number: int32 = 77;\n"
+			"	public method stop(zero: int32, item: Item, base: Base): int32 {\n"
+			"		1 / zero\n"
+			"	}\n"
+			"}\n"
+			"public func entrypoint(): int32 { const $b: Box = new(); const i: Item = b; i.stop(0, i, i) }\n");
+		compile(L"-g main.y", directory);
+		const std::filesystem::path executable = directory.path() / L"main.exe";
+		debugUntilTrap(executable, [&](HANDLE process, HANDLE thread, DWORD64 base) {
+			const Symbols symbols(process, executable, base);
+			CONTEXT context{};
+			context.ContextFlags = CONTEXT_FULL;
+			Assert::IsTrue(GetThreadContext(thread, &context));
+			Assert::AreEqual(std::wstring(L"t.Box.stop"), symbols.functionAt(context.Rip));
+			Assert::AreEqual(DWORD{ 7 }, symbols.lineAt(context.Rip));
+			const auto variables = symbols.variablesAt(context.Rip);
+			const uint64_t self = readVariable<uint64_t>(process, context, variables, L"this");
+			Assert::AreEqual(self + 8, readVariable<uint64_t>(process, context, variables, L"item"));
+			Assert::AreEqual(self + 16, readVariable<uint64_t>(process, context, variables, L"base"));
+			int32_t number = 0;
+			Assert::IsTrue(ReadProcessMemory(process, reinterpret_cast<const void*>(self + 24), &number, sizeof(number), nullptr));
+			Assert::AreEqual(77, number);
+			std::wstring text;
+			for (const wchar_t* name : { L"this", L"item", L"base" }) {
+				const ULONG type = symbols.pointeeOf(variables.at(name).TypeIndex);
+				text += symbols.nameOf(type) + L" {";
+				for (const std::wstring& member : symbols.membersOf(type)) text += L" " + member;
+				text += L" }\n";
+			}
+			Assert::AreEqual(std::wstring(L"t.Box { number:24 }\nt.Item { }\nt.Base { }\n"), text);
+		});
+	}
+
 	/// <summary>-O2 と同時に指定でき、動作が変わらないこと。</summary>
 	TEST_METHOD(Optimized)
 	{

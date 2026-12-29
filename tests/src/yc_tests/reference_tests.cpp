@@ -488,6 +488,78 @@ public:
 		}
 	}
 
+	/// <summary>EXE と 2 つの DLL にまたがる、インタフェースの実装とオーバーライド。</summary>
+	TEST_METHOD(Interfaces)
+	{
+		constexpr std::string_view base = "package base;\n"
+			"public class Trace { public static prop order: int32 = 0; public func add(n: int32) { order = order * 10 + n; } }\n"
+			"public struct Big { a: int64; b: int64; c: int64; }\n"
+			"public interface Named { prop name: string { get; } }\n"
+			"public interface Shape: Named { method area(b: Big): Big; internal method secret(): int32; prop size: int32; prop count: int32 { get; } }\n"
+			"public interface Hidden { internal method hidden(): int32; internal prop level: int32; }\n"
+			"public class Core { internal method hidden(): int32 { 5 } internal prop level: int32 = 6; public ~Core() { Trace.add(9); } }\n"
+			"public class Face: Core, Hidden { }\n"
+			"public class Square: Shape {\n"
+			"	private prop filler: int8 = 1i8;\n"
+			"	public prop size: int32 = 3;\n"
+			"	public prop name: string { get { \"square\" } }\n"
+			"	public method area(b: Big): Big { { a = b.c, b = cast<int64>(size) } }\n"
+			"	internal method secret(): int32 { 40 }\n"
+			"	public prop count: int32 { get { 1 } private set { } }\n"
+			"	public ~Square() { Trace.add(size); }\n"
+			"}\n"
+			"public class Plain { public prop size: int32 = 11; public prop big: Big = { b = 2i64 }; public method twice(n: int32): int32 { size * n } public prop half: int32 { get { size / 2 } private set { } } }\n"
+			"public func measure(s: Shape): int32 { cast<int32>(s.area({ c = 100i64 }).a) + cast<int32>(s.area({ c = 0i64 }).b) + s.secret() + s.size }\n"
+			"public func readHidden(h: Hidden): int32 { h.level += 1; h.hidden() * 10 + h.level }\n"
+			"public func $makeShape(): Shape { const $s: Square = new(); $s }\n"
+			"public func drop($n: Named) { }\n";
+		constexpr std::string_view middle = "package middle; using base;\n"
+			"public interface Doubled { method twice(n: int32): int32; prop size: int32; prop big: Big; prop half: int32 { get; } }\n"
+			"public class Middle: Square { public override method area(b: Big): Big { { a = 1i64, b = 2i64 } } public ~Middle() { Trace.add(4); } }\n"
+			"public class Wrap: Plain, Doubled { public prop tail: int8 = 7i8; }\n"
+			"public func use(d: Doubled): int32 { d.size += 1; d.big = { b = d.big.b + 1i64 }; d.twice(2) + d.half + cast<int32>(d.big.b) }\n";
+		constexpr std::string_view main = "package app; using base; using middle;\n"
+			"internal class Leaf: Middle {\n"
+			"	public prop reads: int32 = 0;\n"
+			"	public override prop size: int32 { get { ++reads; 7 } set { reads = value; } }\n"
+			"	public override prop name: string { get { \"leaf\" } }\n"
+			"	public ~Leaf() { Trace.add(5); }\n"
+			"}\n"
+			"internal class Own: Shape, Hidden {\n"
+			"	public method area(b: Big): Big { b } internal method secret(): int32 { 3 } public prop size: int32 = 2; public prop count: int32 = 0; public prop name: string = \"own\";\n"
+			"	internal method hidden(): int32 { 1 } internal prop level: int32 = 1;\n"
+			"}\n"
+			"internal class SubFace: Face { }\n"
+			"internal class SubWrap: Wrap, Extra { public method extra(): int32 { 8 } }\n"
+			"internal interface Extra: Doubled { method extra(): int32; }\n"
+			"internal func $make(): Shape { const $l: Leaf = new(); $l }\n"
+			"internal func run(): int32 {\n"
+			"	const $q: Square = new(); const $l: Leaf = new(); const s: Shape = l; const m: Middle = l; const b: Square = l;\n"
+			"	if (measure(q) != 146 || q.name != \"square\" || q.count != 1) { return 1; }\n"
+			"	if (measure(l) != 50 || l.reads != 1 || s.name != \"leaf\" || b.name != \"leaf\" || m.size != 7 || s.count != 1) { return 2; }\n"
+			"	b.size = 30; if (l.reads != 30 || m.area({ c = 1i64 }).a != 1i64) { return 3; }\n"
+			"	const $o: Own = new(); if (measure(o) != 5 || readHidden(o) != 12) { return 4; }\n"
+			"	const $f: SubFace = new(); const $g: Face = new(); if (readHidden(f) != 57 || readHidden(f) != 58 || readHidden(g) != 57) { return 5; }\n"
+			"	const $w: Wrap = new(); const $v: SubWrap = new(); const e: Extra = v;\n"
+			"	if (use(w) != 33 || use(v) != 33 || use(e) != 36 || e.extra() != 8 || w.tail != 7i8 || v.size != 13) { return 6; }\n"
+			"	Trace.order = 0; drop($makeShape()); if (Trace.order != 3) { return 7; }\n"
+			"	Trace.order = 0; if (true) { const $n: Named = $make(); } if (Trace.order != 543) { return 8; }\n"
+			"	Trace.order = 0; drop($make()); if (Trace.order != 543) { return 9; }\n"
+			"	0\n"
+			"}\n"
+			"public func entrypoint(): int32 { run() }\n";
+		for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"base.y", base);
+			directory.write(L"middle.y", middle);
+			directory.write(L"main.y", main);
+			compile(option + L"--target=dll base.y", directory);
+			compile(option + L"--target=dll -r base.dll middle.y", directory);
+			compile(option + L"-r middle.dll -r base.dll main.y", directory);
+			Assert::AreEqual(0, run(L"main.exe", directory), option.c_str());
+		}
+	}
+
 	/// <summary>メタデータが壊れている、または対応していないバージョンの DLL。</summary>
 	TEST_METHOD(BrokenMetadata)
 	{

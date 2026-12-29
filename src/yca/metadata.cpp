@@ -2,6 +2,7 @@
 #include "pch.h"
 #include "metadata.h"
 
+#include <algorithm>
 #include <unordered_map>
 
 #include "lexer.h"
@@ -22,6 +23,7 @@ constexpr uint16_t structKind = 3;
 constexpr uint16_t enumKind = 4;
 constexpr uint16_t externalTypeKind = 5;
 constexpr uint16_t classKind = 6;
+constexpr uint16_t interfaceKind = 7;
 
 // 引数のレコードの isConst
 constexpr uint8_t constParameter = 1;
@@ -37,9 +39,11 @@ constexpr uint8_t staticProperty = 2;
 constexpr uint8_t readonlyProperty = 4;
 constexpr uint8_t accessorProperty = 8;
 constexpr uint8_t settableProperty = 16;
+constexpr uint8_t overrideProperty = 32;
 
 // メソッドの flags
 constexpr uint8_t classFunction = 1;
+constexpr uint8_t overrideMethod = 2;
 
 // オブジェクトの先頭の、型の情報へのポインタのサイズ。オブジェクトのアラインメントでもある
 constexpr uint64_t objectHeaderSize = 8;
@@ -176,7 +180,7 @@ public:
 		const uint16_t majorVersion = reader.integer<uint16_t>();
 		if (majorVersion < functionMajorVersion || majorVersion > classMajorVersion) throw MetadataError{ Status::UnsupportedMetadata };
 		allowsOwner_ = majorVersion == classMajorVersion;
-		const uint16_t lastKind = allowsOwner_ ? classKind : majorVersion == typeMajorVersion ? externalTypeKind : functionKind;
+		const uint16_t lastKind = allowsOwner_ ? interfaceKind : majorVersion == typeMajorVersion ? externalTypeKind : functionKind;
 		allowsUnknown_ = reader.integer<uint16_t>() != 0;
 		require(reader.integer<uint32_t>() == metadata.size());
 		const uint32_t recordCount = reader.integer<uint32_t>();
@@ -207,8 +211,11 @@ public:
 			case externalTypeKind:
 				readExternalType(payload);
 				break;
-			default:
+			case classKind:
 				readClass(payload);
+				break;
+			default:
+				readInterface(payload);
 				break;
 			}
 			require(payload.atEnd() || allowsUnknown_);
@@ -216,6 +223,7 @@ public:
 		require(reader.atEnd());
 		resolveTypes();
 		checkStructures();
+		checkInterfaces();
 		checkClasses();
 		checkExposure();
 	}
@@ -395,8 +403,15 @@ private:
 		}
 		const uint32_t size = payload.integer<uint32_t>();
 		require(size >= objectHeaderSize && size <= INT32_MAX && size % objectHeaderSize == 0);
-		// インタフェースの実装は、まだ扱えない
-		if (payload.integer<uint32_t>() != 0) throw MetadataError{ Status::UnsupportedMetadata };
+		const uint32_t interfaceCount = payload.integer<uint32_t>();
+		for (uint32_t i = 0; i < interfaceCount; ++i) {
+			if (!bases) bases = create(NodeKind::BaseList, {});
+			Node* const type = readType(payload, true);
+			type->integerValue = payload.integer<uint32_t>();
+			// 基底クラスの位置は 0 なので、位置で区別できる
+			require(type->integerValue >= objectHeaderSize);
+			bases->children.push_back(type);
+		}
 
 		std::vector<Node*> children{ bases };
 		std::set<std::string_view> names;
@@ -418,6 +433,20 @@ private:
 			require(constructors.insert(std::move(types)).second);
 			children.push_back(constructor);
 		}
+		readMethods(payload, names, children, true);
+		Node* const node = add(declaration, NodeKind::ReferenceClass, std::move(children));
+		node->integerValue = size;
+		classes_.push_back(node);
+		addType(declaration, Type(ValueType::Class, *node));
+	}
+
+	/// <summary>メソッドとクラスの関数の列を読み、ReferenceMethod のノードを作る。</summary>
+	/// <param name="payload">読むレコード。</param>
+	/// <param name="names">既に使われているメンバーの名前。読んだ名前を加える。</param>
+	/// <param name="children">作ったノードを加える先。</param>
+	/// <param name="isClassMember">クラスのメンバーかどうか。インタフェースの場合は false。</param>
+	void readMethods(Reader& payload, std::set<std::string_view>& names, std::vector<Node*>& children, bool isClassMember)
+	{
 		const uint32_t methodCount = payload.integer<uint32_t>();
 		for (uint32_t i = 0; i < methodCount; ++i) {
 			const std::string_view name = payload.text();
@@ -425,17 +454,48 @@ private:
 			Node* const method = create(NodeKind::ReferenceMethod, name);
 			method->access = readAccess(payload);
 			const uint8_t flags = payload.integer<uint8_t>();
-			require(flags <= classFunction);
+			require(flags <= (isClassMember ? overrideMethod : 0));
 			if (flags & classFunction) method->flags |= NodeFlagStatic;
+			if (flags & overrideMethod) method->flags |= NodeFlagOverride;
 			const Signature signature = readSignature(payload);
+			require(isClassMember || !signature.returnsOwner);
 			if (signature.returnsOwner) method->flags |= NodeFlagOwner;
 			method->children = { signature.parameters, signature.returnType };
 			children.push_back(method);
 		}
-		Node* const node = add(declaration, NodeKind::ReferenceClass, std::move(children));
-		node->integerValue = size;
-		classes_.push_back(node);
-		addType(declaration, Type(ValueType::Class, *node));
+	}
+
+	/// <summary>インタフェースのレコードを読む。</summary>
+	void readInterface(Reader& payload)
+	{
+		const Declaration declaration = readDeclaration(payload);
+		Node* bases = nullptr;
+		const uint32_t baseCount = payload.integer<uint32_t>();
+		for (uint32_t i = 0; i < baseCount; ++i) {
+			if (!bases) bases = create(NodeKind::BaseList, {});
+			bases->children.push_back(readType(payload, true));
+		}
+		std::vector<Node*> children{ bases };
+		std::set<std::string_view> names;
+		const uint32_t propertyCount = payload.integer<uint32_t>();
+		for (uint32_t i = 0; i < propertyCount; ++i) {
+			Node* const property = readProperty(payload);
+			require(names.insert(property->text).second && property->flags == NodeFlagAccessor);
+			children.push_back(property);
+		}
+		readMethods(payload, names, children, false);
+		for (size_t i = 1; i < children.size(); ++i) {
+			require(isInterfaceAccess(children[i]->access) && (children[i]->kind != NodeKind::ReferenceProperty || !children[i]->children[3] || isInterfaceAccess(children[i]->children[3]->access)));
+		}
+		Node* const node = add(declaration, NodeKind::ReferenceInterface, std::move(children));
+		interfaces_.push_back(node);
+		addType(declaration, Type(ValueType::Interface, *node));
+	}
+
+	/// <summary>インタフェースのメンバーに使えるアクセス修飾子かどうかを返す。</summary>
+	static bool isInterfaceAccess(Access access)
+	{
+		return access == Access::Public || access == Access::Publicted || access == Access::Internal || access == Access::Protected;
 	}
 
 	/// <summary>プロパティを読み、ReferenceProperty のノードを作る。</summary>
@@ -447,7 +507,7 @@ private:
 		// 所有者かどうかは、型の後に記録されている
 		Node* const type = readType(payload, false);
 		const uint8_t flags = payload.integer<uint8_t>();
-		require(flags < settableProperty * 2);
+		require(flags < overrideProperty * 2);
 		const Access setterAccess = readAccess(payload);
 		const uint32_t offset = payload.integer<uint32_t>();
 		const bool isStatic = (flags & staticProperty) != 0;
@@ -456,6 +516,8 @@ private:
 		const bool hasSetter = (flags & settableProperty) != 0;
 		require(!hasSetter || (isAccessor && !isReadonly));
 		require((!isStatic && !isAccessor) || offset == 0);
+		const bool isOverride = (flags & overrideProperty) != 0;
+		require(!isOverride || (!isStatic && !isReadonly));
 
 		Node* const node = create(NodeKind::ReferenceProperty, name);
 		node->access = access;
@@ -463,6 +525,7 @@ private:
 		if (isStatic) node->flags |= NodeFlagStatic;
 		if (isReadonly) node->flags |= NodeFlagReadonly;
 		if (isAccessor) node->flags |= NodeFlagAccessor;
+		if (isOverride) node->flags |= NodeFlagOverride;
 		if (flags & ownerProperty) {
 			require(!isAccessor && !isReadonly && !isStatic);
 			node->flags |= NodeFlagOwner;
@@ -501,7 +564,7 @@ private:
 		types_.emplace(std::move(name), type);
 	}
 
-	/// <summary>すべてのレコードを読んだ後で、構造体・列挙・クラスを表す型を決める。</summary>
+	/// <summary>すべてのレコードを読んだ後で、構造体・列挙・クラス・インタフェースを表す型を決める。</summary>
 	void resolveTypes()
 	{
 		for (Node* node : unresolved_) {
@@ -516,7 +579,7 @@ private:
 			use.isOwner = ownerTypes_.contains(node);
 			node->type = ValueType::Unknown;
 		}
-		for (const Node* node : ownerTypes_) require(node->type.kind == ValueType::Class || node->type.kind == ValueType::Unknown);
+		for (const Node* node : ownerTypes_) require(isObject(node->type) || node->type == ValueType::Unknown);
 	}
 
 	/// <summary>public な宣言が、internal な型を使っていないことを調べる。</summary>
@@ -534,8 +597,8 @@ private:
 				} else if (node->kind == NodeKind::ReferenceStruct) {
 					check(node->children[0]);
 					for (size_t i = 1; i < node->children.size(); ++i) check(node->children[i]->children[0]);
-				} else if (node->kind == NodeKind::ReferenceClass) {
-					check(baseTypeOf(*node));
+				} else if (isClass(*node) || isInterface(*node)) {
+					if (node->children[0]) std::for_each(node->children[0]->children.begin(), node->children[0]->children.end(), check);
 					for (size_t i = 1; i < node->children.size(); ++i) {
 						const Node& member = *node->children[i];
 						if (!isVisibleOutside(member.access)) continue;
@@ -557,7 +620,7 @@ private:
 		for (const Node* structure : structures_) {
 			const Node* const base = structure->children[0];
 			require(!base || base->type.kind == ValueType::Struct || base->type.kind == ValueType::Unknown);
-			for (size_t i = 1; i < structure->children.size(); ++i) require(structure->children[i]->children[0]->type.kind != ValueType::Class);
+			for (size_t i = 1; i < structure->children.size(); ++i) require(!isObject(structure->children[i]->children[0]->type));
 		}
 		orderStructures(structures_, [](const Node&, Node&) { require(false); });
 		for (const Node* structure : structures_) {
@@ -568,9 +631,25 @@ private:
 		}
 	}
 
-	/// <summary>クラスが自分自身を継承しないことと、プロパティが基底クラスの後ろに、宣言した順に重ならずに並び、オブジェクトに収まることを調べる。</summary>
+	/// <summary>インタフェースの継承元がインタフェースで、自分自身を継承しないことを調べる。</summary>
+	void checkInterfaces() const
+	{
+		for (const Node* declaration : interfaces_) {
+			if (!declaration->children[0]) continue;
+			for (const Node* type : declaration->children[0]->children) require(type->type.kind != ValueType::Class);
+		}
+		orderInterfaces(interfaces_, [](const Node&, Node&) { require(false); });
+	}
+
+	/// <summary>クラスが自分自身を継承しないことと、インタフェースの表とプロパティが、基底クラスの後ろに、宣言した順に重ならずに並び、オブジェクトに収まることを調べる。</summary>
 	void checkClasses() const
 	{
+		for (const Node* declaration : classes_) {
+			if (!declaration->children[0]) continue;
+			for (const Node* type : declaration->children[0]->children) {
+				require(type->type.kind != (type->integerValue == 0 ? ValueType::Interface : ValueType::Class));
+			}
+		}
 		orderClasses(classes_, [](const Node&, Node&) { require(false); });
 		for (const Node* declaration : classes_) {
 			// 別の DLL の基底クラスのサイズは、参照する DLL をすべて読んだ後で調べる
@@ -578,12 +657,19 @@ private:
 			uint64_t end = base ? base->integerValue : objectHeaderSize;
 			require(end <= declaration->integerValue);
 			checkInheritedNames(*declaration);
+			for (size_t i = 0; declaration->children[0] && i < declaration->children[0]->children.size(); ++i) {
+				const uint64_t offset = declaration->children[0]->children[i]->integerValue;
+				if (offset == 0) continue; // 基底クラス
+				require(offset >= end && offset % objectHeaderSize == 0);
+				end = offset + objectHeaderSize;
+				require(end <= declaration->integerValue);
+			}
 			for (size_t i = 1; i < declaration->children.size(); ++i) {
 				const Node& property = *declaration->children[i];
 				if (property.kind != NodeKind::ReferenceProperty) continue;
 				const Type& type = property.children[0]->type;
 				if (property.has(NodeFlagAccessor) || property.has(NodeFlagStatic)) continue;
-				require(type.kind != ValueType::Class || property.has(NodeFlagOwner));
+				require(!isObject(type) || property.has(NodeFlagOwner));
 				const uint64_t size = scalarSizeOf(type);
 				require(property.integerValue >= end && (size == 0 || property.integerValue % size == 0));
 				// 構造体などの正確なサイズはここでは分からないので、1 バイト以上であることだけを使う
@@ -593,14 +679,14 @@ private:
 		}
 	}
 
-	/// <summary>クラスのメンバーが、参照できる基底クラスのメンバーと同じ名前ではないことを調べる。</summary>
+	/// <summary>クラスのメンバーが、参照できる基底クラスのメンバーと、override を付けずに同じ名前になっていないことを調べる。</summary>
 	static void checkInheritedNames(const Node& declaration)
 	{
 		const Node* base = baseClassOf(declaration);
 		if (!base) return;
 		std::set<std::string_view> names;
 		for (size_t i = 1; i < declaration.children.size(); ++i) {
-			if (declaration.children[i]->kind != NodeKind::ReferenceConstructor) names.insert(declaration.children[i]->text);
+			if (declaration.children[i]->kind != NodeKind::ReferenceConstructor && !declaration.children[i]->has(NodeFlagOverride)) names.insert(declaration.children[i]->text);
 		}
 		for (; base; base = baseClassOf(*base)) {
 			for (size_t i = 1; i < base->children.size(); ++i) {
@@ -612,7 +698,7 @@ private:
 	}
 
 	/// <summary>型を読み、Type のノードを作る。</summary>
-	/// <param name="isOwner">所有者を表す箇所の型、またはクラスの継承元かどうか。その場合は、クラスでなければならない。</param>
+	/// <param name="isOwner">所有者を表す箇所の型、または継承元かどうか。その場合は、クラスまたはインタフェースでなければならない。</param>
 	Node* readType(Reader& payload, bool isOwner = false)
 	{
 		const std::string_view name = payload.text();
@@ -634,10 +720,11 @@ private:
 	std::set<std::string_view> packageNames_;
 	std::unordered_map<std::string, Type> types_; // キーは「パッケージ名.型名」
 	std::unordered_map<std::string, ExternalType> externalTypes_; // キーは types_ と同じ
-	std::vector<Node*> unresolved_; // 構造体・列挙・クラスを表す Type のノード
+	std::vector<Node*> unresolved_; // 構造体・列挙・クラス・インタフェースを表す Type のノード
 	std::vector<const Node*> structures_;
 	std::vector<const Node*> classes_;
-	std::set<const Node*> ownerTypes_; // クラスでなければならない箇所の、Type のノード
+	std::vector<const Node*> interfaces_;
+	std::set<const Node*> ownerTypes_; // クラスまたはインタフェースでなければならない箇所の、Type のノード
 	bool allowsOwner_ = false; // クラスを含むバージョンかどうか
 };
 

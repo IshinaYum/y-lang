@@ -14,6 +14,9 @@ constexpr uint64_t maxStructureSize = INT32_MAX;
 // オブジェクトの先頭にある、型の情報へのポインタの配置
 constexpr TypeLayout objectHeader{ 8, 8 };
 
+// オブジェクトの中にある、インタフェースの表へのポインタの配置
+constexpr TypeLayout tablePointer{ 8, 8 };
+
 /// <summary>構造体ではない型の配置を返す。</summary>
 TypeLayout scalarLayout(yca::ValueType type)
 {
@@ -44,11 +47,11 @@ TypeLayout scalarLayout(yca::ValueType type)
 	case ValueType::VariablePointer:
 	case ValueType::FunctionPointer:
 	case ValueType::Class:
+	case ValueType::Interface:
 		return { 8, 8 };
 	case ValueType::None:
 	case ValueType::Unknown:
 	case ValueType::Struct:
-	case ValueType::Interface:
 		break;
 	}
 	throw FatalError(ExitCode::InternalError, "内部エラーが発生しました（サイズの決まらない型です）");
@@ -144,15 +147,36 @@ TypeLayout Layouts::ofObject(const yca::INode& declaration)
 	}
 	for (auto item = classes.rbegin(); item != classes.rend(); ++item) {
 		const yca::INode& current = **item;
+		const std::string description = "クラス '" + std::string(textOf(current)) + "' のオブジェクト";
+		for (const yca::INode* target : newInterfacesOf(current)) {
+			interfaceOffsets_.emplace(std::pair(&current, target), append(result, tablePointer, description));
+		}
 		for (uint32_t i = 1; i < current.getChildCount(); ++i) {
 			const yca::INode& member = *current.getChild(i);
 			if (!isStoredProperty(member)) continue;
-			offsets_.emplace(&member, append(result, of(member), "クラス '" + std::string(textOf(current)) + "' のオブジェクト"));
+			offsets_.emplace(&member, append(result, of(member), description));
 		}
 		result.size = alignTo(result.size, result.alignment);
 		structures_.emplace(&current, result);
 	}
 	return result;
+}
+
+uint64_t Layouts::interfaceOffset(const yca::INode& declaration, const yca::INode& target)
+{
+	ofObject(declaration);
+	for (const yca::INode* current = &declaration; current; current = baseClassOf(*current)) {
+		if (current->getKind() != yca::NodeKind::ReferenceClass) {
+			if (const auto found = interfaceOffsets_.find({ current, &target }); found != interfaceOffsets_.end()) return found->second;
+			continue;
+		}
+		const yca::INode* const types = current->getChild(0);
+		for (uint32_t i = 0; types && i < types->getChildCount(); ++i) {
+			const yca::INode& type = *types->getChild(i);
+			if (type.getTypeDeclaration() == &target) return type.getIntegerValue();
+		}
+	}
+	throw FatalError(ExitCode::InternalError, "内部エラーが発生しました（インタフェースの表の位置が決まっていません）");
 }
 
 uint64_t Layouts::propertyOffset(const yca::INode& declaration, const yca::INode& property)
