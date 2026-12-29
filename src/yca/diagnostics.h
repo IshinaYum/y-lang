@@ -130,6 +130,7 @@ enum class ErrorCode : uint32_t {
 	InterfacePropertyMismatch = 0x0003004f,
 	InterfaceSetterAccess = 0x00030050,
 	InheritedMemberName = 0x00030051,
+	ElementWithoutOwner = 0x00030052,
 	BaseConstructorNotFound = 0x00030053,
 	InvalidFieldType = 0x00030054,
 	EmptyStruct = 0x00030055,
@@ -150,6 +151,11 @@ enum class ErrorCode : uint32_t {
 	ExternClassType = 0x00030064,
 	ConstructorName = 0x00030065,
 	InvalidOverride = 0x00030066,
+	ConstElementModified = 0x00030067,
+	ArrayTypeUnknown = 0x00030068,
+	NestedArray = 0x00030069,
+	IndexOfNonArray = 0x0003006a,
+	IndexTypeMismatch = 0x0003006b,
 
 	IfTypeConverted = 0x00040001,
 };

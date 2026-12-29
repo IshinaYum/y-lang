@@ -1534,14 +1534,14 @@ public:
 			"public func entrypoint(): int32 { const $w: MyWindow = new(); w.caption = \"x\"; if (w.caption == \"caption\") w.value() else 1 }\n");
 	}
 
-	/// <summary>クラスを使わないプログラムは、オブジェクトのための関数をインポートしないこと。</summary>
+	/// <summary>クラスも配列も使わないプログラムは、オブジェクトのための関数をインポートしないこと。</summary>
 	TEST_METHOD(UnusedRuntime)
 	{
-		for (const bool usesClass : { false, true }) {
+		for (const std::string declaration : { "", "internal class C { } ", "internal func f(a: int8[]) { } ", "internal func f() { const $a: int8[] = new(1); } " }) {
 			const TemporaryDirectory directory;
-			const std::filesystem::path executable = compile(directory, std::string("package t; ") + (usesClass ? "internal class C { } " : "") + "public func entrypoint(): int32 { 0 }", false);
+			const std::filesystem::path executable = compile(directory, "package t; " + declaration + "public func entrypoint(): int32 { 0 }", false);
 			const std::string content = yc::readSourceFile(executable.wstring());
-			Assert::AreEqual(usesClass, content.find("HeapAlloc") != std::string::npos);
+			Assert::AreEqual(!declaration.empty(), content.find("HeapAlloc") != std::string::npos);
 		}
 	}
 
@@ -1561,6 +1561,176 @@ public:
 			const ProcessResult result = runCompiler(L"main.y", directory);
 			Assert::AreEqual(3, result.exitCode, widen(result.error).c_str());
 			Assert::IsTrue(result.error.starts_with("yc: error: ") && result.error.find(message) != std::string::npos, widen(result.error).c_str());
+		}
+	}
+};
+
+/// <summary>配列のテスト。</summary>
+TEST_CLASS(ArrayTests)
+{
+public:
+	/// <summary>すべての種類の要素の、既定値、リテラル、読み書き。</summary>
+	TEST_METHOD(ElementTypes)
+	{
+		CheckProgram program("internal struct Small { a: int8; b: int8; c: int8; }\ninternal struct Large { a: int64; s: Small; b: double; }\ninternal enum Kind { A = 1, B, C }\n");
+		// 型、値を 3 つ、0 の値
+		const std::vector<std::vector<std::string>> types = {
+			{ "bool", "true", "(one() == 2)", "true", "false" }, { "int8", "-1i8", "2i8", "-128i8", "0i8" }, { "uint8", "255u8", "2u8", "3u8", "0u8" },
+			{ "int16", "-1i16", "2i16", "300i16", "0i16" }, { "uint16", "65535u16", "2u16", "3u16", "0u16" }, { "int32", "-1", "one() + 1", "70000", "0" },
+			{ "uint32", "4294967295u32", "2u32", "3u32", "0u32" }, { "int64", "-1i64", "2i64", "5000000000i64", "0i64" }, { "uint64", "18446744073709551615u64", "2u64", "3u64", "0u64" },
+			{ "float", "1.5f32", "-2.5f32", "3f32", "0f32" }, { "double", "1.5", "-2.5", "1e300", "0.0" },
+			{ "char8", "cast<char8>(97)", "cast<char8>(98)", "cast<char8>(255)", "cast<char8>(0)" }, { "char16", "cast<char16>(97)", "cast<char16>(12354)", "cast<char16>(65535)", "cast<char16>(0)" },
+			{ "char32", "cast<char32>(97)", "cast<char32>(128512)", "cast<char32>(1)", "cast<char32>(0)" }, { "string8", "\"a\"u8", "\"bc\"u8", "\"\"u8", "" },
+			{ "string16", "\"a\"u16", "\"bc\"u16", "\"\"u16", "" }, { "string32", "\"a\"u32", "\"bc\"u32", "\"\"u32", "" },
+			{ "handle", "cast<handle>(1)", "cast<handle>(2)", "cast<handle>(-1)", "cast<handle>(0)" }, { "Kind", "Kind.A", "Kind.B", "Kind.C", "" },
+		};
+		for (const auto& type : types) {
+			program.statement("const $a: " + type[0] + "[] = [" + type[1] + ", " + type[2] + ", " + type[3] + "];");
+			program.check("a.length == 3i64 && a[0] == " + type[1] + " && a[one()] == " + type[2] + " && a[2] == " + type[3]);
+			program.statement("const $b: " + type[0] + "[] = new(one() + 2);");
+			if (!type[4].empty()) program.check("b[0] == " + type[4] + " && b[1] == " + type[4] + " && b[2] == " + type[4]);
+			program.statement("b[0] = a[0]; b[2] = a[2]; b[1] = " + type[2] + ";");
+			program.check("b.length == 3i64 && b[0] == a[0] && b[1] == a[1] && b[2] == a[2]");
+			program.nextFunction();
+		}
+		// 構造体。前後の要素を書き換えないこと
+		program.statement("const $s: Small[] = [{ a = 1i8, c = 3i8 }, { b = 5i8 }, { a = 7i8 }]; s[1].a = 4i8; s[1].c += 6i8; s[one()].b++;");
+		program.check("s[0].a == 1i8 && s[0].b == 0i8 && s[0].c == 3i8 && s[1].a == 4i8 && s[1].b == 6i8 && s[1].c == 6i8 && s[2].a == 7i8 && s[2].b == 0i8");
+		program.statement("s[2] = s[0]; s[0] = { b = 9i8 };");
+		program.check("s[2].a == 1i8 && s[2].c == 3i8 && s[0].a == 0i8 && s[0].b == 9i8 && s[1].a == 4i8");
+		program.statement("const $l: Large[] = new(3); l[1] = { a = 1i64, s = s[1], b = 2.5 }; var copy = l[1]; l[1].s.b = 8i8; l[2].s = l[1].s;");
+		program.check("l[0].a == 0i64 && l[0].b == 0.0 && l[1].a == 1i64 && l[1].b == 2.5 && l[2].a == 0i64 && l[2].s.b == 8i8 && l[2].s.a == 4i8 && copy.s.b == 6i8");
+		program.run();
+	}
+
+	/// <summary>引数・戻り値・プロパティと、所有権の受け渡し。</summary>
+	TEST_METHOD(Ownership)
+	{
+		CheckProgram program(
+			"internal func sum(v: array<const int32>): int32 { var total = 0; for (var i: int64 = 0; i < v.length; ++i) { total += v[i]; } total }\n"
+			"internal func $make(n: int32): int32[] { const $r: int32[] = new(n); for (var i = 0; i < n; ++i) { r[i] = i; } $r }\n"
+			"internal func $literal(n: int32): array<const int32> { if (n > 0) { return [n]; } [1, 2] }\n"
+			"internal func drop($v: int32[]): int32 { sum(v) }\n"
+			"internal func fill(v: int32[], n: int32) { for (var i: int64 = 0; i < v.length; ++i) { v[i] = n; } }\n"
+			"internal func same(v: int32[]): int32[] { v }\n"
+			"internal class Box {\n"
+			"	public prop $items: int32[] = [1, 2, 3];\n	public prop flag: int8 = 1i8;\n	public prop kind: int32 = 0;\n"
+			"	public Box() { }\n	public Box($v: int32[]) { items = $v; kind = 1; }\n	public Box(v: array<const int32>, n: int32) { items = new(n); items[0] = v[0]; kind = 2; }\n"
+			"	public prop view: int32[] { get { items } }\n	public method $copy(): int32[] { [items[0], items[1]] }\n"
+			"}\n");
+		program.statement("const $a: int32[] = [10, 22, 5];");
+		program.check("sum(a) == 37 && drop([4, 5]) == 9 && drop(new(3)) == 0 && drop($make(4)) == 6 && sum(make(5)) == 10 && make(5)[4] == 4 && make(7).length == 7i64");
+		program.check("sum(literal(9)) == 9 && sum(literal(0)) == 3");
+		program.statement("fill(a, 7); same(a)[1] = 1;");
+		program.check("a[0] == 7 && a[1] == 1 && a[2] == 7");
+		program.statement("var $c: array<const int32> = $make(4); const before = sum(c); c = [5]; const between = sum(c); c = $a;");
+		program.check("before == 6 && between == 5 && sum(c) == 15");
+		program.statement("const $b: Box = new(); b.items[1] = 9; b.view[2] += 1; const $d: int32[] = b.$copy();");
+		program.check("sum(b.items) == 14 && sum(d) == 10 && b.items.length == 3i64 && d.length == 2i64");
+		program.statement("b.items = $d; const first = sum(b.items); b.items = new(0);");
+		program.check("first == 10 && b.items.length == 0i64 && sum(b.items) == 0");
+		program.statement("const $e: Box = new($make(3)); const $f: Box = new(c, 2);");
+		program.check("e.kind == 1 && sum(e.items) == 3 && f.kind == 2 && f.items[0] == 7 && f.items[1] == 0");
+		program.run();
+	}
+
+	/// <summary>評価の順序と、1 回だけ評価すること。</summary>
+	TEST_METHOD(EvaluationOrder)
+	{
+		CheckProgram program(std::string(traceDeclarations)
+			+ "internal func at(a: int32[], n: uint32): int32[] { log(n); a }\ninternal func value(i: int32, n: uint32): int32 { log(n); i }\n");
+		program.statement("const $a: int32[] = new(3);");
+		const auto check = [&](const std::string& statement, const std::string& order, const std::string& condition) {
+			program.statement("Log.order = 0u64; " + statement);
+			program.check("Log.order == " + order + "u64 && " + condition);
+		};
+		check("at(a, 1u32)[value(0, 2u32)] = value(5, 3u32);", "123", "a[0] == 5");
+		check("at(a, 1u32)[value(0, 2u32)] += value(6, 3u32);", "123", "a[0] == 11");
+		check("at(a, 1u32)[value(1, 2u32)]++;", "12", "a[1] == 1");
+		check("const c = --at(a, 1u32)[value(1, 2u32)];", "12", "a[1] == 0 && c == 0");
+		check("const $l: int32[] = [value(7, 1u32), 8, value(9, 2u32)];", "12", "l[0] == 7 && l[1] == 8 && l[2] == 9");
+		check("const $n: int32[] = new(value(2, 4u32));", "4", "n.length == 2i64");
+		program.run();
+	}
+
+	/// <summary>リテラルの途中で抜ける場合と、要素が多い場合。</summary>
+	TEST_METHOD(Literals)
+	{
+		std::string numbers, texts;
+		for (int i = 0; i < 1000; ++i) numbers += (i == 0 ? "" : ", ") + (i == 500 ? "n" : std::to_string(i));
+		for (int i = 0; i < 50; ++i) texts += (i == 0 ? "\"" : ", \"") + std::string(i, 'x') + "\"";
+		CheckProgram program("internal func early(n: int32): int32 { const $a: int32[] = [1, 2, 3, 4, if (n > 0) { return 7; } else { 2 }, 3]; a[4] }\n"
+			"internal func skip(n: int32): int32 { var total = 0; for (var i = 0; i < n; ++i) { const $a: int32[] = [i, if (i == 1) { continue; } else if (i == 3) { break; } else i]; total += a[1]; } total }\n"
+			"internal func numbers(n: int32): bool { const $a: int32[] = [" + numbers + "]; if (a.length != 1000i64 || a[500] != n) { return false; } a[500] = 500; for (var i = 0; i < 1000; ++i) { if (a[i] != i) { return false; } } true }\n"
+			"internal func texts(): bool { const $a: array<const string> = [" + texts + "]; a.length == 50i64 && a[0] == \"\" && a[3] == \"xxx\" && a[49] != a[48] }\n");
+		program.check("early(1) == 7 && early(0) == 2 && skip(6) == 2 && skip(1) == 0");
+		program.check("numbers(3) && numbers(-1) && texts()");
+		program.run();
+	}
+
+	/// <summary>使い終わった配列のメモリを、すべて 1 回だけ解放すること。</summary>
+	TEST_METHOD(Release)
+	{
+		CheckProgram program(
+			"import \"kernel32.dll\" { internal func GetProcessHeap(): handle; internal func HeapValidate(h: handle, f: uint32, p: handle): int32; internal func HeapSummary(h: handle, f: uint32, p: handle): int32; }\n"
+			"internal struct Summary { size: uint32; allocated: uint64; committed: uint64; reserved: uint64; maximum: uint64; }\n"
+			"internal func used(): uint64 { var s: Summary = { size = 40u32 }; if (HeapSummary(GetProcessHeap(), 0u32, addressof(s)) == 0) { return 0u64; } s.allocated }\n"
+			"internal class Box { public prop $items: int64[] = new(10000); }\n"
+			"internal func $make(): int64[] { new(10000) }\ninternal func drop($v: int64[]) { }\n"
+			"internal func $pick(b: bool): int64[] { const $x: int64[] = new(10000); const $y: int64[] = new(10000); if (b) $x else $y }\n"
+			"internal func leave(n: int32): int64 { const $v: int64[] = $make(); const $w: int64[] = [v[0], if (n > 0) { return 1i64; } else 2i64, 3i64]; w.length }\n"
+			"internal func cycle(i: int32) {\n"
+			"	make(); drop($make()); drop(new(10000)); make().length; const $p: int64[] = $pick(i < 100); var $q: int64[] = new(10000); q = $p; q = new(10000);\n"
+			"	const $b: Box = new(); b.items = $q; b.items = $make(); leave(i - 100);\n"
+			"}\n");
+		program.statement("cycle(1); const before = used(); for (var i = 0; i < 200; ++i) { cycle(i); } const after = used();");
+		program.check("before != 0u64 && after < before + 400000u64");
+		program.check("HeapValidate(GetProcessHeap(), 0u32, cast<handle>(0)) != 0");
+		program.run();
+	}
+
+	/// <summary>範囲外の添え字と要素数で、異常終了すること。</summary>
+	TEST_METHOD(Traps)
+	{
+		const std::vector<std::string> cases = { "a[n + 2];", "a[-n];", "a[n + 2] = 1;", "a[-n] += 1;", "a[n + 2]++;", "a[9223372036854775807i64];", "a[-9223372036854775808i64] = 1;", "s[n + 2].y;", "s[n + 2].y = 1i8;",
+			"s[-n] = { x = 1 };", "a[3];", "e[0];", "e[n - 1] = 1;", "make(0i64)[0];",
+			// 範囲の検査は、右側の式より先
+			"a[n + 2] = quit();",
+			"make(-1i64 * n);", "make(9223372036854775807i64);", "make(2305843009213693952i64 * n);", "make(4611686018427387904i64);", "make(1099511627776i64);" };
+		std::string source = "package t;\n"
+			"import \"kernel32.dll\" { internal func GetEnvironmentVariableW(name: string16, buffer: handle, size: uint32): uint32; internal func ExitProcess(code: uint32); internal func MulDiv(a: int32, b: int32, c: int32): int32; }\n"
+			"internal struct S { x: int32; y: int8; }\ninternal func quit(): int32 { ExitProcess(9u32); 0 }\ninternal func $make(n: int64): int64[] { new(n) }\n"
+			"public func entrypoint(): int32 {\n	const n = MulDiv(1, 1, 1); const $a: int32[] = new(3); const $s: S[] = new(3); const $e: int32[] = new(0); a[n + 1] = 1; s[n - 1].y = 1i8;\n"
+			"	const number = GetEnvironmentVariableW(\"YC_TEST_CASE\"u16, cast<handle>(0), 0u32);\n";
+		for (size_t i = 0; i < cases.size(); ++i) source += "\tif (number == " + std::to_string(i + 2) + "u32) { " + cases[i] + " }\n";
+		source += "\t0\n}\n";
+		for (const bool optimize : { false, true }) {
+			const TemporaryDirectory directory;
+			const std::filesystem::path executable = compile(directory, source, optimize);
+			Assert::AreEqual(0, runProcess(executable, L"", directory).exitCode);
+			for (size_t i = 0; i < cases.size(); ++i) {
+				SetEnvironmentVariableW(L"YC_TEST_CASE", std::wstring(i + 1, L'x').c_str());
+				const int exitCode = runProcess(executable, L"", directory).exitCode;
+				SetEnvironmentVariableW(L"YC_TEST_CASE", nullptr);
+				Assert::AreEqual(trapExitCode, exitCode, (std::wstring(optimize ? L"-O2 " : L"-O0 ") + widen(cases[i])).c_str());
+			}
+		}
+	}
+
+	/// <summary>別のソースの、配列を使う宣言。</summary>
+	TEST_METHOD(MultipleSources)
+	{
+		for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g ", L"-g -O2 " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"main.y", "package app; using lib;\npublic func entrypoint(): int32 { const $a: P[] = $make(2); a[1].x = 5; const $h: Holder = new($a); const $n: array<const int32> = [1, 2]; const $c: Holder = new($n);\n"
+				"	const i: Source = h; total(h.items) + i.read()[0].x + c.count }");
+			directory.write(L"lib.y", "package lib;\npublic struct P { x: int32; }\npublic interface Source { method read(): array<const P>; }\n"
+				"public class Holder: Source { public prop $items: P[] = new(1); public prop count: int32 = 0; public Holder($p: P[]) { items = $p; } public Holder($n: array<const int32>) { count = n[0] + n[1]; }\n"
+				"	public method read(): array<const P> { items } }\n"
+				"public func $make(n: int32): P[] { const $r: P[] = new(n); r[0].x = 10; $r }\npublic func total(p: array<const P>): int32 { p[0].x + p[1].x }\n");
+			const ProcessResult result = runCompiler(option + L"main.y lib.y", directory);
+			Assert::AreEqual(0, result.exitCode, widen(result.error).c_str());
+			Assert::AreEqual(28, runProcess(directory.path() / L"main.exe", L"", directory).exitCode, option.c_str());
 		}
 	}
 };

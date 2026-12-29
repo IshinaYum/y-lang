@@ -17,6 +17,7 @@ constexpr std::string_view magic = "YLANGMD1";
 constexpr uint16_t functionMajorVersion = 1;
 constexpr uint16_t typeMajorVersion = 2;
 constexpr uint16_t classMajorVersion = 3;
+constexpr uint16_t arrayMajorVersion = 4;
 constexpr uint16_t minorVersion = 0;
 constexpr size_t headerSize = 24;
 
@@ -266,6 +267,12 @@ public:
 		return usesClasses_;
 	}
 
+	/// <summary>ここまでに、宣言の中で配列を使用したかどうかを返す。</summary>
+	bool usesArrays() const
+	{
+		return usesArrays_;
+	}
+
 	/// <summary>ここまでに使われた、別の DLL の型を返す。</summary>
 	const ExternalTypes& externalTypes() const
 	{
@@ -345,20 +352,24 @@ private:
 	/// <summary>式や宣言のノードが表す型の名前を追加する。</summary>
 	void appendType(std::string& payload, const yca::INode& node)
 	{
-		const yca::INode* const declaration = node.getTypeDeclaration();
-		if (!declaration) {
-			appendString(payload, primitiveTypeName(node.getType()));
-			return;
-		}
-		appendDeclaredType(payload, *declaration);
+		if (node.getType() == yca::ValueType::Array) usesArrays_ = true;
+		const yca::INode* const declaration = (node.getType() == yca::ValueType::Array ? elementOf(node) : node).getTypeDeclaration();
+		if (declaration) addDeclaration(*declaration);
+		appendString(payload, program_.typeNameOf(node));
 	}
 
 	/// <summary>構造体・列挙・クラス・インタフェースの宣言が表す型の名前を追加する。</summary>
 	void appendDeclaredType(std::string& payload, const yca::INode& declaration)
 	{
+		addDeclaration(declaration);
+		appendString(payload, program_.declaredNameOf(declaration));
+	}
+
+	/// <summary>使った型の宣言から、メタデータのバージョンと、別の DLL の型を記録する。</summary>
+	void addDeclaration(const yca::INode& declaration)
+	{
 		if (isClass(declaration) || isInterface(declaration)) usesClasses_ = true;
 		const TypeOwner& owner = program_.ownerOf(declaration);
-		appendString(payload, program_.declaredNameOf(declaration));
 		if (!owner.library.empty()) externalTypes_.emplace(owner.package, textOf(declaration), owner.library);
 	}
 
@@ -366,6 +377,7 @@ private:
 	Layouts layouts_;
 	ExternalTypes externalTypes_;
 	bool usesClasses_ = false;
+	bool usesArrays_ = false;
 };
 
 /// <summary>すべてのソースのパッケージと宣言を、名前の UTF-8 のバイト順に集める。</summary>
@@ -446,7 +458,7 @@ std::string createMetadata(const Program& program)
 	const bool hasTypes = !structureRecords.empty() || !enumerationRecords.empty() || !externalRecords.empty();
 	const std::string records = packageRecords + externalRecords + structureRecords + enumerationRecords + interfaceRecords + classRecords + functionRecords;
 	std::string result(magic);
-	append(result, writer.usesClasses() ? classMajorVersion : hasTypes ? typeMajorVersion : functionMajorVersion);
+	append(result, writer.usesArrays() ? arrayMajorVersion : writer.usesClasses() ? classMajorVersion : hasTypes ? typeMajorVersion : functionMajorVersion);
 	append(result, minorVersion);
 	append(result, checkedLength(headerSize + records.size()));
 	append(result, recordCount);

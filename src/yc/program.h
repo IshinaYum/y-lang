@@ -30,6 +30,13 @@ bool isInterface(const yca::INode& node);
 /// <summary>オブジェクトを指す型（クラスまたはインタフェース）かどうかを返す。</summary>
 bool isObject(yca::ValueType type);
 
+/// <summary>クラスまたはインタフェースの型かどうかを返す。</summary>
+bool isClassOrInterface(yca::ValueType type);
+
+/// <summary>配列の要素の型を表すノードを返す。</summary>
+/// <param name="node">型が配列のノード。</param>
+const yca::INode& elementOf(const yca::INode& node);
+
 /// <summary>クラスの継承元のクラスを書いた、型のノードを返す。無い場合は nullptr。</summary>
 const yca::INode* baseTypeOf(const yca::INode& declaration);
 
@@ -131,7 +138,7 @@ public:
 		return symbols_.at(&declaration);
 	}
 
-	/// <summary>式や宣言のノードが表す型の名前を返す。構造体・列挙・クラス・インタフェースの場合は「パッケージ名.型名」。</summary>
+	/// <summary>式や宣言のノードが表す型の名前を返す。構造体・列挙・クラス・インタフェースの場合は「パッケージ名.型名」、配列の場合は「array&lt;const 要素の型の名前&gt;」の形。</summary>
 	std::string typeNameOf(const yca::INode& node) const;
 
 	/// <summary>構造体・列挙・クラス・インタフェースの宣言の、「パッケージ名.型名」の形の名前を返す。</summary>
@@ -173,6 +180,12 @@ public:
 		return usesClasses_;
 	}
 
+	/// <summary>配列を使うかどうかを返す。</summary>
+	bool usesArrays() const noexcept
+	{
+		return usesArrays_;
+	}
+
 	/// <summary>構造体・列挙・クラス・インタフェースの宣言から、定義している場所を返す。</summary>
 	const TypeOwner& ownerOf(const yca::INode& type) const
 	{
@@ -195,6 +208,12 @@ public:
 	static std::string importSymbol(std::string_view library, std::string_view name);
 
 private:
+	/// <summary>配列を使う式または宣言が、ソースにあるかどうかを調べる。</summary>
+	bool findArray() const;
+
+	/// <summary>シンボル名に使う、引数の型の名前を返す。</summary>
+	std::string symbolTypeNameOf(const yca::INode& parameter) const;
+
 	/// <summary>import 宣言 1 つの関数を登録する。</summary>
 	void addImport(const yca::INode& declaration);
 
@@ -231,6 +250,7 @@ private:
 	std::map<std::string, ImportedNames> imports_;
 	const yca::INode* entrypoint_ = nullptr;
 	bool usesClasses_ = false;
+	bool usesArrays_ = false;
 };
 
 } // namespace yc

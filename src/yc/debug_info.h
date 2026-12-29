@@ -76,7 +76,11 @@ private:
 	/// <param name="declaration">構造体・列挙・クラスの宣言。それ以外の型の場合は nullptr。</param>
 	llvm::DIType* typeOf(yca::ValueType type, const yca::INode* declaration = nullptr);
 
-	/// <summary>構造体・列挙・クラスではない型の情報を作る。</summary>
+	/// <summary>配列の型の情報を返す。要素数と最初の要素を持つ構造体へのポインタとして表す。</summary>
+	/// <param name="node">型が配列のノード。</param>
+	llvm::DIType* arrayTypeOf(const yca::INode& node);
+
+	/// <summary>構造体・列挙・クラス・配列ではない型の情報を作る。</summary>
 	llvm::DIType* createType(yca::ValueType type);
 
 	/// <summary>構造体またはクラスのオブジェクトの情報を、フィールドの無い状態で作る。</summary>
@@ -95,6 +99,7 @@ private:
 	const Program& program_;
 	Layouts& layouts_;
 	std::map<std::pair<yca::ValueType, const yca::INode*>, llvm::DIType*> types_;
+	std::map<std::string, llvm::DIType*> arrayTypes_; // キーは、要素の型の DLL のファイル名と、配列の型の名前
 	std::vector<std::pair<const yca::INode*, llvm::DICompositeType*>> incompleteStructures_;
 };
 

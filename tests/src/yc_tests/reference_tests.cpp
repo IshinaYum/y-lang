@@ -560,6 +560,59 @@ public:
 		}
 	}
 
+	/// <summary>配列を、DLL と EXE の間で受け渡し、もう一方で破棄すること。</summary>
+	TEST_METHOD(Arrays)
+	{
+		constexpr std::string_view base = "package base; public struct P { x: int32; y: int8; } public enum E { A, B }\n";
+		constexpr std::string_view middle = "package middle; using base;\n"
+			"public interface Source { method read(): array<const P>; prop size: int64; }\n"
+			"public class Box: Source {\n"
+			"	public prop $items: P[]; public prop $names: array<const string> = [\"a\", \"bc\"]; public prop kind: int32;\n"
+			"	public Box($p: P[]) { items = $p; kind = 1; }\n"
+			"	public Box($p: array<const int32>) { items = new(p.length); items[0].x = p[0]; kind = 2; }\n"
+			"	public Box(p: array<const P>, n: int8) { items = [p[0]]; kind = 3; }\n"
+			"	public method read(): array<const P> { items } public prop size: int64 { get { items.length } set { items = new(value); } }\n"
+			"}\n"
+			"public func $make(n: int32): P[] { const $r: P[] = new(n); r[0] = { x = n, y = 1i8 }; $r }\n"
+			"public func drop($p: array<const P>): int32 { p[0].x }\n"
+			"public func total(v: array<const int32>): int32 { var t = 0; for (var i: int64 = 0; i < v.length; ++i) { t += v[i]; } t }\n"
+			"public func count(v: E[]): int64 { v.length }\n";
+		constexpr std::string_view main = "package app; using base; using middle;\n"
+			"import \"kernel32.dll\" { internal func GetProcessHeap(): handle; internal func HeapValidate(h: handle, f: uint32, p: handle): int32; }\n"
+			"internal class Own: Source { private prop $data: P[] = [{ x = 6 }]; public method read(): array<const P> { data } public prop size: int64 { get { data.length } set { } } }\n"
+			"internal class Sub: Box { public Sub($p: P[]): base($p) { } }\n"
+			"internal func measure(s: Source): int32 { s.read()[0].x + cast<int32>(s.size) }\n"
+			"internal func run(): int32 {\n"
+			"	const $a: P[] = $make(4); if (a.length != 4i64 || a[0].x != 4 || a[0].y != 1i8 || a[3].x != 0) { return 1; }\n"
+			"	if (drop($a) != 4 || drop([{ x = 8 }]) != 8 || drop($make(3)) != 3) { return 2; } const $t: int32[] = [1, 2, 3]; if (total(t) != 6) { return 2; } 0\n"
+			"}\n"
+			"internal func objects(): int32 {\n"
+			"	const $b: Box = new($make(2)); const $n: array<const int32> = [9, 8, 7]; const $c: Box = new($n); const $d: Box = new(b.items, 1i8); const $o: Own = new(); const $s: Sub = new([{ x = 3 }]); const $e: E[] = [E.B, E.A]; if (count(e) != 2i64) { return 7; }\n"
+			"	if (b.kind != 1 || c.kind != 2 || d.kind != 3 || s.kind != 1 || measure(b) != 4 || measure(c) != 12 || measure(d) != 3 || measure(o) != 7 || measure(s) != 4) { return 3; }\n"
+			"	b.size = 5; b.items[4].x = 2; if (b.read()[4].x != 2 || b.names[1] != \"bc\" || b.names.length != 2i64) { return 4; }\n"
+			"	b.items = $make(1); b.names = [\"z\"]; if (measure(b) != 2 || b.names[0] != \"z\") { return 5; } 0\n"
+			"}\n"
+			"public func entrypoint(): int32 { const first = run(); if (first != 0) { return first; } const second = objects(); if (second != 0) { return second; } if (HeapValidate(GetProcessHeap(), 0u32, cast<handle>(0)) == 0) { return 6; } 0 }\n";
+		for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"base.y", base);
+			directory.write(L"middle.y", middle);
+			directory.write(L"main.y", main);
+			compile(option + L"--target=dll base.y", directory);
+			compile(option + L"--target=dll -r base.dll middle.y", directory);
+			compile(option + L"-r middle.dll -r base.dll main.y", directory);
+			Assert::AreEqual(0, run(L"main.exe", directory), option.c_str());
+			// 要素の型のある DLL を参照していない場合
+			directory.write(L"user.y", "package app; using middle; public func entrypoint(): int32 { drop(make(1)); 0 }");
+			const ProcessResult result = runCompiler(option + L"-r middle.dll user.y", directory);
+			Assert::IsTrue(result.exitCode == 1 && result.error.find("Y0003005c") != std::string::npos, option.c_str());
+			// 使わない場合は、参照しなくてよい
+			directory.write(L"user.y", "package app; using middle; public func entrypoint(): int32 { const $v: int32[] = [4, 5]; total(v) }");
+			compile(option + L"-r middle.dll user.y", directory);
+			Assert::AreEqual(9, run(L"user.exe", directory), option.c_str());
+		}
+	}
+
 	/// <summary>メタデータが壊れている、または対応していないバージョンの DLL。</summary>
 	TEST_METHOD(BrokenMetadata)
 	{
@@ -572,7 +625,7 @@ public:
 		Assert::IsTrue(position != std::string::npos);
 
 		std::string content = library;
-		content[position + 8] = 4; // majorVersion
+		content[position + 8] = 5; // majorVersion
 		directory.write(L"version.dll", content);
 		assertFailure(3, "対応していません", L"-r version.dll main.y", directory);
 		content = library;

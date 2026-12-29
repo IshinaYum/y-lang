@@ -175,6 +175,7 @@ enum class ValueType : uint32_t {
 	FunctionPointer = 23, // addressof（関数）の結果
 	Class = 24, // クラス。値はオブジェクトへのポインタ。宣言は INode::getTypeDeclaration
 	Interface = 25, // インタフェース
+	Array = 26, // 配列。値はオブジェクトへのポインタ。INode::getTypeDeclaration は、要素の型を子ノードに持つ Type
 };
 
 /// <summary>
@@ -191,7 +192,7 @@ enum class NodeKind : uint32_t {
 	Function = 5, // 関数名 [ParameterList, 戻り値の型?, Block]。「$」付きの場合は NodeFlagOwner
 	ParameterList = 6, // [Parameter...]
 	Parameter = 7, // 引数名 [型]。「$」付きの場合は NodeFlagOwner
-	Type = 8, // 型名 [型引数?]
+	Type = 8, // 型名 [型引数?]。配列は、「T[]」と書いた場合も「array」 [要素の型]。要素の const は isConstant、「$」は NodeFlagOwner
 	Block = 9, // [文...]。末尾が式そのもの（ExpressionStatement でない）の場合は、それがブロックの値
 	Variable = 10, // 変数名 [型?, 初期値]。「$」付きの場合は NodeFlagOwner
 	ExpressionStatement = 11, // [式]。セミコロンで終わる式
@@ -214,8 +215,8 @@ enum class NodeKind : uint32_t {
 	Binary = 28, // 演算子 [左, 右]
 	Assignment = 29, // 演算子 [左, 右]
 	Call = 30, // [呼び出す式, 引数...]
-	Index = 31, // [式, 添え字]
-	Member = 32, // メンバー名 [式]
+	Index = 31, // [配列, 添え字]
+	Member = 32, // メンバー名 [式]。配列の length の場合、getDeclaration は nullptr
 	Cast = 33, // [型, 式]
 	Error = 34, // 解析できなかった部分
 	Reference = 35, // 参照する DLL のファイル名 [ReferencePackage...]
@@ -241,7 +242,7 @@ enum class NodeKind : uint32_t {
 	Method = 55, // メソッド名 [ParameterList, 戻り値の型?, Block]
 	ClassFunction = 56, // 関数名 [ParameterList, 戻り値の型?, Block]
 	This = 57,
-	New = 58, // [引数...]。getDeclaration は、呼び出すコンストラクタ。クラスがコンストラクタを省略している場合は nullptr
+	New = 58, // [引数...]。getDeclaration は、呼び出すコンストラクタ。クラスがコンストラクタを省略している場合は nullptr。型が Array の場合は、要素数 1 つを引数に持つ
 	Move = 59, // [式]。所有権を移す「$x」（Name または Member）と、所有権を受け取る「$f()」（Call）
 	Interface = 60, // インタフェース名 [BaseList?, InterfaceMethod・InterfaceProperty...]
 	InterfaceMethod = 61, // メソッド名 [ParameterList, 戻り値の型?]
@@ -251,6 +252,7 @@ enum class NodeKind : uint32_t {
 	ReferenceProperty = 65, // プロパティ名 [型, nullptr, nullptr, Setter?]。getIntegerValue は、オブジェクトの先頭からの位置
 	ReferenceConstructor = 66, // クラス名 [ParameterList]
 	ReferenceMethod = 67, // メソッド名または関数名 [ParameterList, 戻り値の型?]。クラスの関数の場合は NodeFlagStatic
+	ArrayLiteral = 68, // [要素...]
 };
 
 /// <summary>アクセス修飾子。Publicted 以降は、クラスのメンバーだけに使う。</summary>
@@ -336,7 +338,10 @@ public:
 	/// <summary>Block の、閉じかっこの位置を返す。それ以外は getLocation と同じ。</summary>
 	virtual Location getEndLocation() const noexcept = 0;
 
-	/// <summary>型が Struct・Enum・Class の場合に、その宣言（Struct・ReferenceStruct・Enum・ReferenceEnum・Class・ReferenceClass）を返す。それ以外は nullptr。</summary>
+	/// <summary>
+	/// 型が Struct・Enum・Class・Interface の場合に、その宣言（Struct・ReferenceStruct・Enum・ReferenceEnum・Class・ReferenceClass・Interface・ReferenceInterface）を返す。
+	/// Array の場合は、配列の型を書いた Type を返す。同じ型でも、書いた場所によって違うノードになるので、ポインタで比べてはならない。それ以外は nullptr。
+	/// </summary>
 	virtual const INode* getTypeDeclaration() const noexcept = 0;
 
 	/// <summary>宣言の修飾（NodeFlag の組み合わせ）を返す。</summary>

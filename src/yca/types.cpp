@@ -102,11 +102,23 @@ std::vector<const Node*> orderDeclarations(const std::vector<const Node*>& start
 
 } // namespace
 
-std::string_view typeName(Type type)
+bool Type::isSameArray(const Type& other) const
 {
+	if (!declaration || !other.declaration) return false;
+	const Node& element = elementOf(*this);
+	const Node& otherElement = elementOf(other);
+	return element.type == otherElement.type && element.isConst == otherElement.isConst && element.has(NodeFlagOwner) == otherElement.has(NodeFlagOwner);
+}
+
+std::string typeName(Type type)
+{
+	if (type.kind == ValueType::Array) {
+		const Node& element = elementOf(type);
+		return std::string("array<") + (element.isConst ? "const " : "") + (element.has(NodeFlagOwner) ? "$" : "") + typeName(element.type) + ">";
+	}
 	if (type.declaration) return type.declaration->text;
 	for (const TypeEntry& entry : entries) {
-		if (entry.type == type.kind) return entry.name;
+		if (entry.type == type.kind) return std::string(entry.name);
 	}
 	if (type == ValueType::VariablePointer) return "変数ポインタ";
 	if (type == ValueType::FunctionPointer) return "関数ポインタ";
@@ -167,7 +179,13 @@ bool canConvert(Type from, Type to)
 	if (from == ValueType::Float) return to == ValueType::Double;
 	if (isPointer(from)) return to == ValueType::Handle;
 	if (from.kind == ValueType::Class && to.kind == ValueType::Class) return isSameOrDerived(*from.declaration, *to.declaration);
-	if (isObject(from) && to.kind == ValueType::Interface) return implements(*from.declaration, *to.declaration);
+	if (from.kind == ValueType::Array && to.kind == ValueType::Array) {
+		// 要素を変更できない配列としては、どちらの配列も使える
+		const Node& element = elementOf(from);
+		const Node& target = elementOf(to);
+		return target.isConst && element.type == target.type && element.has(NodeFlagOwner) == target.has(NodeFlagOwner);
+	}
+	if (isClassOrInterface(from) && to.kind == ValueType::Interface) return implements(*from.declaration, *to.declaration);
 	if (!isInteger(from)) return false;
 
 	const uint32_t bits = integerBits(from);
@@ -218,9 +236,24 @@ bool isInterface(const Node& declaration)
 	return declaration.kind == NodeKind::Interface || declaration.kind == NodeKind::ReferenceInterface;
 }
 
-bool isObject(Type type)
+bool isClassOrInterface(Type type)
 {
 	return type.kind == ValueType::Class || type.kind == ValueType::Interface;
+}
+
+bool isObject(Type type)
+{
+	return isClassOrInterface(type) || type.kind == ValueType::Array;
+}
+
+const Node& elementOf(Type array)
+{
+	return *array.declaration->children[0];
+}
+
+Type withoutArray(Type type)
+{
+	return type.kind == ValueType::Array ? elementOf(type).type : type;
 }
 
 bool isVisibleOutside(Access access)

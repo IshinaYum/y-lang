@@ -12,10 +12,11 @@ namespace yca {
 namespace {
 
 constexpr std::string_view magic = "YLANGMD1";
-// 関数だけのメタデータ、構造体・列挙を含むメタデータ、クラスを含むメタデータのバージョン
+// 関数だけのメタデータ、構造体・列挙を含むメタデータ、クラスを含むメタデータ、配列を含むメタデータのバージョン
 constexpr uint16_t functionMajorVersion = 1;
 constexpr uint16_t typeMajorVersion = 2;
 constexpr uint16_t classMajorVersion = 3;
+constexpr uint16_t arrayMajorVersion = 4;
 
 constexpr uint16_t packageKind = 1;
 constexpr uint16_t functionKind = 2;
@@ -56,6 +57,9 @@ constexpr Access visibilities[] = {
 
 // 参照する側からは見えない関数
 constexpr std::string_view entrypointName = "entrypoint";
+
+/// <summary>メタデータの中での、配列の型の書き方の先頭。</summary>
+constexpr std::string_view arrayBegin = "array<";
 
 /// <summary>メタデータを読めない場合に投げる例外。readMetadata の外には出さない。</summary>
 struct MetadataError {
@@ -178,8 +182,9 @@ public:
 		Reader reader(metadata);
 		require(reader.bytes(magic.size()) == magic);
 		const uint16_t majorVersion = reader.integer<uint16_t>();
-		if (majorVersion < functionMajorVersion || majorVersion > classMajorVersion) throw MetadataError{ Status::UnsupportedMetadata };
-		allowsOwner_ = majorVersion == classMajorVersion;
+		if (majorVersion < functionMajorVersion || majorVersion > arrayMajorVersion) throw MetadataError{ Status::UnsupportedMetadata };
+		allowsOwner_ = majorVersion >= classMajorVersion;
+		allowsArray_ = majorVersion >= arrayMajorVersion;
 		const uint16_t lastKind = allowsOwner_ ? interfaceKind : majorVersion == typeMajorVersion ? externalTypeKind : functionKind;
 		allowsUnknown_ = reader.integer<uint16_t>() != 0;
 		require(reader.integer<uint32_t>() == metadata.size());
@@ -429,7 +434,7 @@ private:
 			constructor->access = readAccess(payload);
 			constructor->children = { readParameters(payload, payload.integer<uint16_t>()) };
 			std::vector<std::string_view> types;
-			for (const Node* parameter : constructor->children[0]->children) types.push_back(parameter->children[0]->text);
+			for (const Node* parameter : constructor->children[0]->children) types.push_back(typeTexts_.at(parameter->children[0]));
 			require(constructors.insert(std::move(types)).second);
 			children.push_back(constructor);
 		}
@@ -577,15 +582,20 @@ private:
 			ExternalType& use = reference_.externalTypes.emplace_back(external->second);
 			use.node = node;
 			use.isOwner = ownerTypes_.contains(node);
+			use.isElement = elements_.contains(node);
 			node->type = ValueType::Unknown;
 		}
 		for (const Node* node : ownerTypes_) require(isObject(node->type) || node->type == ValueType::Unknown);
+		for (const Node* node : elements_) require(!isObject(node->type));
 	}
 
 	/// <summary>public な宣言が、internal な型を使っていないことを調べる。</summary>
 	void checkExposure() const
 	{
-		const auto check = [](const Node* type) { require(!type || !type->type.declaration || type->type.declaration->access == Access::Public); };
+		const auto check = [](const Node* type) {
+			const Node* const declaration = type ? withoutArray(type->type).declaration : nullptr;
+			require(!declaration || declaration->access == Access::Public);
+		};
 		const auto checkParameters = [&](const Node& list) {
 			for (const Node* parameter : list.children) check(parameter->children[0]);
 		};
@@ -636,7 +646,7 @@ private:
 	{
 		for (const Node* declaration : interfaces_) {
 			if (!declaration->children[0]) continue;
-			for (const Node* type : declaration->children[0]->children) require(type->type.kind != ValueType::Class);
+			for (const Node* type : declaration->children[0]->children) require(type->type.kind == ValueType::Interface || type->type == ValueType::Unknown);
 		}
 		orderInterfaces(interfaces_, [](const Node&, Node&) { require(false); });
 	}
@@ -647,7 +657,7 @@ private:
 		for (const Node* declaration : classes_) {
 			if (!declaration->children[0]) continue;
 			for (const Node* type : declaration->children[0]->children) {
-				require(type->type.kind != (type->integerValue == 0 ? ValueType::Interface : ValueType::Class));
+				require(type->type.kind == (type->integerValue == 0 ? ValueType::Class : ValueType::Interface) || type->type == ValueType::Unknown);
 			}
 		}
 		orderClasses(classes_, [](const Node&, Node&) { require(false); });
@@ -701,7 +711,16 @@ private:
 	/// <param name="isOwner">所有者を表す箇所の型、または継承元かどうか。その場合は、クラスまたはインタフェースでなければならない。</param>
 	Node* readType(Reader& payload, bool isOwner = false)
 	{
-		const std::string_view name = payload.text();
+		const std::string_view text = payload.text();
+		Node* const node = text.starts_with(arrayBegin) ? createArrayType(text) : createType(text);
+		typeTexts_.emplace(node, text);
+		if (isOwner) ownerTypes_.insert(node);
+		return node;
+	}
+
+	/// <summary>配列ではない型の、Type のノードを作る。</summary>
+	Node* createType(std::string_view name)
+	{
 		const std::optional<Type> type = findType(name);
 		Node* const node = create(NodeKind::Type, name);
 		if (type) {
@@ -710,7 +729,26 @@ private:
 			unresolved_.push_back(node);
 		}
 		node->children = { nullptr };
-		if (isOwner) ownerTypes_.insert(node);
+		return node;
+	}
+
+	/// <summary>配列の型の、Type のノードを作る。</summary>
+	/// <param name="text">「array&lt;T&gt;」または「array&lt;const T&gt;」。</param>
+	Node* createArrayType(std::string_view text)
+	{
+		constexpr std::string_view constMark = "const ";
+		require(allowsArray_ && text.ends_with('>'));
+		text = text.substr(arrayBegin.size(), text.size() - arrayBegin.size() - 1);
+		const bool isConst = text.starts_with(constMark);
+		if (isConst) text.remove_prefix(constMark.size());
+		// オブジェクトの配列には、まだ対応していない
+		if (text.starts_with('$')) throw MetadataError{ Status::UnsupportedMetadata };
+		Node* const element = createType(text);
+		element->isConst = isConst;
+		elements_.insert(element);
+		Node* const node = create(NodeKind::Type, "array");
+		node->children = { element };
+		node->type = Type(ValueType::Array, *node);
 		return node;
 	}
 
@@ -725,7 +763,10 @@ private:
 	std::vector<const Node*> classes_;
 	std::vector<const Node*> interfaces_;
 	std::set<const Node*> ownerTypes_; // クラスまたはインタフェースでなければならない箇所の、Type のノード
+	std::unordered_map<const Node*, std::string_view> typeTexts_; // readType で作ったノードの、メタデータの中での書き方
+	std::set<const Node*> elements_; // 配列の要素の型の、Type のノード
 	bool allowsOwner_ = false; // クラスを含むバージョンかどうか
+	bool allowsArray_ = false; // 配列を含むバージョンかどうか
 };
 
 } // namespace

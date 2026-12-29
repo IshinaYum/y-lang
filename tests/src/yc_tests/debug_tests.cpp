@@ -502,6 +502,41 @@ public:
 		});
 	}
 
+	/// <summary>配列の要素数と、最初の要素を調べられること。</summary>
+	TEST_METHOD(Arrays)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"main.y", "package t;\n"
+			"internal struct S { x: int32; y: int8; }\n"
+			"internal func stop(zero: int32, n: array<const int16>, s: S[]): int32 {\n"
+			"	1 / zero\n"
+			"}\n"
+			"public func entrypoint(): int32 { stop(cast<int32>(make().length), numbers(), items()) }\n"
+			"internal func $make(): int8[] { new(0) }\n"
+			"internal func $numbers(): array<const int16> { [7i16, 8i16, 9i16] }\n"
+			"internal func $items(): S[] { [{ x = 5, y = 6i8 }, { x = 1 }] }\n");
+		compile(L"-g main.y", directory);
+		const std::filesystem::path executable = directory.path() / L"main.exe";
+		debugUntilTrap(executable, [&](HANDLE process, HANDLE thread, DWORD64 base) {
+			const Symbols symbols(process, executable, base);
+			CONTEXT context{};
+			context.ContextFlags = CONTEXT_FULL;
+			Assert::IsTrue(GetThreadContext(thread, &context));
+			Assert::AreEqual(DWORD{ 4 }, symbols.lineAt(context.Rip));
+			const auto variables = symbols.variablesAt(context.Rip);
+			std::wstring text;
+			for (const wchar_t* name : { L"n", L"s" }) {
+				const ULONG type = symbols.pointeeOf(variables.at(name).TypeIndex);
+				text += symbols.nameOf(type) + L" {";
+				for (const std::wstring& member : symbols.membersOf(type)) text += L" " + member;
+				struct { uint64_t type; int64_t length; int16_t first; } header{};
+				Assert::IsTrue(ReadProcessMemory(process, reinterpret_cast<const void*>(readVariable<uint64_t>(process, context, variables, name)), &header, sizeof(header), nullptr));
+				text += L" } " + std::to_wstring(header.length) + L" " + std::to_wstring(header.first) + L"\n";
+			}
+			Assert::AreEqual(std::wstring(L"array<const int16> { length:8 first:16 } 3 7\narray<t.S> { length:8 first:16 } 2 5\n"), text);
+		});
+	}
+
 	/// <summary>-O2 と同時に指定でき、動作が変わらないこと。</summary>
 	TEST_METHOD(Optimized)
 	{

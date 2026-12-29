@@ -702,9 +702,7 @@ public:
 		assertExpression("Binary ||[Name a, Binary &&[Name b, Binary ==[Name c, Binary +[Name d, Binary *[Name e, Name f]]]]]",
 			"a || b && c == d + e * f");
 		assertExpression("Assignment =[Name a, Assignment +=[Name b, Integer 1]]", "a = b += 1");
-		// [ ] は規則が決まっていないため、エラーにするが、構文木は作る
-		Assert::AreEqual(std::string("Prefix -[Postfix ++[Index[Call[Member y[Name x], Integer 1], Integer 0]]]"),
-			compactBody("-x.y(1)[0]++", {}, "0:20002(2,8)"));
+		assertExpression("Prefix -[Postfix ++[Index[Call[Member y[Name x], Integer 1], Integer 0]]]", "-x.y(1)[0]++");
 		Assert::AreEqual(std::string("Move[Member p[Name o]]"), compactBody("$o.p"));
 		assertExpression("Binary -[Binary -[Name a, Name b], Name c]", "a - b - c");
 		assertExpression("Binary ||[Name a, Binary ^^[Name b, Binary &&[Name c, Binary |[Name d, Binary ^[Name e, Binary &[Name f, "
@@ -720,6 +718,23 @@ public:
 		assertExpression("Cast[Type handle[(none)], Integer 0]", "cast<handle>(0)");
 		assertExpression("Variable a[Type array[Type array[Type int[(none)]]], Integer 1]", "var a: array<array<int>>= 1;");
 		assertBody("0:20004(2,6)", "cast<1>(a);");
+	}
+
+	/// <summary>配列の型、リテラル、添え字。</summary>
+	TEST_METHOD(ArraySyntax)
+	{
+		assertExpression("Variable $ a[Type array[Type int8[(none)]], ArrayLiteral[Integer 1, Binary +[Name b, Integer 2]]]", "var $a: int8[] = [1, b + 2];");
+		assertExpression("Variable a[Type array[Type int8[(none)]], Name b]", "var a: array<int8> = b;");
+		assertExpression("Variable a[Type array[Type array[Type int8[(none)]]], Name b]", "var a: int8[][] = b;");
+		assertExpression("Member length[Index[Member b[Name a], Member c[Index[Name d, Integer 0]]]]", "a.b[d[0].c].length");
+		// 文の先頭の [ はリテラル、式の直後の [ は、改行の後でも添え字
+		assertExpression("ArrayLiteral[ArrayLiteral[Integer 1], StructInitializer[FieldInitializer x[Integer 2]]]", "[[1], { x = 2 }]");
+		assertExpression("Index[Name a, Integer 1]", "a\n[1]");
+		assertExpression("Move[Index[Name a, Integer 0]]", "$a[0]");
+		for (const char* body : { "a = [];", "a = [1,];", "a = [1;", "a[];", "a[1;", "a[1, 2];", "var b: int8[1];", "var b: int8[;", "var b: array;", "var b: array<>;",
+			"var b: array<const>;", "var b: array<$const int8>;", "var b: handle<const int8>;", "var b: const int8[];" }) {
+			Assert::IsFalse(Analysis({ inFunction(body) }).syntaxErrors().empty(), std::wstring(body, body + strlen(body)).c_str());
+		}
 	}
 
 	/// <summary>if 式の値の範囲。</summary>
@@ -1638,7 +1653,7 @@ public:
 		}
 		check(yca::Status::InvalidMetadata, valid + '\0');
 		check(yca::Status::UnsupportedMetadata, metadataOf({}, 0));
-		check(yca::Status::UnsupportedMetadata, metadataOf({}, 4));
+		check(yca::Status::UnsupportedMetadata, metadataOf({}, 5));
 		// ヘッダー：magic、totalLength、recordCount、reserved
 		for (const size_t offset : { 0, 7, 12, 15, 16, 19, 20, 23 }) {
 			std::string broken = valid;
@@ -2681,6 +2696,212 @@ public:
 		check(yca::Status::Ok, classOf(16, {}, { { "x", 1, "int8", 32, 1, 8 } }));
 		for (const uint8_t flags : { 34, 36, 64 }) check(yca::Status::InvalidMetadata, classOf(16, {}, { { "x", 1, "int8", flags, 1, static_cast<uint32_t>(flags == 34 ? 0 : 8) } }));
 		check(yca::Status::InvalidMetadata, library(classRecord(0, 1, "C", 8, {}, constructors, { { "m", 1, 3, {}, "" } })));
+	}
+};
+
+/// <summary>配列のテスト。</summary>
+TEST_CLASS(ArrayTests)
+{
+public:
+	/// <summary>仕様書の例が、エラーにならないこと。</summary>
+	TEST_METHOD(Examples)
+	{
+		assertCodes("", "package p; public struct P { x: int32; y: int8; } public enum E { A, B }\n"
+			"public class C { public prop $items: array<int32> = new(3); public static prop view: int32[] { get { shared() } } public method $make(): int32[] { new(items.length) } }\n"
+			"public func shared(): int32[] { C.view }\n"
+			"public func sum(values: array<const int32>): int32 { var total = 0; for (var i: int64 = 0; i < values.length; ++i) { total += values[i]; } total }\n"
+			"public func $f(n: int8): int32[] {\n"
+			"	const $a: int32[] = new(n); a[0] = 1; a[n] += 2; a[1]++; --a[(1)]; (a[1]) = 3; (a)[1] = 3; sum(a);\n"
+			"	var $s: array<P> = [{ x = 1 }, { y = 2i8 }, a2()[0]]; s[0].x = 5; s[1] = s[0]; s[1].y += 1i8; s = new(4u32);\n"
+			"	const $e: E[] = [E.A, E.B]; const $t: array<const string> = [\"a\", \"b\"]; const u = t[0]; const c = a.length; const $h: handle[] = new(0);\n"
+			"	const $m: C = new(); m.items[0] = 1; m.items[0] += m.items[1]; m.items = new(1); m.items = [1, 2]; sum(m.make()); addressof(a); sum(C.view);\n"
+			"	if (n > 1i8) { return [1, 2]; } if (n > 0i8) { $a } else { [3] } }\n"
+			"public func a2(): P[] { a2() }");
+	}
+
+	/// <summary>要素の型として使えるもの。</summary>
+	TEST_METHOD(ElementTypes)
+	{
+		const std::string types = "package p; public class C { } public interface I { } public struct S { a: int8; }\n";
+		assertCodes("30069@2 30069@3 30069@4", types + "public func f(a: int8[][]) { }\npublic func g(a: array<array<int8>>) { }\npublic func h(a: array<$int8[]>) { }");
+		assertCodes("30052@2 30052@3 30052@4", types + "public func f(a: C[]) { }\npublic func g(a: array<I>) { }\npublic func h(a: array<const C>) { }");
+		assertCodes("30060@2 30060@3", types + "public func f(a: array<$int8>) { }\npublic func g(a: array<const $S>) { }");
+		assertCodes("20002@2 20002@3", types + "public func f(a: array<$C>) { }\npublic func g(a: array<const $I>) { }");
+		assertCodes("30006@2 30006@3", types + "public func f(a: X[]) { }\npublic func g(a: array<None>) { }");
+		assertCodes("30054@3", types + "public struct T {\na: S[]; }");
+		assertCodes("30006@3", types + "public class D:\nint8[] { }");
+	}
+
+	/// <summary>要素の読み書きと、length の検査。</summary>
+	TEST_METHOD(Elements)
+	{
+		const std::string declarations = "package p; public struct S { x: int32; } public enum E { A }\n"
+			"public func f(a: int32[], c: array<const int32>, s: S[], t: array<const S>, n: int32, w: int64, u: uint64, e: E, b: S) {\n";
+		const auto check = [&](std::string_view expected, std::string_view body) { assertCodes(expected, declarations + std::string(body) + "\n}"); };
+		check("", "a[0] = c[0]; a[n] = 1; a[w] = 1; a[cast<int64>(u)] = 1; s[0].x = t[0].x; a[1i8] = 1; a[a[0]] = 1;");
+		check("30067@3 30067@4 30067@5 30067@6 30067@7", "c[0] = 1;\nc[0] += 1;\nc[0]++;\nt[0] = { x = 1 };\nt[0].x = 1;");
+		check("3006a@3 3006a@4 3006a@5 3006a@6", "n[0];\nb[0] = 1;\n\"a\"[0];\na[0][0];");
+		check("3006b@3 3006b@4 3006b@5 3006b@6 3006b@7", "a[u];\na[1.0];\na[true] = 1;\na[e];\na[\"a\"];");
+		check("30049@3 30049@4 30049@5", "a.length = 1;\na.length += 1;\n++c.length;");
+		check("30007@3 30007@4 30007@5", "a.size;\na.x();\na.length.x;");
+		check("3000c@3 3000c@4", "a[0] = w;\na[0] = true;");
+		check("3001a@3", "a.length == 3;");
+		check("30007@3", "x[0];");
+	}
+
+	/// <summary>リテラルと new(要素数)。</summary>
+	TEST_METHOD(Creation)
+	{
+		const std::string declarations = "package p; public struct S { x: int32; }\n"
+			"public func own($a: int32[]) { } public func f(n: int32, u: uint64) {\n";
+		const auto check = [&](std::string_view expected, std::string_view body) { assertCodes(expected, declarations + std::string(body) + "\n}"); };
+		check("", "own([1, n]); own(new(n)); own(new(3u8)); var $a: int32[] = [n]; a = [1]; a = new(1); const $s: S[] = [{ x = 1 }, { x = n }];");
+		check("30068@3 30068@4 30068@5 30068@6", "var $a = [1];\nn = [1];\n[1];\n[1][0];");
+		check("3000c@3 3000c@4 3000c@5", "own([true]);\nown([1, 1.5, 2]);\nconst $s: S[] = [1];");
+		check("3004a@3 3004a@4 3004a@5 3004a@6", "own(new());\nown(new(1, 2));\nown(new(u));\nown(new(true));");
+		assertCodes("30062@2 30062@3", "package p; public class C {\npublic static prop $a: int32[] = [1];\npublic static prop $b: int8[] = new(1); }");
+	}
+
+	/// <summary>型の一致と、const の要素への変換。</summary>
+	TEST_METHOD(Conversions)
+	{
+		const std::string declarations = "package p; public enum E { A } public func read(a: array<const int32>) { } public func write(a: array<int32>) { } public func own($a: array<const int32>) { }\n"
+			"public func f(a: int32[], c: array<const int32>, w: int64[], e: E[]) {\n";
+		const auto check = [&](std::string_view expected, std::string_view body) { assertCodes(expected, declarations + std::string(body) + "\n}"); };
+		check("", "read(a); read(c); write(a); const x: array<const int32> = a; const y: int[] = a; const $n: int32[] = [1]; own($n); const z = if (true) { a } else { a };");
+		check("3000d@3 3000d@4 3000d@5", "write(c);\nread(w);\nwrite(e);");
+		check("3000c@3 3000c@4 3000c@5 3000c@6", "const x: int32[] = c;\nconst y: int32 = a;\nconst z: int32[] = 1;\nconst u: handle = a;");
+		check("3005a@3 3005a@4", "a == a;\na != c;");
+		check("30063@3", "sizeof(int32[]);");
+		check("30061@4", "const $o: O = new(a);\nconst $q: O = new([1]); }\npublic class O { public O(a: int32[]) { } public O(a: array<const int8>) { }");
+		assertCodes("3004b@3", "package p; public class C { public C(a: int8[]) { } public C(a: array<const int8>) { }\npublic C(a: int16[]) { }\npublic C(b: array<int8>) { } }");
+		assertCodes("3000e@2", "package p; public func f(c: array<const int8>): int8[] {\nc }");
+		assertCodes("30064@2 30064@3", "package p; import \"a.dll\" {\npublic func f(a: int8[]);\npublic func g(): int8[]; }");
+		assertCodes("3005b@2 3005b@3", "package p; internal struct S { a: int8; }\npublic func f(a: S[]) { }\npublic class C { public prop $a: array<const S> = new(1); }");
+	}
+
+	/// <summary>配列自体の所有権。</summary>
+	TEST_METHOD(Ownership)
+	{
+		const std::string declarations = "package p; public class C { public prop $items: int32[] = new(1); public prop view: int32[] { get { items } } }\n"
+			"public func items2(): int32[] { items2() } public func own($a: int32[]) { } public func read(a: int32[]) { } public func $make(): int32[] { [1] }\n"
+			"public func f(b: int32[], m: C, n: int32) { var $a: int32[] = new(1); var $z: int32[] = new(1); var v: int32[] = b;\n";
+		const auto check = [&](std::string_view expected, std::string_view body) { assertCodes(expected, declarations + std::string(body) + "\n}"); };
+		check("", "a = $z; own($a); own($make()); read(make()); v = m.items; m.items = $make(); m.items = if (n > 0) [1] else $make(); make();");
+		// 所有権を渡す
+		check("3003b@4 3003b@5 3003b@6 3003b@7", "v = [1];\nread([1]);\nv = new(1);\nread($a);");
+		// 所有者を指す
+		check("30041@4 30042@5 30041@6", "a = z;\nown(a);\nm.items = a;");
+		assertCodes("30047@2", "package p; public func $f(): int8[] { const $a: int8[] = [1i8];\na }");
+		assertCodes("3005f@2", "package p; public func f(): int8[] { const $a: int8[] = [1i8];\na }");
+		// 借りた参照と、受け取らない戻り値
+		check("3003e@4 3003e@5 3003d@6", "a = b;\nown(b);\na = make();");
+		check("3003e@4 3003c@5", "own($b);\nown(m.$items);");
+		check("30040@5", "own($a);\na[0] = 1;");
+		check("30040@4", "own($a); a.length;");
+		check("3003f@4", "a = $a;");
+		check("30043@4", "loop { own($a); }");
+		check("30060@4 30060@5", "const x = $a[0];\n$n;");
+		check("30060@4 30060@5", "const $x: int32 = 1;\nconst y = a.$length;");
+		assertCodes("30036@2", "package p; public class C { public prop $a: int8[];\npublic C() { } }");
+	}
+
+	/// <summary>配列を使うインタフェースの実装。</summary>
+	TEST_METHOD(Interfaces)
+	{
+		const std::string declarations = "package p; public interface I { method m(a: int8[]): array<const int8>; prop x: int16[]; }\n";
+		assertCodes("", declarations + "public class C: I { public method m(a: array<int8>): array<const int8> { a } public prop x: array<int16> { get { x } set { } } }");
+		assertCodes("30044@2 3004f@2", declarations + "public class C: I { public method m(a: array<const int8>): array<const int8> { a } public prop x: array<const int16> { get { x } set { } } }");
+	}
+
+	/// <summary>構文木の型と、トークンの分類。</summary>
+	TEST_METHOD(Nodes)
+	{
+		const Analysis analysis({ "package p; public struct S { x: int8; } public func f(s: array<const S>, n: int8) { s[n].x; s.length; const $a: S[] = [{ x = 1i8 }]; }" });
+		Assert::AreEqual(std::string(), analysis.errors());
+		const yca::INode* root = nullptr;
+		assertStatus(yca::Status::Ok, analysis.result().getRoot(0, &root));
+		const yca::INode* const structure = root->getChild(1);
+		const yca::INode* const function = root->getChild(2);
+		const yca::INode* const type = function->getChild(0)->getChild(0)->getChild(0);
+		Assert::IsTrue(type->getKind() == yca::NodeKind::Type && textOf(type) == "array" && type->getType() == yca::ValueType::Array && type->getTypeDeclaration() == type);
+		const yca::INode* const element = type->getChild(0);
+		Assert::IsTrue(element->getKind() == yca::NodeKind::Type && element->getType() == yca::ValueType::Struct && element->getTypeDeclaration() == structure && element->isConstant());
+		const yca::INode* const body = function->getChild(2);
+		const yca::INode* const index = body->getChild(0)->getChild(0)->getChild(0);
+		Assert::IsTrue(index->getKind() == yca::NodeKind::Index && index->getTypeDeclaration() == structure && index->getChild(1)->getConvertedType() == yca::ValueType::Int64);
+		const yca::INode* const length = body->getChild(1)->getChild(0);
+		Assert::IsTrue(length->getKind() == yca::NodeKind::Member && length->getType() == yca::ValueType::Int64 && !length->getDeclaration());
+		const yca::INode* const literal = body->getChild(2)->getChild(1);
+		Assert::IsTrue(literal->getKind() == yca::NodeKind::ArrayLiteral && literal->getType() == yca::ValueType::Array && literal->getChildCount() == 1);
+		Assert::IsTrue(literal->getTypeDeclaration()->getChild(0)->getTypeDeclaration() == structure && !literal->getTypeDeclaration()->getChild(0)->isConstant());
+		Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::Property), static_cast<uint32_t>(analysis.token("length", 0).kind));
+	}
+
+	/// <summary>参照する DLL の配列。</summary>
+	TEST_METHOD(References)
+	{
+		const std::string base = metadataOf({ packageRecord("a"), structRecord(0, 1, "S", "", { { "x", "int32" } }), classRecord(0, 1, "K", 8, {}, { { 1, {} } }, {}) }, 3);
+		const auto libraryOf = [](std::string_view type) {
+			return metadataOf({ packageRecord("b"), externalRecord("0.dll", "a", "S"),
+				classRecord(0, 1, "B", 24, { { "items", 1, "array<int32>", 1, 1, 8 }, { "s", 1, "array<const a.S>", 1, 1, 16 } }, { { 1, { "$array<int32>" } } },
+					{ { "make", 1, 0, {}, "$" + std::string(type) } }),
+				interfaceRecord(0, 1, "I", {}, {}, { { "m", 1, 0, { "array<int8>" }, "" } }),
+				functionRecord(0, 1, "use", { std::string(type) }, "array<const int8>") }, 4);
+		};
+		const std::string source = "package p; using a; using b; public func f(v: S[]) { const $b: B = new([1, 2]); b.items[0] = b.s[0].x; const $m: S[] = b.$make(); use(m); use(v);\n"
+			"use(v)[0] = 1i8;\nb.s[0].x = 1;\nuse(b.s);\nconst $n: int8[] = b.$make(); }\npublic class C: I { public method m(a: int8[]) { } }\npublic class D: I { public method m(a: int16[]) { } }";
+		Assert::AreEqual(std::string("30067@2 30067@3 3000d@4 3000c@5 30044@7"), Analysis({ source }, {}, { base, libraryOf("array<a.S>") }).codes());
+		// 要素の型のある DLL を参照していない場合
+		const std::string user = "package p; using b; public func g() { other(); }\npublic func f() {\nuse(cast<handle>(0)); }";
+		const std::string functions = metadataOf({ packageRecord("b"), externalRecord("z.dll", "a", "S"), functionRecord(0, 1, "use", { "array<a.S>" }), functionRecord(0, 1, "other") }, 4);
+		Assert::AreEqual(std::string("3005c@3"), Analysis({ user }, {}, { functions }).codes());
+		// 要素の型が、クラスに変わった場合
+		Assert::AreEqual(std::string("3005c@3"), Analysis({ user }, {}, { metadataOf({ packageRecord("a"), classRecord(0, 1, "S", 8, {}, { { 1, {} } }, {}) }, 3),
+			metadataOf({ packageRecord("b"), externalRecord("0.dll", "a", "S"), functionRecord(0, 1, "use", { "array<a.S>" }), functionRecord(0, 1, "other") }, 4) }).codes());
+	}
+
+	/// <summary>壊れた配列の型を拒否すること。</summary>
+	TEST_METHOD(InvalidMetadata)
+	{
+		const yca::Options options;
+		yca::IAnalyzer* created = nullptr;
+		assertStatus(yca::Status::Ok, ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
+		const std::unique_ptr<yca::IAnalyzer, Releaser> analyzer(created);
+		const auto check = [&](yca::Status expected, const std::string& metadata) { assertStatus(expected, addReference(*analyzer, "a.dll", metadata)); };
+		const auto library = [](std::string_view type, uint16_t version = 4, uint8_t visibility = 1) {
+			return metadataOf({ packageRecord("p"), externalRecord("b.dll", "q", "X"), structRecord(0, 1, "S", "", { { "x", "int8" } }), structRecord(0, 3, "H", "", { { "x", "int8" } }),
+				classRecord(0, 1, "C", 8, {}, { { 1, {} } }, {}), functionRecord(0, visibility, "f", { std::string(type) }) }, version);
+		};
+		for (const char* type : { "array<int32>", "array<const int32>", "array<p.S>", "array<const p.S>", "array<q.X>" }) check(yca::Status::Ok, library(type));
+		check(yca::Status::Ok, library("array<p.H>", 4, 3));
+		for (const uint16_t version : { uint16_t{ 2 }, uint16_t{ 3 } }) check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), functionRecord(0, 1, "f", { "array<int32>" }) }, version));
+		for (const char* type : { "array", "array<", "array<>", "array<int32", "array<int32>>", "array< int32>", "array<int32 >", "array<const  int32>", "array<const >", "array<const>", "array<constint32>",
+			"array<array<int32>>", "array<int>", "array<p.Z>", "array<p.H>", "array<p.C>", "Array<int32>", "int32[]", "$array<int32>", "const array<int32>", "array<None>" }) {
+			Assert::AreEqual(static_cast<int>(yca::Status::InvalidMetadata), static_cast<int>(addReference(*analyzer, "a.dll", library(type))), std::wstring(type, type + strlen(type)).c_str());
+		}
+		// オブジェクトの配列には、まだ対応していない
+		for (const char* type : { "array<$p.C>", "array<const $p.C>" }) check(yca::Status::UnsupportedMetadata, library(type));
+		// 構造体のフィールドと、継承元
+		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), structRecord(0, 1, "S", "", { { "x", "array<int8>" } }) }, 4));
+		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), classRecord(0, 1, "C", 8, {}, { { 1, {} } }, {}, "array<int8>") }, 4));
+		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), classRecord(0, 1, "C", 16, {}, { { 1, {} } }, {}, "", { { "array<int8>", 8 } }) }, 4));
+		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), interfaceRecord(0, 1, "I", { "array<int8>" }, {}, {}) }, 4));
+
+		const std::string valid = library("array<const p.S>");
+		for (size_t length = 24; length < valid.size(); ++length) {
+			std::string cut = valid.substr(0, length);
+			cut.replace(12, 4, little(static_cast<uint32_t>(length)));
+			check(yca::Status::InvalidMetadata, cut);
+		}
+		// どのバイトが変わっていても、異常終了しないこと
+		for (size_t i = 0; i < valid.size(); ++i) {
+			for (const char mask : { '\xFF', '\x01', '\x02' }) {
+				std::string broken = valid;
+				broken[i] ^= mask;
+				addReference(*analyzer, "a.dll", broken);
+			}
+		}
 	}
 };
 

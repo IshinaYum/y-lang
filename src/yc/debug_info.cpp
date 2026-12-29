@@ -106,7 +106,29 @@ void DebugInfo::finish()
 
 llvm::DIType* DebugInfo::typeOf(const yca::INode& node)
 {
-	return typeOf(node.getType(), node.getTypeDeclaration());
+	return node.getType() == yca::ValueType::Array ? arrayTypeOf(node) : typeOf(node.getType(), node.getTypeDeclaration());
+}
+
+llvm::DIType* DebugInfo::arrayTypeOf(const yca::INode& node)
+{
+	const yca::INode& element = elementOf(node);
+	// 使わない宣言に、参照していない DLL の型が残っている場合がある
+	const bool isKnown = element.getType() != yca::ValueType::Unknown;
+	const std::string name = isKnown ? program_.typeNameOf(node) : "array";
+	const yca::INode* const declaration = element.getTypeDeclaration();
+	const std::string identifier = (declaration ? std::string(program_.ownerOf(*declaration).library) : "") + "!" + name;
+	if (const auto found = arrayTypes_.find(identifier); found != arrayTypes_.end()) return found->second;
+
+	const TypeLayout layout = isKnown ? layouts_.of(element) : TypeLayout{ 0, 1 };
+	llvm::DICompositeType* structure = builder_.createStructType(file_, name, file_, 0, (arrayHeaderSize + layout.size) * bitsPerByte, 64,
+		llvm::DINode::FlagZero, nullptr, {}, 0, nullptr, identifier);
+	std::vector<llvm::Metadata*> members{ builder_.createMemberType(structure, "length", file_, 0, 64, 64, arrayLengthOffset * bitsPerByte, llvm::DINode::FlagZero, typeOf(yca::ValueType::Int64)) };
+	if (isKnown) {
+		members.push_back(builder_.createMemberType(structure, "first", file_, 0, layout.size * bitsPerByte, static_cast<uint32_t>(layout.alignment * bitsPerByte),
+			arrayHeaderSize * bitsPerByte, llvm::DINode::FlagZero, typeOf(element)));
+	}
+	builder_.replaceArrays(structure, builder_.getOrCreateArray(members));
+	return arrayTypes_.emplace(identifier, builder_.createPointerType(structure, 64)).first->second;
 }
 
 llvm::DIType* DebugInfo::typeOf(yca::ValueType type, const yca::INode* declaration)
@@ -203,6 +225,7 @@ llvm::DIType* DebugInfo::createType(yca::ValueType type)
 	case ValueType::Enum:
 	case ValueType::Class:
 	case ValueType::Interface:
+	case ValueType::Array:
 	case ValueType::None:
 	case ValueType::Unknown:
 		break;

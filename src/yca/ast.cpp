@@ -68,6 +68,7 @@ std::string_view kindName(NodeKind kind)
 	case NodeKind::ClassFunction: return "ClassFunction";
 	case NodeKind::This: return "This";
 	case NodeKind::New: return "New";
+	case NodeKind::ArrayLiteral: return "ArrayLiteral";
 	case NodeKind::Move: return "Move";
 	case NodeKind::Interface: return "Interface";
 	case NodeKind::InterfaceMethod: return "InterfaceMethod";

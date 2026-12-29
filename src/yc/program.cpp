@@ -35,7 +35,9 @@ bool isImportedClass(const yca::INode& declaration)
 bool hasUnknownType(const yca::INode& parameters)
 {
 	for (uint32_t i = 0; i < parameters.getChildCount(); ++i) {
-		if (parameters.getChild(i)->getType() == yca::ValueType::Unknown) return true;
+		const yca::INode& parameter = *parameters.getChild(i);
+		if (parameter.getType() == yca::ValueType::Unknown) return true;
+		if (parameter.getType() == yca::ValueType::Array && elementOf(parameter).getType() == yca::ValueType::Unknown) return true;
 	}
 	return false;
 }
@@ -73,7 +75,17 @@ bool isInterface(const yca::INode& node)
 
 bool isObject(yca::ValueType type)
 {
+	return isClassOrInterface(type) || type == yca::ValueType::Array;
+}
+
+bool isClassOrInterface(yca::ValueType type)
+{
 	return type == yca::ValueType::Class || type == yca::ValueType::Interface;
+}
+
+const yca::INode& elementOf(const yca::INode& node)
+{
+	return *node.getTypeDeclaration()->getChild(0);
 }
 
 const yca::INode* baseTypeOf(const yca::INode& declaration)
@@ -168,6 +180,7 @@ std::string_view primitiveTypeName(yca::ValueType type)
 	case ValueType::Enum:
 	case ValueType::Class:
 	case ValueType::Interface:
+	case ValueType::Array:
 	case ValueType::VariablePointer:
 	case ValueType::FunctionPointer:
 	case ValueType::None:
@@ -220,7 +233,8 @@ Program::Program(std::vector<const yca::INode*> sources, const std::vector<const
 	for (const yca::INode* declaration : classes) addMembers(*declaration);
 	for (const yca::INode* reference : references) addReference(*reference);
 	for (const yca::INode* declaration : classes) addClass(*declaration, {});
-	if (usesClasses_) {
+	usesArrays_ = findArray();
+	if (usesClasses_ || usesArrays_) {
 		for (const char* name : { "GetProcessHeap", "HeapAlloc", "HeapFree" }) imports_["kernel32.dll"].emplace(name, false);
 	}
 }
@@ -232,8 +246,34 @@ std::string Program::declaredNameOf(const yca::INode& declaration) const
 
 std::string Program::typeNameOf(const yca::INode& node) const
 {
+	if (node.getType() == yca::ValueType::Array) {
+		const yca::INode& element = elementOf(node);
+		return std::string("array<") + (element.isConstant() ? "const " : "") + (hasFlag(element, yca::NodeFlagOwner) ? "$" : "") + typeNameOf(element) + ">";
+	}
 	const yca::INode* const declaration = node.getTypeDeclaration();
 	return declaration ? declaredNameOf(*declaration) : std::string(primitiveTypeName(node.getType()));
+}
+
+std::string Program::symbolTypeNameOf(const yca::INode& parameter) const
+{
+	if (parameter.getType() != yca::ValueType::Array) return typeNameOf(parameter);
+	const yca::INode& element = elementOf(parameter);
+	// const はパッケージの名前に使えないので、ほかの型の名前と重ならない
+	return (element.isConstant() ? "const." : "") + typeNameOf(element) + "[]";
+}
+
+bool Program::findArray() const
+{
+	std::vector<const yca::INode*> stack(sources_.begin(), sources_.end());
+	while (!stack.empty()) {
+		const yca::INode& node = *stack.back();
+		stack.pop_back();
+		if (node.getType() == yca::ValueType::Array) return true;
+		for (uint32_t i = 0; i < node.getChildCount(); ++i) {
+			if (node.getChild(i)) stack.push_back(node.getChild(i));
+		}
+	}
+	return false;
 }
 
 const yca::INode* Program::findDeclared(const yca::INode& declaration, std::string_view name) const
@@ -427,7 +467,7 @@ void Program::addClass(const yca::INode& declaration, const std::string& library
 			const yca::INode& parameters = *member.getChild(0);
 			if (!library.empty() && (!isVisibleOutside(member.getAccess()) || hasUnknownType(parameters))) continue;
 			std::string symbol = "$new";
-			for (uint32_t j = 0; j < parameters.getChildCount(); ++j) symbol += "$" + typeNameOf(*parameters.getChild(j));
+			for (uint32_t j = 0; j < parameters.getChildCount(); ++j) symbol += "$" + symbolTypeNameOf(*parameters.getChild(j));
 			add(member, symbol, false);
 		} else if (member.getKind() != yca::NodeKind::Destructor) {
 			add(member, name, false, isRequired);

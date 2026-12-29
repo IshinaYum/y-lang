@@ -9,6 +9,12 @@
 
 namespace yc {
 
+/// <summary>配列の先頭から、要素数までのバイト数。</summary>
+constexpr uint64_t arrayLengthOffset = 8;
+
+/// <summary>配列の先頭から、最初の要素までのバイト数。</summary>
+constexpr uint64_t arrayHeaderSize = 16;
+
 /// <summary>型のサイズとアラインメント（バイト数）。</summary>
 struct TypeLayout {
 	/// <summary>サイズ。</summary>

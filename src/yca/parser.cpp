@@ -552,11 +552,6 @@ private:
 		const LexToken& name = parseDeclaredName(TokenKind::Property);
 		expect(":");
 		Node* type = parseType();
-		if (accept("[")) {
-			// 配列は使えないことを、意味解析で報告する
-			expect("]");
-			type->detail = "[]";
-		}
 		Node* node = setName(ast_.create(NodeKind::Field, name.begin, name.text, { type }), name);
 		expectSemicolon();
 		return node;
@@ -719,7 +714,6 @@ private:
 		const LexToken& name = parseDeclaredName(TokenKind::Property);
 		expect(":");
 		Node* const type = parseType();
-		if (current().is("[")) failUnsupported();
 		Node* const node = setName(ast_.create(NodeKind::InterfaceProperty, begin, name.text, { type, nullptr, nullptr, nullptr }), name);
 		node->access = access;
 		node->flags = NodeFlagAccessor;
@@ -881,7 +875,6 @@ private:
 			(isStatic ? TokenModifierStatic : TokenModifierNone) | (isReadonly ? TokenModifierReadonly : TokenModifierNone));
 		expect(":");
 		Node* type = parseType();
-		if (current().is("[")) failUnsupported();
 		Node* node = setName(ast_.create(NodeKind::Property, name.begin, name.text, { type, nullptr, nullptr, nullptr }), name);
 		node->flags = flags | (isOwner ? NodeFlagOwner : NodeFlagNone);
 
@@ -1027,12 +1020,35 @@ private:
 			fail(ErrorCode::MissingType, current().begin, "型が必要です");
 		}
 		const LexToken& name = take();
+		const bool isArray = name.is("array");
 		Node* argument = nullptr;
-		if (accept("<")) {
+		if (isArray) expect("<");
+		if (isArray || accept("<")) {
+			const bool isConst = isArray && accept("const");
+			const bool isOwner = isArray && accept("$");
 			argument = parseType();
+			argument->isConst = isConst;
+			if (isOwner) argument->flags |= NodeFlagOwner;
 			expectTypeClose();
 		}
-		return setName(ast_.create(NodeKind::Type, name.begin, name.text, { argument }), name);
+		Node* node = setName(ast_.create(NodeKind::Type, name.begin, name.text, { argument }), name);
+		while (accept("[")) {
+			// 「T[]」は「array<T>」と同じ
+			expect("]");
+			node = ast_.create(NodeKind::Type, name.begin, "array", { node });
+		}
+		return node;
+	}
+
+	/// <summary>配列リテラルを読む。</summary>
+	Node* parseArrayLiteral()
+	{
+		Node* const node = ast_.create(NodeKind::ArrayLiteral, take().begin);
+		do {
+			node->children.push_back(parseExpression());
+		} while (accept(","));
+		expectAfterExpression("]");
+		return node;
 	}
 
 	/// <summary>型引数を閉じる '>' を読む。'>>' のようなトークンは、先頭の 1 文字だけを読む。</summary>
@@ -1281,7 +1297,6 @@ private:
 		Node* node = parsePrimary();
 		for (;;) {
 			const LexToken& op = current();
-			if (op.is("[")) reportUnsupported();
 			if (accept("(")) {
 				node = ast_.create(NodeKind::Call, node->position, {}, { node });
 				parseArguments(*node);
@@ -1340,6 +1355,7 @@ private:
 		case LexKind::Symbol:
 			if (token.is("(")) return parseParenthesized();
 			if (token.is("{")) return parseStructInitializer();
+			if (token.is("[")) return parseArrayLiteral();
 			if (token.is(".") && isNumberRightAfter(token)) {
 				report(ErrorCode::NumberStartsWithDot, token.begin, "数値は小数点から始められません");
 				take();

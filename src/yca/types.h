@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -12,11 +13,11 @@ namespace yca {
 
 struct Node;
 
-/// <summary>式や宣言の型。種類と宣言の両方が同じ場合に、同じ型とする。</summary>
+/// <summary>式や宣言の型。種類と宣言の両方が同じ場合に、同じ型とする。配列の場合は、要素の型と、要素の const と $ が同じ場合に、同じ型とする。</summary>
 struct Type {
 	/// <summary>種類。</summary>
 	ValueType kind = ValueType::None;
-	/// <summary>Struct・Enum・Class・Interface の場合の、宣言のノード。それ以外は nullptr。</summary>
+	/// <summary>Struct・Enum・Class・Interface の場合は、宣言のノード。Array の場合は、配列の型を書いた Type のノード。それ以外は nullptr。</summary>
 	const Node* declaration = nullptr;
 
 	/// <summary>型の無い状態で作る。</summary>
@@ -25,16 +26,23 @@ struct Type {
 	constexpr Type(ValueType valueKind) : kind(valueKind)
 	{
 	}
-	/// <summary>構造体・列挙・クラス・インタフェースの型を作る。</summary>
+	/// <summary>構造体・列挙・クラス・インタフェース・配列の型を作る。</summary>
 	constexpr Type(ValueType valueKind, const Node& node) : kind(valueKind), declaration(&node)
 	{
 	}
 	/// <summary>同じ型かどうかを返す。</summary>
-	constexpr bool operator==(const Type&) const = default;
+	bool operator==(const Type& other) const
+	{
+		return kind == other.kind && (declaration == other.declaration || (kind == ValueType::Array && isSameArray(other)));
+	}
+
+private:
+	/// <summary>どちらも配列の場合に、要素の型と、要素の const と $ が同じかどうかを返す。</summary>
+	bool isSameArray(const Type& other) const;
 };
 
 /// <summary>型の名前を返す。</summary>
-std::string_view typeName(Type type);
+std::string typeName(Type type);
 
 /// <summary>名前からプリミティブ型を探す。エイリアスは対象にしない。</summary>
 std::optional<Type> findType(std::string_view name);
@@ -75,8 +83,18 @@ bool isClass(const Node& declaration);
 /// <summary>インタフェースの宣言かどうかを返す。</summary>
 bool isInterface(const Node& declaration);
 
-/// <summary>オブジェクトを指す型（クラスまたはインタフェース）かどうかを返す。</summary>
+/// <summary>クラスまたはインタフェースの型かどうかを返す。</summary>
+bool isClassOrInterface(Type type);
+
+/// <summary>オブジェクトを指す型（クラス・インタフェース・配列）かどうかを返す。所有権の対象になる。</summary>
 bool isObject(Type type);
+
+/// <summary>配列の要素の型を書いた、Type のノードを返す。</summary>
+/// <param name="array">配列の型。</param>
+const Node& elementOf(Type array);
+
+/// <summary>配列の場合は要素の型、それ以外の場合はそのままの型を返す。宣言のある型を使っているかどうかを調べるときに使う。</summary>
+Type withoutArray(Type type);
 
 /// <summary>別のコンパイル単位から参照できることがある、メンバーのアクセス修飾子かどうかを返す。</summary>
 bool isVisibleOutside(Access access);

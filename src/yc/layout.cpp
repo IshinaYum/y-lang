@@ -48,6 +48,7 @@ TypeLayout scalarLayout(yca::ValueType type)
 	case ValueType::FunctionPointer:
 	case ValueType::Class:
 	case ValueType::Interface:
+	case ValueType::Array:
 		return { 8, 8 };
 	case ValueType::None:
 	case ValueType::Unknown:
