@@ -11,7 +11,7 @@ extern_parameter_list = extern_parameter { "," extern_parameter } ;
 extern_parameter      = identifier ":" [ "const" ] type ;
 parameter_list = parameter { "," parameter } ;
 parameter      = [ "$" ] identifier ":" [ "const" ] type ;
-type           = identifier [ "<" type ">" ] ;
+type           = ( identifier [ "<" type ">" ] | "array" "<" [ "const" ] [ "$" ] type ">" ) [ "[" "]" ] ;
 access_modifier = "public" | "internal" ;
 ```
 
@@ -143,6 +143,8 @@ public func sameNameSample(n: int32) {
 ```
 
 ## 4. 式
+
+配列リテラルと添え字による要素アクセスは「6.4 配列」を参照してください。
 
 ### 4.1 関数呼び出し
 
@@ -488,6 +490,8 @@ public func returnSample8(): int32 {
 
 ## 6. 型
 
+配列型は「6.4 配列」を参照してください。
+
 ### 6.1 型の暗黙変換
 
 代入（変数の初期化を含む）・引数の受け渡し・戻り値で、値の型と受け取る側の型が異なる場合、次の表の組み合わせに限り暗黙的に変換します。
@@ -595,6 +599,66 @@ internal WNDPROC: func(hwnd: handle, msg: uint32, wParam: uint64, lParam: uint64
 
 - 関数を関数ポインタに代入する方法と、関数ポインタを通した呼び出し方。
 - 外部から呼び出される関数の呼び出し規約。
+
+### 6.4 配列
+
+```ebnf
+array_literal = "[" expression { "," expression } "]" ;
+index_access  = expression "[" expression "]" ;
+```
+
+```y
+var $ary: int32[] = [10, 22, 5];  // 初期化
+var a: int32 = ary[1];            // a は 22
+var $ary2: int32[] = new(10);     // 要素を 10 個持つ配列
+```
+
+- 配列はオブジェクトです。配列を持つ変数・プロパティ・引数は、ほかのオブジェクトと同じく名前の前に `$` を付けて所有者にできます（`class.md` の「4.6 オブジェクトの所有権」参照）。
+- 配列リテラルは、`[ ]` の中に要素を `,` で区切って書き、その要素を持つ配列を作ります。
+- `new(要素数)` は、指定した数の要素を持つ配列を作ります。引数の型は `int64` です。引数には「6.1 型の暗黙変換」も適用します。
+- `new` で作った配列の各要素は、要素の型のデフォルト値で初期化されます。
+  - 整数型（`int32` など）と浮動小数型（`float`、`double`）のデフォルト値は `0` です。
+  - 論理型（`bool`）のデフォルト値は `false` です。
+  - すべてのコンストラクタが引数を持つクラスは初期化できないため、配列の要素型にできません。
+- 要素には `配列[添え字]` の形でアクセスします。添え字は 0 から始まります。
+- 添え字が要素数以上の場合は例外が発生します。例外処理が使えるようになるまでは、プログラムを異常終了します。
+
+#### 配列の型
+
+- `型[]` と `array<型>` は同じ意味です。例えば、`int32[]` と `array<int32>` は同じ型です。
+- `型[]` の形では、要素の型に `const` や `$` を付けられません。付ける場合は `array<const int32>` や `array<$exampleClass>` のように書きます。
+- 配列型の変数を `const` で宣言した場合、変数に別の配列を代入することはできませんが、要素は変更できます。
+- 要素の型の前に `const` を付けると（`array<const int32>`）、要素を変更できない配列になります。
+- 多次元配列・配列の配列（`int32[][]`、`array<int32[]>` など）は、初期バージョンでは対応しません。
+
+```y
+const $ary3: array<int32> = [33, 5, 1, 51];
+ary3[3] = 3;    // OK：要素は変更できる
+ary3 = new(2);  // エラー：const の変数には代入できない
+
+var $ary4: array<const int32> = [-1, 499, 31, 46];
+ary4[1] = 2;    // エラー：要素が const
+ary4 = new(3);  // OK：変数は var
+```
+
+#### 要素の所有権
+
+- 要素の型の左に `$` を付けると（`array<$exampleClass>`）、各要素がオブジェクトの所有者になります。
+- 要素が所有者でない配列の要素に、所有権を移す（`$` を付けて代入する）とコンパイルエラーです。
+- 要素が所有者である配列の要素に、`$` を付けずに所有者から代入するとコンパイルエラーです。所有権を移す必要があります。
+
+```y
+const $o: exampleClass = new();
+
+var $ary5: array<exampleClass> = new(4);
+ary5[1] = $o;  // エラー：要素が所有権を持つように定義されていない
+
+var $ary6: array<$exampleClass> = new(4);
+ary6[2] = o;   // エラー：所有権の移動が必要
+ary6[2] = $o;  // OK：所有権を o から ary6[2] に移す
+```
+
+負の要素数や負の添え字を指定した場合の扱いは未確定です。
 
 ## 7. クラスメンバのアクセス修飾子
 
