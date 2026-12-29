@@ -27,8 +27,10 @@ struct Node final : INode {
 	std::string text;
 	/// <summary>追加の文字列。意味は NodeKind を参照。</summary>
 	std::string detail;
-	/// <summary>関数・構造体・列挙のアクセス修飾子。</summary>
+	/// <summary>関数・型・クラスのメンバーのアクセス修飾子。</summary>
 	Access access = Access::None;
+	/// <summary>宣言の修飾（NodeFlag の組み合わせ）。</summary>
+	uint32_t flags = NodeFlagNone;
 	/// <summary>const の変数または引数かどうか。</summary>
 	bool isConst = false;
 	/// <summary>意味解析で決めた型。型の無いノードと、意味解析をしていない場合は None。</summary>
@@ -43,6 +45,12 @@ struct Node final : INode {
 	double floatValue = 0;
 	/// <summary>子ノード。</summary>
 	std::vector<Node*> children;
+
+	/// <summary>指定した修飾があるかどうかを返す。</summary>
+	bool has(NodeFlag flag) const noexcept
+	{
+		return (flags & flag) != 0;
+	}
 
 	/// <summary>INode::getKind の実装。</summary>
 	NodeKind getKind() const noexcept override;
@@ -74,6 +82,10 @@ struct Node final : INode {
 	Location getEndLocation() const noexcept override;
 	/// <summary>INode::getTypeDeclaration の実装。</summary>
 	const INode* getTypeDeclaration() const noexcept override;
+	/// <summary>INode::getFlags の実装。</summary>
+	uint32_t getFlags() const noexcept override;
+	/// <summary>INode::getConvertedTypeDeclaration の実装。</summary>
+	const INode* getConvertedTypeDeclaration() const noexcept override;
 };
 
 /// <summary>1 つのソース、または参照する DLL 1 つの構文木。すべてのノードを所有する。</summary>

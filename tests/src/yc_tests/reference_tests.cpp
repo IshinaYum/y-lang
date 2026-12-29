@@ -328,6 +328,97 @@ public:
 		}
 	}
 
+	/// <summary>DLL のクラスを、EXE と別の DLL から使えること。オブジェクトは、所有権がどこにあっても 1 回だけ破棄すること。</summary>
+	TEST_METHOD(Classes)
+	{
+		constexpr std::string_view items = "package items;\n"
+			"public enum Kind { None, Good = 3 }\n"
+			"public struct Point { x: int32; y: int64; }\n"
+			"internal struct Secret { a: int8; b: double; }\n"
+			"public class Item {\n"
+			"	private prop secret: Secret = { a = 7i8, b = 2.5 };\n"
+			"	public readonly prop id: int32;\n"
+			"	public prop center: Point;\n"
+			"	public prop kind: Kind = Kind.Good;\n"
+			"	public static prop live: int32 = 0;\n"
+			"	public static prop kinds: Kind = Kind.Good;\n"
+			"	public static readonly prop big: int64 = 5000000000i64;\n"
+			"	public Item(id: int32) { this.id = id; center = { x = id }; ++live; }\n"
+			"	public Item(center: Point, kind: Kind) { id = 0; this.center = center; this.kind = kind; ++live; }\n"
+			"	private Item(hidden: int8) { id = 0; center = { x = 0 }; }\n"
+			"	public ~Item() { --live; }\n"
+			"	public prop where: Point { get { center } set { center = value; } }\n"
+			"	public prop number: int32 { get { id } internal set { } }\n"
+			"	public static prop count: int32 { get { live } set { live = value; } }\n"
+			"	public method shift(p: Point): Point { center.x += p.x; center }\n"
+			"	public method check(): bool { secret.a == 7i8 && secret.b == 2.5 }\n"
+			"	public func twice(n: int32): int32 { helper(n) * 2 }\n"
+			"	private func helper(n: int32): int32 { n }\n"
+			"	public func $create(id: int32): Item { new(id) }\n"
+			"}\n"
+			"public class Plain { public prop $item: Item = new(9); }\n"
+			"public func consume($item: Item): int32 { item.id }\n"
+			"public func $make(id: int32): Item { new(id) }\n"
+			"public func peek(item: Item): Item { item }\n";
+		constexpr std::string_view middle = "package middle; using items;\n"
+			"public class Box {\n"
+			"	public prop $item: Item;\n"
+			"	public Box($item: Item) { this.item = $item; }\n"
+			"	public Box() { item = $make(100); }\n"
+			"	public method borrow(): Item { item }\n"
+			"}\n"
+			"public func own(): int32 { 1 }\n";
+		constexpr std::string_view main = "package app; using items; using middle;\n"
+			"internal func test(): int32 {\n"
+			"	const $a: Item = new(5);\n"
+			"	if (a.id != 5 || !a.check() || a.center.x != 5 || a.kind != Kind.Good || a.number != 5) { return 1; }\n"
+			"	a.center.y = 6i64; a.kind = Kind.None;\n"
+			"	if (a.shift({ x = 2 }).x != 7 || a.where.y != 6i64 || a.kind != Kind.None) { return 2; }\n"
+			"	a.where = { x = 30, y = 40i64 };\n"
+			"	if (a.center.x != 30 || a.where.y != 40i64) { return 3; }\n"
+			"	const $b: Item = new({ x = 1, y = 2i64 }, Kind.None);\n"
+			"	if (Item.live != 2 || Item.count != 2 || items.Item.big != 5000000000i64 || Item.twice(21) != 42) { return 4; }\n"
+			"	Item.live += 10; Item.count -= 10; Item.kinds = Kind.None;\n"
+			"	if (Item.live != 2 || Item.kinds != Kind.None) { return 5; }\n"
+			"	const $box: Box = new($a);\n"
+			"	if (box.item.id != 5 || box.borrow().center.x != 30 || peek(box.item).id != 5) { return 6; }\n"
+			"	box.item = Item.$create(8);\n"
+			"	if (Item.live != 2 || box.item.id != 8 || consume(new(3)) != 3 || make(4).id != 4) { return 7; }\n"
+			"	if (Item.live != 2) { return 10; }\n"
+			"	const $other: Box = new(); const $plain: Plain = new();\n"
+			"	if (Item.live != 4 || other.item.id != 100 || plain.item.id != 9) { return 8; }\n"
+			"	0\n"
+			"}\n"
+			"public func entrypoint(): int32 { const result = test(); if (result == 0 && Item.live != 0) 9 else result }\n";
+		for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"items.y", items);
+			directory.write(L"middle.y", middle);
+			directory.write(L"main.y", main);
+			compile(option + L"--target=dll items.y", directory);
+			compile(option + L"--target=dll -r items.dll middle.y", directory);
+			compile(option + L"-r middle.dll -r items.dll main.y", directory);
+			Assert::AreEqual(0, run(L"main.exe", directory), option.c_str());
+
+			// 型を持つ DLL が無い場合は、その型を使う定義だけが使えない
+			directory.write(L"missing.y", "package app;\npublic func entrypoint(): int32 { middle.own() }");
+			compile(option + L"-r middle.dll missing.y", directory);
+			Assert::AreEqual(1, run(L"missing.exe", directory));
+			directory.write(L"missing.y", "package app; using middle;\npublic func entrypoint(): int32 { const $b: Box = new(); b.borrow(); 0 }");
+			const ProcessResult result = runCompiler(L"-r middle.dll missing.y", directory);
+			Assert::AreEqual(1, result.exitCode);
+			Assert::IsTrue(result.error.find("Y0003005c") != std::string::npos && result.error.find("items.dll") != std::string::npos);
+
+			// 外から見えないメンバーは使えない
+			for (const std::string body : { "const $a: Item = new(5i8);", "Item.helper(1);", "const $a: Item = new(1); a.number = 2;", "const $a: Item = new(1); a.secret;" }) {
+				directory.write(L"hidden.y", "package app; using items;\npublic func entrypoint(): int32 { " + body + " 0 }");
+				const ProcessResult hidden = runCompiler(L"--check -r items.dll hidden.y", directory);
+				Assert::AreEqual(1, hidden.exitCode, std::wstring(body.begin(), body.end()).c_str());
+				Assert::IsTrue(hidden.error.find("Y00030009") != std::string::npos, std::wstring(body.begin(), body.end()).c_str());
+			}
+		}
+	}
+
 	/// <summary>メタデータが壊れている、または対応していないバージョンの DLL。</summary>
 	TEST_METHOD(BrokenMetadata)
 	{
@@ -340,7 +431,7 @@ public:
 		Assert::IsTrue(position != std::string::npos);
 
 		std::string content = library;
-		content[position + 8] = 3; // majorVersion
+		content[position + 8] = 4; // majorVersion
 		directory.write(L"version.dll", content);
 		assertFailure(3, "対応していません", L"-r version.dll main.y", directory);
 		content = library;

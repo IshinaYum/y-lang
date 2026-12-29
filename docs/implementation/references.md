@@ -6,7 +6,7 @@
 
 - `-r` で指定した y-lang の DLL から、`public` な関数を呼び出せるようにします。
 - DLL に埋め込む情報の形式は [meta-data.md](meta-data.md)、`yca` との約束の全般は [yca-api.md](yca-api.md)、リンクは [code-generation.md](code-generation.md) を参照してください。
-- 対象は、クラスの外に書く関数と、構造体・列挙です。構造体と列挙に固有のことは、[struct-enum.md](struct-enum.md) の「7」に書きます。クラスは、言語仕様が決まってから設計します。
+- 対象は、クラスの外に書く関数と、構造体・列挙・クラスです。構造体と列挙に固有のことは、[struct-enum.md](struct-enum.md) の「7」に書きます。クラスに固有のことは、[class.md](class.md) の「7」に書きます。
 
 ## 2. 利用者から見た動作
 
@@ -107,7 +107,7 @@ EXE / DLL
 
 [meta-data.md](meta-data.md) の「4.3」に加えて、次のように扱います。
 
-- 名前が識別子の規則に合わない場合と、型名が、既知のプリミティブ型でも、記録された構造体・列挙でもない場合は、壊れているとみなします。`int` などのエイリアスも認めません。
+- 名前が識別子の規則に合わない場合と、型名が、既知のプリミティブ型でも、記録された構造体・列挙・クラスでもない場合は、壊れているとみなします。`int` などのエイリアスも認めません。
 - 名前がキーワードかどうかは調べません。後からキーワードが増えても、古い DLL の他の関数を使えるようにするためです。
 - 知っている種類のレコードの `flags` と、ヘッダーの `reserved` が 0 でない場合は、壊れているとみなします。
 - マイナーバージョンが 0 の場合は、未知の種類のレコードと、レコードの末尾の余分なデータも、壊れているとみなします。
@@ -133,7 +133,7 @@ virtual Status getReferenceRoot(uint32_t referenceIndex, const INode** root) con
 
 // NodeKind に追加
 Reference = 35,           // DLL のファイル名 [ReferencePackage...]
-ReferencePackage = 36,    // パッケージ名 [ReferenceFunction・ReferenceStruct・ReferenceEnum...]
+ReferencePackage = 36,    // パッケージ名 [ReferenceFunction・ReferenceStruct・ReferenceEnum・ReferenceClass...]
 ReferenceFunction = 37,   // 関数名 [ParameterList, 戻り値の型?]
 ```
 
@@ -167,10 +167,10 @@ ReferenceFunction = 37,   // 関数名 [ParameterList, 戻り値の型?]
 
 - `Program` が `getReferenceRoot` の木から、関数のシンボル名とインポートの一覧を作ります。
 - 自分のソースのシンボルとは名前が違うので、衝突しません。
-- インポートライブラリには DLL のすべての `public` な関数を入れます。EXE に記録されるのは、使った関数だけです。
+- インポートライブラリには DLL のすべての `public` な関数と、`public` なクラスの外から見えるメンバーを入れます。値を保持する静的プロパティは、変数として入れます。EXE に記録されるのは、使ったものだけです。
 - 同じ DLL を `-r` と `import` の両方で指定した場合は、1 つにまとめます。
 - 差分コンパイルに、追加の処理は不要です。DLL の関数の型が変わると、呼び出すソースの IR が変わり、そのソースだけが作り直されます。
-- 出力する DLL のメタデータには、宣言の中で参照した DLL の構造体・列挙を使っている場合だけ、その型と DLL のファイル名を記録します。参照する側は、型を持つ DLL も `-r` で指定します。
+- 出力する DLL のメタデータには、宣言の中で参照した DLL の構造体・列挙・クラスを使っている場合だけ、その型と DLL のファイル名を記録します。参照する側は、型を持つ DLL も `-r` で指定します。
 - `-g` では、参照した関数の情報を PDB に入れません。DLL の中の行は、DLL の PDB から分かります。
 
 ## 6. 試作で確かめたこと

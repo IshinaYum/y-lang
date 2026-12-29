@@ -11,6 +11,7 @@
 
 #include <CppUnitTest.h>
 
+#include "source_files.h"
 #include "test_support.h"
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -128,6 +129,37 @@ private:
 	int count_ = 0;
 	bool isSplittable_ = false;
 };
+
+/// <summary>破棄の順序を記録するクラスと、所有権を受け渡しする関数。</summary>
+constexpr const char* traceDeclarations =
+	"internal class Log { public static prop order: uint64 = 0u64; public static prop live: int32 = 0; }\n"
+	"internal func log(n: uint32) { Log.order = Log.order * 10u64 + cast<uint64>(n); }\n"
+	"internal class T {\n"
+	"	public readonly prop id: uint32;\n"
+	"	public T(id: uint32) { this.id = id; ++Log.live; }\n"
+	"	public ~T() { log(id); --Log.live; }\n"
+	"}\n"
+	"internal class Pair {\n"
+	"	public prop $first: T = new(1u32);\n"
+	"	public prop $second: T = new(2u32);\n"
+	"	public ~Pair() { log(3u32); }\n"
+	"}\n"
+	"internal class Holder {\n"
+	"	public prop $pair: Pair;\n"
+	"	public prop $t: T;\n"
+	"	public Holder($p: Pair, id: uint32) { pair = $p; t = new(id); }\n"
+	"}\n"
+	"internal class Giver {\n"
+	"	private prop $a: T;\n"
+	"	private prop $b: T;\n"
+	"	public Giver(a: uint32, b: uint32) { this.a = new(a); this.b = new(b); }\n"
+	"	public ~Giver() { take($a); if (b.id == 0u32) { return; } log(9u32); }\n"
+	"}\n"
+	"internal func take($t: T) { }\n"
+	"internal func take2($a: T, $b: T, n: uint32) { const $c: T = new(n); }\n"
+	"internal func borrow(t: T): uint32 { t.id }\n"
+	"internal func $make(id: uint32): T { new(id) }\n"
+	"internal func $pick(c: bool, $a: T, $b: T): T { if (c) $a else $b }\n";
 
 /// <summary>整数型の、y-lang での名前とリテラルの接尾辞。</summary>
 template <typename Type>
@@ -1040,6 +1072,217 @@ public:
 			const ProcessResult result = runCompiler(option + L"main.y lib.y", directory);
 			Assert::AreEqual(0, result.exitCode, widen(result.error).c_str());
 			Assert::AreEqual(42, runProcess(directory.path() / L"main.exe", L"", directory).exitCode);
+		}
+	}
+};
+
+/// <summary>クラスのテスト。</summary>
+TEST_CLASS(ClassTests)
+{
+public:
+	/// <summary>どの経路でも、所有者を決まった順に 1 回ずつ破棄すること。</summary>
+	TEST_METHOD(Destruction)
+	{
+		CheckProgram program(traceDeclarations);
+		int index = 0;
+		// 本体を持つ関数に n を渡して呼び出し、破棄と log の順と、残っているオブジェクトが無いことを確認する
+		const auto check = [&](const std::string& order, const std::string& body, int n = 0) {
+			const std::string name = "f" + std::to_string(index++);
+			program.declare("internal func " + name + "(n: int32) { " + body + " }\n");
+			program.statement("Log.order = 0u64; " + name + "(" + std::to_string(n) + ");");
+			program.check("Log.order == " + order + "u64 && Log.live == 0");
+		};
+		// 有効範囲の終わりで、宣言と逆の順
+		check("321", "const $a: T = new(1u32); const $b: T = new(2u32); const $c: T = new(3u32);");
+		check("2914", "const $a: T = new(4u32); if (true) { const $b: T = new(2u32); } log(9u32); const $c: T = new(1u32);");
+		// 引数は変数の後に、書いた順と逆に破棄する
+		check("321", "take2(new(1u32), new(2u32), 3u32);");
+		check("9128", "const $b: T = new(8u32); const $a: T = new(1u32); log(9u32); take($a); const $c: T = new(2u32);");
+		// 再代入
+		check("1923", "var $a: T = new(1u32); a = new(3u32); log(9u32); const $b: T = new(2u32);");
+		check("192", "var $a: T = new(1u32); const $b: T = new(2u32); a = $b; log(9u32);");
+		// 受け取らない戻り値は、式全体の評価が終わった後
+		check("5197", "log(borrow(make(1u32)) + 4u32); log(9u32); make(7u32);");
+		check("9212", "log(borrow(make(1u32)) + borrow(make(2u32)) + 6u32); const x = make(2u32).id;");
+		check("519", "log(5u32); if (borrow(make(1u32)) == 1u32) { log(9u32); }");
+		check("112", "var i = 0; while (borrow(make(1u32)) == 1u32 && i == 0) { ++i; } log(2u32);");
+		check("10", "var x = false && borrow(make(5u32)) == 5u32; x = true && borrow(make(1u32)) == 1u32; log(0u32);");
+		// 一部の分岐だけでの移動と、return
+		constexpr const char* partialMove = "const $a: T = new(1u32); const $b: T = new(3u32); if (n == 1) { take($a); } log(9u32); const $c: T = new(2u32);";
+		check("1923", partialMove, 1);
+		check("9231", partialMove, 2);
+		check("21", "const $a: T = new(1u32); const $b: T = new(2u32); if (n == 1) { return; } log(9u32);", 1);
+		check("21", "const $a: T = new(1u32); if (n == 1) { const $b: T = new(2u32); return; } log(9u32);", 1);
+		// 繰り返し
+		check("1239", "for (var i = 1u32; i < 4u32; ++i) { const $a: T = new(i); } log(9u32);");
+		check("1239", "for (var i = 1u32; i < 9u32; ++i) { const $a: T = new(i); if (i == 3u32) { break; } } log(9u32);");
+		check("1525359", "for (var i = 1u32; i < 4u32; ++i) { const $a: T = new(5u32); log(i); if (i < 3u32) { continue; } } log(9u32);");
+		check("321", "for (var $a: T = new(1u32); n == 1;) { const $b: T = new(2u32); while (true) { const $c: T = new(3u32); return; } }", 1);
+		check("5123", "const $x: T = new(3u32); const $y: T = new(2u32); loop { const $z: T = new(5u32); break; } log(1u32);");
+		check("152", "var $x: T = new(1u32); const $y: T = new(2u32); loop { if (n == 1) { x = $y; break; } } log(5u32);", 1);
+		// 関数、if、ブロックの値
+		check("91", "const $a: T = $make(1u32); log(9u32);");
+		check("925", "const $b: T = new(5u32); const $a: T = if (n == 1) $make(2u32) else new(3u32); log(9u32);", 1);
+		constexpr const char* values = "const $b: T = $pick(n == 1, new(5u32), new(4u32));"
+			" const $a: T = if (n == 1) { const $t: T = new(2u32); $t } else new(3u32); log(9u32);";
+		check("4925", values, 1);
+		check("5934", values, 2);
+		// 引数などを評価している途中で抜ける
+		constexpr const char* earlyExit = "take2(new(1u32), if (n == 1) { return; } else new(2u32), 3u32);";
+		check("1", earlyExit, 1);
+		check("321", earlyExit, 2);
+		check("71", "loop { log(borrow(make(1u32)) + if (n == 1) { log(7u32); break; } else 1u32); }", 1);
+		// プロパティが所有するオブジェクトは、デストラクタの後に、宣言と逆の順
+		check("9321", "const $p: Pair = new(); log(9u32);");
+		check("94321", "const $p: Pair = new(); log(9u32); const $h: Holder = new($p, 4u32);");
+		check("192345", "const $p: Pair = new(); p.first = new(5u32); log(9u32); p.second = new(4u32);");
+		check("8197", "log(8u32); if (true) { const $g: Giver = new(1u32, 7u32); }");
+		check("810", "log(8u32); if (true) { const $g: Giver = new(1u32, 0u32); }");
+		program.run();
+	}
+
+	/// <summary>プロパティの読み書き、アクセサ、メソッド、関数、this。</summary>
+	TEST_METHOD(Members)
+	{
+		CheckProgram program(
+			"internal enum Kind { None, One, Two }\n"
+			"internal struct Point { x: int32; y: int64; }\n"
+			"internal struct Line { from: Point; to: Point; }\n"
+			"internal class Counter {\n"
+			"	public prop small: int8 = -1i8;\n"
+			"	public prop count: int32;\n"
+			"	public prop line: Line = { to = { x = 3 } };\n"
+			"	private prop flag: bool = true;\n"
+			"	public readonly prop kind: Kind;\n"
+			"	public prop name: string16 = \"abc\";\n"
+			"	public static prop total: int64 = -5i64;\n"
+			"	public static readonly prop limit: float = -1.5f32;\n"
+			"	public static prop title: string = \"題\";\n"
+			"	public static prop mark: Kind = Kind.Two;\n"
+			"	public static prop enabled: bool = true;\n"
+			"	public static prop size: uint8 = cast<uint8>(sizeof(Line));\n"
+			"	public Counter() { count = 10; kind = Kind.One; }\n"
+			"	public Counter(count: int32, kind: Kind) { this.count = count; this.kind = kind; count = 0; }\n"
+			"	public Counter(value: int64) { if (value == 1i64) { count = 1; } else { count = 2; } kind = Kind.None; if (value == 3i64) { return; } count += 100; }\n"
+			"	public prop twice: int32 { get { ++reads; count * 2 } set { count = value / 2; } }\n"
+			"	public prop middle: Point { get { line.to } set { line.to = value; } }\n"
+			"	public prop isSet: bool { set { flag = value; } get { return flag; } }\n"
+			"	public static prop sum: int64 { get { total } set { total = value + 1i64; } }\n"
+			"	public prop reads: int32 = 0;\n"
+			"	public method add(n: int32): int32 { this.count += n; count }\n"
+			"	public method addTwice(n: int32): int32 { add(n); this.add(n) }\n"
+			"	public method pointAt(x: int32): Point { { x = x + count, y = 7i64 } }\n"
+			"	public method self(): Counter { this }\n"
+			"	public method other(o: Counter): bool { o.flag == flag }\n"
+			"	public func square(n: int32): int32 { n * one() * n }\n"
+			"	public func quad(n: int32): int32 { square(square(n)) }\n"
+			"	public func address(): handle { addressof(square) }\n"
+			"}\n"
+			"internal class Empty { }\n"
+			"internal func next(c: Counter): Counter { ++c.count; c }\n");
+		program.statement("const $c: Counter = new();");
+		program.check("c.count == 10 && c.small == -1i8 && c.kind == Kind.One && c.name == \"abc\" && c.isSet && c.reads == 0");
+		program.check("c.line.to.x == 3 && c.line.to.y == 0i64 && c.line.from.x == 0");
+		program.statement("c.twice = 50;");
+		program.check("c.count == 25 && c.twice == 50 && c.reads == 1");
+		// 対象は 1 回だけ評価し、get と set を 1 回ずつ呼び出す
+		program.statement("next(c).twice += 8;");
+		program.check("c.count == 30 && c.reads == 2");
+		program.check("c.twice++ == 60 && c.count == 30 && ++c.twice == 61 && c.reads == 4");
+		program.check("(c.twice = 7) == 7 && c.count == 3");
+		program.statement("next(c).count *= 5;");
+		program.check("c.count == 20 && next(c).count++ == 21 && c.count == 22");
+		program.statement("c.isSet = false;");
+		program.check("!c.isSet && (c.isSet = true) && c.isSet");
+		program.check("c.middle.x == 3 && c.pointAt(1).x == 23 && c.pointAt(1).y == 7i64");
+		program.statement("c.middle = { x = 8, y = 9i64 }; c.line.from = c.middle; c.line.from.x += 1;");
+		program.check("c.line.to.x == 8 && c.line.to.y == 9i64 && c.line.from.x == 9 && c.line.from.y == 9i64");
+		program.check("c.addTwice(4) == 30 && c.self().self().count == 30");
+		program.check("Counter.quad(3) == 81 && t.Counter.square(4) == 16 && Counter.address() != cast<handle>(0)");
+		program.check("Counter.total == -5i64 && Counter.limit == -1.5f32 && Counter.title == \"題\" && Counter.mark == Kind.Two && Counter.enabled && Counter.size == 32u8");
+		program.statement("Counter.sum = 4i64; Counter.sum += 2i64; ++Counter.total; Counter.mark = Kind.One; Counter.enabled = false; Counter.title = \"x\";");
+		program.check("Counter.sum == 9i64 && t.Counter.total == 9i64 && Counter.mark == Kind.One && !Counter.enabled && Counter.title == \"x\"");
+		// コンストラクタの選択
+		program.statement("const $d: Counter = new(5, Kind.Two); const $e: Counter = new(1i64); const $f: Counter = new(3i64);");
+		program.check("d.count == 5 && d.kind == Kind.Two && e.count == 101 && f.count == 2 && c.other(d)");
+		program.statement("const $x: Empty = new(); const y: Empty = x;");
+		program.run();
+	}
+
+	/// <summary>クラスだけのソースがある場合と、別のソースのクラスを使う場合。</summary>
+	TEST_METHOD(MultipleSources)
+	{
+		for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g ", L"-g -O2 " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"main.y", "package app; using lib; public func entrypoint(): int32 { const $s: Stack = $create(2); s.push(20); s.push(s.top); s.top + Stack.pushed }");
+			directory.write(L"lib.y", "package lib;\npublic func $create(first: int32): Stack { const $s: Stack = new(); s.push(first); $s }\n");
+			directory.write(L"stack.y", "package lib;\npublic class Stack {\n"
+				"	private prop $head: Node = new(0);\n"
+				"	public static prop pushed: int32 = 19;\n"
+				"	public prop top: int32 { get { head.item } }\n"
+				"	public method push(value: int32) { head.item = value; ++pushed; }\n"
+				"}\n"
+				"internal class Node { public prop item: int32; public Node(value: int32) { item = value; } }\n");
+			const ProcessResult result = runCompiler(option + L"main.y lib.y stack.y", directory);
+			Assert::AreEqual(0, result.exitCode, widen(result.error).c_str());
+			Assert::AreEqual(42, runProcess(directory.path() / L"main.exe", L"", directory).exitCode, option.c_str());
+		}
+	}
+
+	/// <summary>仕様の例のうち、段階 1 の範囲のもの（docs/example/002.y のクラス）をコンパイルして実行できること。</summary>
+	TEST_METHOD(WindowExample)
+	{
+		assertExitCode(42, "package MyApplication;\n"
+			"import \"user32.dll\" {\n"
+			"	internal func DefWindowProc(hwnd: handle, msg: uint32, wParam: uint64, lParam: uint64): uint64 as \"DefWindowProcW\";\n"
+			"	internal func RegisterClassEx(lpWce: handle): uint16 as \"RegisterClassExW\";\n"
+			"	internal func SetWindowText(hwnd: handle, title: string16): uint32 as \"SetWindowTextW\";\n"
+			"}\n"
+			"internal struct WNDCLASSEXW { cbSize: uint32; style: uint32; lpfnWndProc: handle; cbClsExtra: int32; cbWndExtra: int32; hInstance: handle;\n"
+			"	hIcon: handle; hCursor: handle; hbrBackground: handle; lpszMenuName: string16; lpszClassName: string16; hIconSm: handle; }\n"
+			"internal func WndProc(hwnd: handle, msg: uint32, wParam: uint64, lParam: uint64): uint64 { DefWindowProc(hwnd, msg, wParam, lParam) }\n"
+			"public class MyWindow {\n"
+			"	owner prop hwnd: handle = cast<handle>(0);\n"
+			"	public prop caption: string { get { \"caption\" } set { SetWindowText(hwnd, value); } }\n"
+			"	public MyWindow() { registerClass(cast<handle>(0)); }\n"
+			"	public ~MyWindow() { }\n"
+			"	private method registerClass(hInstance: handle) {\n"
+			"		const wce: WNDCLASSEXW = { cbSize = cast<uint32>(sizeof(WNDCLASSEXW)), lpfnWndProc = cast<handle>(addressof(WndProc)), hInstance = hInstance, lpszClassName = \"yExample\", };\n"
+			"		RegisterClassEx(addressof(wce));\n"
+			"	}\n"
+			"	private func myFunc(): int32 { 100 }\n"
+			"	public method value(): int32 { myFunc() - 58 }\n"
+			"}\n"
+			"public func entrypoint(): int32 { const $w: MyWindow = new(); w.caption = \"x\"; if (w.caption == \"caption\") w.value() else 1 }\n");
+	}
+
+	/// <summary>クラスを使わないプログラムは、オブジェクトのための関数をインポートしないこと。</summary>
+	TEST_METHOD(UnusedRuntime)
+	{
+		for (const bool usesClass : { false, true }) {
+			const TemporaryDirectory directory;
+			const std::filesystem::path executable = compile(directory, std::string("package t; ") + (usesClass ? "internal class C { } " : "") + "public func entrypoint(): int32 { 0 }", false);
+			const std::string content = yc::readSourceFile(executable.wstring());
+			Assert::AreEqual(usesClass, content.find("HeapAlloc") != std::string::npos);
+		}
+	}
+
+	/// <summary>初期値が変換先の範囲に収まらない静的プロパティと、大きすぎるオブジェクトは、異常終了せずに拒否すること。</summary>
+	TEST_METHOD(Unsupported)
+	{
+		std::string structures = "internal struct S0 { a: int8; }\n";
+		for (int i = 1; i <= 30; ++i) {
+			const std::string next = "S" + std::to_string(i - 1);
+			structures += "internal struct S" + std::to_string(i) + " { a: " + next + "; b: " + next + "; }\n";
+		}
+		for (const auto& [message, source] : std::initializer_list<std::pair<std::string, std::string>>{
+			{ "範囲に収まりません", "internal class C { public static prop x: int32 = cast<int32>(1.0e10); }" },
+			{ "大きすぎます", "internal class C { public prop a: S30; public prop b: S30; public C(s: S30) { a = s; b = s; } }" } }) {
+			const TemporaryDirectory directory;
+			directory.write(L"main.y", "package t;\n" + structures + source + "\npublic func entrypoint(): int32 { 0 }\n");
+			const ProcessResult result = runCompiler(L"main.y", directory);
+			Assert::AreEqual(3, result.exitCode, widen(result.error).c_str());
+			Assert::IsTrue(result.error.starts_with("yc: error: ") && result.error.find(message) != std::string::npos, widen(result.error).c_str());
 		}
 	}
 };

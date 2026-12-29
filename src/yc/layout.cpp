@@ -1,4 +1,4 @@
-﻿// layout.cpp : 構造体のメモリ上の配置
+﻿// layout.cpp : 構造体とオブジェクトのメモリ上の配置
 #include "pch.h"
 #include "layout.h"
 
@@ -8,8 +8,11 @@
 namespace yc {
 namespace {
 
-// 構造体のサイズの上限
+// 構造体とオブジェクトのサイズの上限
 constexpr uint64_t maxStructureSize = INT32_MAX;
+
+// オブジェクトの先頭にある、型の情報へのポインタの配置
+constexpr TypeLayout objectHeader{ 8, 8 };
 
 /// <summary>構造体ではない型の配置を返す。</summary>
 TypeLayout scalarLayout(yca::ValueType type)
@@ -40,10 +43,12 @@ TypeLayout scalarLayout(yca::ValueType type)
 	case ValueType::Handle:
 	case ValueType::VariablePointer:
 	case ValueType::FunctionPointer:
+	case ValueType::Class:
 		return { 8, 8 };
 	case ValueType::None:
 	case ValueType::Unknown:
 	case ValueType::Struct:
+	case ValueType::Interface:
 		break;
 	}
 	throw FatalError(ExitCode::InternalError, "内部エラーが発生しました（サイズの決まらない型です）");
@@ -53,6 +58,22 @@ TypeLayout scalarLayout(yca::ValueType type)
 uint64_t alignTo(uint64_t value, uint64_t alignment)
 {
 	return (value + alignment - 1) / alignment * alignment;
+}
+
+/// <summary>フィールドまたはプロパティを、配置の末尾に加える。</summary>
+/// <param name="layout">加える先の配置。</param>
+/// <param name="member">加えるものの配置。</param>
+/// <param name="description">大きすぎる場合のメッセージに書く、加える先の説明。</param>
+/// <returns>加えたものの位置。</returns>
+uint64_t append(TypeLayout& layout, const TypeLayout& member, const std::string& description)
+{
+	const uint64_t offset = alignTo(layout.size, member.alignment);
+	layout.size = offset + member.size;
+	layout.alignment = (std::max)(layout.alignment, member.alignment);
+	if (layout.size > maxStructureSize) {
+		throw FatalError(ExitCode::InternalError, description + "が大きすぎます（上限は " + std::to_string(maxStructureSize) + " バイト）");
+	}
+	return offset;
 }
 
 } // namespace
@@ -98,18 +119,32 @@ TypeLayout Layouts::calculate(const yca::INode& structure)
 	for (uint32_t i = 0; i < structure.getChildCount(); ++i) {
 		const yca::INode* const child = structure.getChild(i);
 		if (!child) continue;
-		const TypeLayout member = of(*child);
-		const uint64_t offset = alignTo(result.size, member.alignment);
+		const uint64_t offset = append(result, of(*child), "構造体 '" + std::string(textOf(structure)) + "' ");
 		if (i != 0) offsets_.emplace(child, offset);
-		result.size = offset + member.size;
-		result.alignment = (std::max)(result.alignment, member.alignment);
-		if (result.size > maxStructureSize) {
-			throw FatalError(ExitCode::InternalError, "構造体 '" + std::string(textOf(structure)) + "' が大きすぎます（上限は "
-				+ std::to_string(maxStructureSize) + " バイト）");
-		}
 	}
 	result.size = alignTo(result.size, result.alignment);
 	return result;
+}
+
+TypeLayout Layouts::ofObject(const yca::INode& declaration)
+{
+	if (declaration.getKind() == yca::NodeKind::ReferenceClass) return { declaration.getIntegerValue(), objectHeader.alignment };
+	if (const auto found = structures_.find(&declaration); found != structures_.end()) return found->second;
+	TypeLayout result = objectHeader;
+	for (uint32_t i = 1; i < declaration.getChildCount(); ++i) {
+		const yca::INode& member = *declaration.getChild(i);
+		if (!isStoredProperty(member)) continue;
+		offsets_.emplace(&member, append(result, of(member), "クラス '" + std::string(textOf(declaration)) + "' のオブジェクト"));
+	}
+	result.size = alignTo(result.size, result.alignment);
+	return structures_.emplace(&declaration, result).first->second;
+}
+
+uint64_t Layouts::propertyOffset(const yca::INode& declaration, const yca::INode& property)
+{
+	if (property.getKind() == yca::NodeKind::ReferenceProperty) return property.getIntegerValue();
+	ofObject(declaration);
+	return offsets_.at(&property);
 }
 
 } // namespace yc

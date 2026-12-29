@@ -57,8 +57,46 @@ std::string_view kindName(NodeKind kind)
 	case NodeKind::AddressOf: return "AddressOf";
 	case NodeKind::ReferenceStruct: return "ReferenceStruct";
 	case NodeKind::ReferenceEnum: return "ReferenceEnum";
+	case NodeKind::Class: return "Class";
+	case NodeKind::BaseList: return "BaseList";
+	case NodeKind::Property: return "Property";
+	case NodeKind::Setter: return "Setter";
+	case NodeKind::Constructor: return "Constructor";
+	case NodeKind::BaseInitializer: return "BaseInitializer";
+	case NodeKind::Destructor: return "Destructor";
+	case NodeKind::Method: return "Method";
+	case NodeKind::ClassFunction: return "ClassFunction";
+	case NodeKind::This: return "This";
+	case NodeKind::New: return "New";
+	case NodeKind::Move: return "Move";
+	case NodeKind::Interface: return "Interface";
+	case NodeKind::InterfaceMethod: return "InterfaceMethod";
+	case NodeKind::InterfaceProperty: return "InterfaceProperty";
+	case NodeKind::ReferenceClass: return "ReferenceClass";
+	case NodeKind::ReferenceInterface: return "ReferenceInterface";
+	case NodeKind::ReferenceProperty: return "ReferenceProperty";
+	case NodeKind::ReferenceConstructor: return "ReferenceConstructor";
+	case NodeKind::ReferenceMethod: return "ReferenceMethod";
 	}
 	return "?";
+}
+
+/// <summary>アクセス修飾子の名前を返す。</summary>
+std::string_view accessName(Access access)
+{
+	switch (access) {
+	case Access::None: break;
+	case Access::Public: return "public";
+	case Access::Internal: return "internal";
+	case Access::Publicted: return "publicted";
+	case Access::Protected: return "protected";
+	case Access::Intected: return "intected";
+	case Access::Instance: return "instance";
+	case Access::Inside: return "inside";
+	case Access::Private: return "private";
+	case Access::Owner: return "owner";
+	}
+	return "";
 }
 
 /// <summary>文字列を " で囲んで追加する。制御文字は 1 行に収まるように置き換える。</summary>
@@ -94,9 +132,13 @@ void appendNode(std::string& out, const Node& node)
 {
 	out += kindName(node.kind);
 	if (node.access != Access::None) {
-		out += node.access == Access::Public ? " public" : " internal";
+		out += ' ';
+		out += accessName(node.access);
 	}
+	if (node.has(NodeFlagStatic)) out += " static";
+	if (node.has(NodeFlagReadonly)) out += " readonly";
 	if (node.isConst) out += " const";
+	if (node.has(NodeFlagOwner)) out += " $";
 
 	const bool isQuoted = node.kind == NodeKind::StringLiteral || node.kind == NodeKind::ImportDeclaration;
 	if (isQuoted) {
@@ -204,6 +246,16 @@ Location Node::getEndLocation() const noexcept
 const INode* Node::getTypeDeclaration() const noexcept
 {
 	return type.declaration;
+}
+
+uint32_t Node::getFlags() const noexcept
+{
+	return flags;
+}
+
+const INode* Node::getConvertedTypeDeclaration() const noexcept
+{
+	return convertedType == ValueType::None ? type.declaration : convertedType.declaration;
 }
 
 Node* Ast::create(NodeKind kind, const SourcePosition& position, std::string_view text, std::initializer_list<Node*> children)

@@ -27,10 +27,29 @@ public:
 	DebugInfo(llvm::Module& module, const DebugSource& source, bool isOptimized, const Program& program, Layouts& layouts);
 
 	/// <summary>関数の情報を作り、function に付ける。</summary>
-	/// <param name="node">Function のノード。</param>
-	/// <param name="function">node の LLVM の関数。リンケージを決めた後のもの。</param>
+	/// <param name="node">関数の行を表すノード。</param>
+	/// <param name="name">デバッガーに表示する名前。</param>
+	/// <param name="parameters">this を除く引数。</param>
+	/// <param name="result">戻り値の型を表すノード。値を返さない場合は nullptr。</param>
+	/// <param name="owner">this を受け取る場合は、そのクラス。それ以外は nullptr。</param>
+	/// <param name="function">LLVM の関数。リンケージを決めた後のもの。</param>
 	/// <returns>関数の直下の有効範囲。</returns>
-	llvm::DIScope* addFunction(const yca::INode& node, llvm::Function& function);
+	llvm::DIScope* addFunction(const yca::INode& node, const std::string& name, const std::vector<const yca::INode*>& parameters,
+		const yca::INode* result, const yca::INode* owner, llvm::Function& function);
+
+	/// <summary>this の情報を、builder の位置に追加する。</summary>
+	/// <param name="owner">this のクラス。</param>
+	/// <param name="node">関数の行を表すノード。</param>
+	/// <param name="scope">有効範囲。</param>
+	/// <param name="slot">this を置く領域。</param>
+	/// <param name="builder">関数の本体を作っている IRBuilder。</param>
+	void addThis(const yca::INode& owner, const yca::INode& node, llvm::DIScope* scope, llvm::AllocaInst* slot, llvm::IRBuilder<>& builder);
+
+	/// <summary>静的プロパティの情報を作り、variable に付ける。</summary>
+	/// <param name="property">Property のノード。</param>
+	/// <param name="name">デバッガーに表示する名前。</param>
+	/// <param name="variable">値を置く変数。リンケージを決めた後のもの。</param>
+	void addStaticProperty(const yca::INode& property, const std::string& name, llvm::GlobalVariable& variable);
 
 	/// <summary>ブロックの有効範囲を作る。</summary>
 	llvm::DIScope* addBlock(const yca::INode& node, llvm::DIScope* parent);
@@ -54,19 +73,16 @@ private:
 	llvm::DIType* typeOf(const yca::INode& node);
 
 	/// <summary>型の情報を返す。</summary>
-	/// <param name="declaration">構造体または列挙の宣言。それ以外の型の場合は nullptr。</param>
+	/// <param name="declaration">構造体・列挙・クラスの宣言。それ以外の型の場合は nullptr。</param>
 	llvm::DIType* typeOf(yca::ValueType type, const yca::INode* declaration = nullptr);
 
-	/// <summary>構造体と列挙ではない型の情報を作る。</summary>
+	/// <summary>構造体・列挙・クラスではない型の情報を作る。</summary>
 	llvm::DIType* createType(yca::ValueType type);
 
-	/// <summary>構造体または列挙の、パッケージ名を付けた名前を返す。</summary>
-	std::string typeNameOf(const yca::INode& declaration) const;
-
-	/// <summary>構造体の情報を、フィールドの無い状態で作る。</summary>
+	/// <summary>構造体またはクラスのオブジェクトの情報を、フィールドの無い状態で作る。</summary>
 	llvm::DICompositeType* createStructure(const yca::INode& declaration);
 
-	/// <summary>createStructure で作った情報に、継承元とフィールドを追加する。</summary>
+	/// <summary>createStructure で作った情報に、継承元と、フィールドまたはプロパティを追加する。</summary>
 	void addFields(const yca::INode& declaration, llvm::DICompositeType* structure);
 
 	/// <summary>列挙の情報を作る。</summary>

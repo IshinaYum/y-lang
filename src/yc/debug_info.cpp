@@ -39,20 +39,20 @@ DebugInfo::DebugInfo(llvm::Module& module, const DebugSource& source, bool isOpt
 		version.substr(0, version.find('\n')), isOptimized_, "", 0);
 }
 
-llvm::DIScope* DebugInfo::addFunction(const yca::INode& node, llvm::Function& function)
+llvm::DIScope* DebugInfo::addFunction(const yca::INode& node, const std::string& name, const std::vector<const yca::INode*>& parameters,
+	const yca::INode* result, const yca::INode* owner, llvm::Function& function)
 {
-	const yca::INode& parameters = *node.getChild(0);
-	const yca::INode* const returnType = node.getChild(1);
-	std::vector<llvm::Metadata*> types{ returnType ? typeOf(*returnType) : nullptr };
-	for (uint32_t i = 0; i < parameters.getChildCount(); ++i) {
-		types.push_back(typeOf(*parameters.getChild(i)));
+	std::vector<llvm::Metadata*> types{ result ? typeOf(*result) : nullptr };
+	if (owner) types.push_back(typeOf(yca::ValueType::Class, owner));
+	for (const yca::INode* parameter : parameters) {
+		types.push_back(typeOf(*parameter));
 	}
 
 	llvm::DISubprogram::DISPFlags flags = llvm::DISubprogram::SPFlagDefinition;
 	if (function.hasLocalLinkage()) flags |= llvm::DISubprogram::SPFlagLocalToUnit;
 	if (isOptimized_) flags |= llvm::DISubprogram::SPFlagOptimized;
 	const uint32_t line = node.getLocation().line;
-	llvm::DISubprogram* const subprogram = builder_.createFunction(file_, function.getName(), function.getName(), file_, line,
+	llvm::DISubprogram* const subprogram = builder_.createFunction(file_, name, function.getName(), file_, line,
 		builder_.createSubroutineType(builder_.getOrCreateTypeArray(types)), line, llvm::DINode::FlagPrototyped, flags);
 	function.setSubprogram(subprogram);
 	return subprogram;
@@ -62,6 +62,19 @@ llvm::DIScope* DebugInfo::addBlock(const yca::INode& node, llvm::DIScope* parent
 {
 	const yca::Location location = node.getLocation();
 	return builder_.createLexicalBlock(parent, file_, location.line, location.column);
+}
+
+void DebugInfo::addThis(const yca::INode& owner, const yca::INode& node, llvm::DIScope* scope, llvm::AllocaInst* slot, llvm::IRBuilder<>& builder)
+{
+	llvm::DILocalVariable* const variable = builder_.createParameterVariable(scope, "this", 1, file_, node.getLocation().line,
+		typeOf(yca::ValueType::Class, &owner), true, llvm::DINode::FlagArtificial | llvm::DINode::FlagObjectPointer);
+	builder_.insertDeclare(slot, variable, builder_.createExpression(), locationOf(node.getLocation(), scope).get(), builder.GetInsertBlock());
+}
+
+void DebugInfo::addStaticProperty(const yca::INode& property, const std::string& name, llvm::GlobalVariable& variable)
+{
+	variable.addDebugInfo(builder_.createGlobalVariableExpression(file_, name, variable.getName(), file_, property.getLocation().line,
+		typeOf(property), variable.hasLocalLinkage()));
 }
 
 void DebugInfo::addVariable(const yca::INode& declaration, uint32_t argumentNumber, llvm::DIScope* scope, llvm::AllocaInst* slot, llvm::IRBuilder<>& builder)
@@ -101,11 +114,12 @@ llvm::DIType* DebugInfo::typeOf(yca::ValueType type, const yca::INode* declarati
 	const std::pair key(type, declaration);
 	if (const auto found = types_.find(key); found != types_.end()) return found->second;
 	llvm::DIType* result = nullptr;
-	if (type == yca::ValueType::Struct) {
+	if (type == yca::ValueType::Struct || type == yca::ValueType::Class) {
 		llvm::DICompositeType* const structure = createStructure(*declaration);
 		// 構造体が多数連なっていても再帰が深くならないように、フィールドは finish で追加する
 		incompleteStructures_.emplace_back(declaration, structure);
 		result = structure;
+		if (type == yca::ValueType::Class) result = builder_.createPointerType(structure, 64);
 	} else {
 		result = type == yca::ValueType::Enum ? createEnumeration(*declaration) : createType(type);
 	}
@@ -113,15 +127,10 @@ llvm::DIType* DebugInfo::typeOf(yca::ValueType type, const yca::INode* declarati
 	return result;
 }
 
-std::string DebugInfo::typeNameOf(const yca::INode& declaration) const
-{
-	return std::string(program_.ownerOf(declaration).package) + "." + std::string(textOf(declaration));
-}
-
 llvm::DICompositeType* DebugInfo::createStructure(const yca::INode& declaration)
 {
-	const TypeLayout layout = layouts_.ofStructure(declaration);
-	const std::string name = typeNameOf(declaration);
+	const TypeLayout layout = isClass(declaration) ? layouts_.ofObject(declaration) : layouts_.ofStructure(declaration);
+	const std::string name = program_.declaredNameOf(declaration);
 	// 別のソースや DLL で宣言している場合があるので、行は記録しない。識別子は、別の DLL の同じ名前の型と区別するためのもの
 	return builder_.createStructType(file_, name, file_, 0, layout.size * bitsPerByte, static_cast<uint32_t>(layout.alignment * bitsPerByte),
 		llvm::DINode::FlagZero, nullptr, {}, 0, nullptr, std::string(program_.ownerOf(declaration).library) + "!" + name);
@@ -130,14 +139,20 @@ llvm::DICompositeType* DebugInfo::createStructure(const yca::INode& declaration)
 void DebugInfo::addFields(const yca::INode& declaration, llvm::DICompositeType* structure)
 {
 	std::vector<llvm::Metadata*> members;
-	if (const yca::INode* const base = declaration.getChild(0)) {
+	const bool isObject = isClass(declaration);
+	if (const yca::INode* const base = isObject ? nullptr : declaration.getChild(0)) {
 		members.push_back(builder_.createInheritance(structure, typeOf(*base), 0, 0, llvm::DINode::FlagPublic));
 	}
 	for (uint32_t i = 1; i < declaration.getChildCount(); ++i) {
 		const yca::INode& field = *declaration.getChild(i);
+		if (isObject && !isStoredProperty(field)) continue;
+		// 参照する DLL の、外から見えないプロパティの型は、分からない場合がある
+		if (field.getKind() == yca::NodeKind::ReferenceProperty && !isVisibleOutside(field.getAccess())) continue;
+		if (field.getType() == yca::ValueType::Unknown) continue;
+		const uint64_t offset = isObject ? layouts_.propertyOffset(declaration, field) : layouts_.offsetOf(declaration, field);
 		const TypeLayout member = layouts_.of(field);
 		members.push_back(builder_.createMemberType(structure, textOf(field), file_, 0, member.size * bitsPerByte,
-			static_cast<uint32_t>(member.alignment * bitsPerByte), layouts_.offsetOf(declaration, field) * bitsPerByte, llvm::DINode::FlagZero, typeOf(field)));
+			static_cast<uint32_t>(member.alignment * bitsPerByte), offset * bitsPerByte, llvm::DINode::FlagZero, typeOf(field)));
 	}
 	builder_.replaceArrays(structure, builder_.getOrCreateArray(members));
 }
@@ -149,7 +164,7 @@ llvm::DIType* DebugInfo::createEnumeration(const yca::INode& declaration)
 		const yca::INode& member = *declaration.getChild(i);
 		members.push_back(builder_.createEnumerator(textOf(member), member.getIntegerValue(), true));
 	}
-	return builder_.createEnumerationType(file_, typeNameOf(declaration), file_, 0, 32, 32, builder_.getOrCreateArray(members), typeOf(yca::ValueType::UInt32));
+	return builder_.createEnumerationType(file_, program_.declaredNameOf(declaration), file_, 0, 32, 32, builder_.getOrCreateArray(members), typeOf(yca::ValueType::UInt32));
 }
 
 llvm::DIType* DebugInfo::createType(yca::ValueType type)
@@ -181,6 +196,8 @@ llvm::DIType* DebugInfo::createType(yca::ValueType type)
 		return builder_.createPointerType(nullptr, pointerBits); // void*
 	case ValueType::Struct:
 	case ValueType::Enum:
+	case ValueType::Class:
+	case ValueType::Interface:
 	case ValueType::None:
 	case ValueType::Unknown:
 		break;

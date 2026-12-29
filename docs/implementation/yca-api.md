@@ -86,7 +86,9 @@ public:
     virtual uint32_t getChildCount() const noexcept = 0;
     virtual const INode* getChild(uint32_t index) const noexcept = 0;  // 省略された場合は nullptr
     virtual Location getEndLocation() const noexcept = 0;      // Block の閉じかっこの位置
-    virtual const INode* getTypeDeclaration() const noexcept = 0;  // 型が構造体または列挙の場合の、その宣言
+    virtual const INode* getTypeDeclaration() const noexcept = 0;  // 型が構造体・列挙・クラスの場合の、その宣言
+    virtual uint32_t getFlags() const noexcept = 0;            // $・static・readonly など（NodeFlag の組み合わせ）
+    virtual const INode* getConvertedTypeDeclaration() const noexcept = 0;  // 暗黙変換した後の型の宣言
 protected:
     ~INode() = default;
 };

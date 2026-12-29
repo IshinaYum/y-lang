@@ -1,7 +1,6 @@
 ﻿// program.h : コード生成の対象になる、コンパイル単位全体の情報
 #pragma once
 #include <map>
-#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -17,13 +16,34 @@ std::string_view textOf(const yca::INode& node);
 /// <summary>INode::getDetail の内容を返す。</summary>
 std::string_view detailOf(const yca::INode& node);
 
-/// <summary>構造体または列挙を定義している場所。</summary>
+/// <summary>宣言に、指定した修飾（yca::NodeFlag）があるかどうかを返す。</summary>
+bool hasFlag(const yca::INode& node, yca::NodeFlag flag);
+
+/// <summary>クラスの宣言かどうかを返す。</summary>
+bool isClass(const yca::INode& node);
+
+/// <summary>プロパティの宣言かどうかを返す。</summary>
+bool isProperty(const yca::INode& node);
+
+/// <summary>オブジェクトの中に領域を持つプロパティの宣言かどうかを返す。</summary>
+bool isStoredProperty(const yca::INode& node);
+
+/// <summary>別のコンパイル単位から参照できることがある、クラスのメンバーのアクセス修飾子かどうかを返す。</summary>
+bool isVisibleOutside(yca::Access access);
+
+/// <summary>プリミティブ型の、エイリアスではない名前を返す。それ以外の型の場合は FatalError を投げる。</summary>
+std::string_view primitiveTypeName(yca::ValueType type);
+
+/// <summary>構造体・列挙・クラスを定義している場所。</summary>
 struct TypeOwner {
 	/// <summary>DLL のファイル名。ソースで定義している場合は空。</summary>
 	std::string_view library;
 	/// <summary>パッケージ名。</summary>
 	std::string_view package;
 };
+
+/// <summary>1 つの DLL からインポートするものの、DLL 内の名前。値は、関数ではなく変数の場合に true。</summary>
+using ImportedNames = std::map<std::string, bool>;
 
 /// <summary>すべてのソースの構文木と、関数のシンボル名。</summary>
 class Program {
@@ -39,13 +59,29 @@ public:
 		return sources_;
 	}
 
-	/// <summary>Function・ExternFunction・ReferenceFunction のシンボル名を返す。</summary>
-	const std::string& symbolOf(const yca::INode& function) const
+	/// <summary>関数・メソッド・コンストラクタと、値を保持する静的プロパティのシンボル名を返す。</summary>
+	/// <remarks>
+	/// アクセサ付きプロパティの場合は get、Setter の場合は set の名前を返す。
+	/// クラスの場合は、コンストラクタを省略したときに yc が作るコンストラクタの名前を返す。
+	/// </remarks>
+	const std::string& symbolOf(const yca::INode& declaration) const
 	{
-		return symbols_.at(&function);
+		return symbols_.at(&declaration);
 	}
 
-	/// <summary>構造体または列挙の宣言から、定義している場所を返す。</summary>
+	/// <summary>式や宣言のノードが表す型の名前を返す。構造体・列挙・クラスの場合は「パッケージ名.型名」。</summary>
+	std::string typeNameOf(const yca::INode& node) const;
+
+	/// <summary>構造体・列挙・クラスの宣言の、「パッケージ名.型名」の形の名前を返す。</summary>
+	std::string declaredNameOf(const yca::INode& declaration) const;
+
+	/// <summary>クラスを使うことがあるかどうかを返す。</summary>
+	bool usesClasses() const noexcept
+	{
+		return usesClasses_;
+	}
+
+	/// <summary>構造体・列挙・クラスの宣言から、定義している場所を返す。</summary>
 	const TypeOwner& ownerOf(const yca::INode& type) const
 	{
 		return typeOwners_.at(&type);
@@ -57,8 +93,8 @@ public:
 		return entrypoint_;
 	}
 
-	/// <summary>インポートする DLL の名前（ASCII の大文字は小文字にしたもの）と、使う関数の DLL 内の名前を返す。</summary>
-	const std::map<std::string, std::set<std::string>>& imports() const noexcept
+	/// <summary>インポートする DLL の名前（ASCII の大文字は小文字にしたもの）と、使うものを返す。</summary>
+	const std::map<std::string, ImportedNames>& imports() const noexcept
 	{
 		return imports_;
 	}
@@ -70,14 +106,22 @@ private:
 	/// <summary>import 宣言 1 つの関数を登録する。</summary>
 	void addImport(const yca::INode& declaration);
 
-	/// <summary>参照する DLL 1 つの定義を登録する。</summary>
+	/// <summary>参照する DLL 1 つの型を登録する。</summary>
+	void addReferencedTypes(const yca::INode& reference);
+
+	/// <summary>参照する DLL 1 つの関数とクラスのメンバーを登録する。型をすべて登録した後に呼ぶ。</summary>
 	void addReference(const yca::INode& reference);
+
+	/// <summary>クラス 1 つのメンバーのシンボル名を決める。型をすべて登録した後に呼ぶ。</summary>
+	/// <param name="library">クラスのある DLL の名前（小文字にしたもの）。ソースで定義している場合は空。</param>
+	void addClass(const yca::INode& declaration, const std::string& library);
 
 	std::vector<const yca::INode*> sources_;
 	std::unordered_map<const yca::INode*, std::string> symbols_;
 	std::unordered_map<const yca::INode*, TypeOwner> typeOwners_;
-	std::map<std::string, std::set<std::string>> imports_;
+	std::map<std::string, ImportedNames> imports_;
 	const yca::INode* entrypoint_ = nullptr;
+	bool usesClasses_ = false;
 };
 
 } // namespace yc

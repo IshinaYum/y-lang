@@ -1,8 +1,9 @@
 ﻿// object_writer.h : 最適化と、オブジェクトファイル・インポートライブラリの出力
 #pragma once
 #include <memory>
-#include <set>
 #include <string>
+
+#include "program.h"
 
 namespace llvm {
 class Module;
@@ -39,10 +40,10 @@ private:
 	std::unique_ptr<Implementation> implementation_;
 };
 
-/// <summary>DLL の関数を Program::importSymbol の名前で呼び出すための、インポートライブラリを書く。</summary>
+/// <summary>DLL の関数と変数を Program::importSymbol の名前で参照するための、インポートライブラリを書く。</summary>
 /// <param name="library">DLL の名前。</param>
-/// <param name="functions">DLL 内の関数の名前。</param>
+/// <param name="names">DLL 内の関数と変数の名前。</param>
 /// <param name="path">出力するファイルのパス（UTF-8）。</param>
-void writeImportLibrary(const std::string& library, const std::set<std::string>& functions, const std::string& path);
+void writeImportLibrary(const std::string& library, const ImportedNames& names, const std::string& path);
 
 } // namespace yc

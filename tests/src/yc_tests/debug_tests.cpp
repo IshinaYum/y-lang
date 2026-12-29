@@ -156,6 +156,14 @@ public:
 		return result;
 	}
 
+	/// <summary>ポインタが指す型を返す。</summary>
+	ULONG pointeeOf(ULONG type) const
+	{
+		DWORD result = 0;
+		Assert::IsTrue(SymGetTypeInfo(process_, base_, type, TI_GET_TYPEID, &result));
+		return result;
+	}
+
 	/// <summary>型またはフィールドの名前を返す。</summary>
 	std::wstring nameOf(ULONG type) const
 	{
@@ -388,6 +396,62 @@ public:
 			text += L" }\n";
 		}
 		Assert::AreEqual(std::wstring(L"c t.Color { Red:0 Green:7 }\nd t.Derived { t.Base:0 color:16 ok:20 }\no other.S { z:0 w:4 }\ns t.S { x:0 y:4 }\n"), text);
+	}
+
+	/// <summary>メソッドの this と引数、オブジェクトのプロパティ、関数の名前が分かること。</summary>
+	TEST_METHOD(Classes)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"lib.y", "package lib; public class Remote { private prop hidden: Inner = { a = 1 }; public prop seen: int32 = 55; } internal struct Inner { a: int64; }");
+		directory.write(L"main.y", "package t; using lib;\n"
+			"internal class Item {\n"
+			"	public prop number: int32;\n"
+			"	public Item(value: int32) { number = value; }\n"
+			"}\n"
+			"internal class Box {\n"
+			"	public prop small: int8 = 3i8;\n"
+			"	public prop $item: Item = new(77);\n"
+			"	public static prop shared: int32 = 12;\n"
+			"	public prop twice: int32 { get { item.number * 2 } }\n"
+			"	public method stop($other: Item, remote: Remote, zero: int32): int32 {\n"
+			"		const same = other;\n"
+			"		1 / zero\n"
+			"	}\n"
+			"}\n"
+			"public func entrypoint(): int32 { const $b: Box = new(); const $r: Remote = new(); b.stop(new(88), r, 0) }\n");
+		compile(L"-g --target=dll lib.y", directory);
+		compile(L"-g -r lib.dll main.y", directory);
+		const std::filesystem::path executable = directory.path() / L"main.exe";
+		debugUntilTrap(executable, [&](HANDLE process, HANDLE thread, DWORD64 base) {
+			const Symbols symbols(process, executable, base);
+			CONTEXT context{};
+			context.ContextFlags = CONTEXT_FULL;
+			Assert::IsTrue(GetThreadContext(thread, &context));
+			Assert::AreEqual(std::wstring(L"t.Box.stop"), symbols.functionAt(context.Rip));
+			Assert::AreEqual(DWORD{ 13 }, symbols.lineAt(context.Rip));
+			const auto variables = symbols.variablesAt(context.Rip);
+			const auto read = [&]<typename Value>(uint64_t address, Value value) {
+				Assert::IsTrue(ReadProcessMemory(process, reinterpret_cast<const void*>(address), &value, sizeof(value), nullptr));
+				return value;
+			};
+			const uint64_t self = readVariable<uint64_t>(process, context, variables, L"this");
+			Assert::AreEqual(int8_t{ 3 }, read(self + 8, int8_t{}));
+			Assert::AreEqual(77, read(read(self + 16, uint64_t{}) + 8, int32_t{}));
+			const uint64_t other = readVariable<uint64_t>(process, context, variables, L"other");
+			Assert::AreEqual(88, read(other + 8, int32_t{}));
+			Assert::AreEqual(other, readVariable<uint64_t>(process, context, variables, L"same"));
+			Assert::AreEqual(55, read(readVariable<uint64_t>(process, context, variables, L"remote") + 16, int32_t{}));
+
+			std::wstring text;
+			for (const wchar_t* name : { L"this", L"other", L"remote" }) {
+				const ULONG type = symbols.pointeeOf(variables.at(name).TypeIndex);
+				text += symbols.nameOf(type) + L" {";
+				for (const std::wstring& member : symbols.membersOf(type)) text += L" " + member;
+				text += L" }\n";
+			}
+			// 参照する DLL の、外から見えないプロパティは表示しない
+			Assert::AreEqual(std::wstring(L"t.Box { small:8 item:16 }\nt.Item { number:8 }\nlib.Remote { seen:16 }\n"), text);
+		});
 	}
 
 	/// <summary>-O2 と同時に指定でき、動作が変わらないこと。</summary>

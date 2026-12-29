@@ -16,7 +16,7 @@ struct Node;
 struct Type {
 	/// <summary>種類。</summary>
 	ValueType kind = ValueType::None;
-	/// <summary>Struct と Enum の場合の、宣言のノード。それ以外は nullptr。</summary>
+	/// <summary>Struct・Enum・Class の場合の、宣言のノード。それ以外は nullptr。</summary>
 	const Node* declaration = nullptr;
 
 	/// <summary>型の無い状態で作る。</summary>
@@ -25,7 +25,7 @@ struct Type {
 	constexpr Type(ValueType valueKind) : kind(valueKind)
 	{
 	}
-	/// <summary>構造体または列挙の型を作る。</summary>
+	/// <summary>構造体・列挙・クラスの型を作る。</summary>
 	constexpr Type(ValueType valueKind, const Node& node) : kind(valueKind), declaration(&node)
 	{
 	}
@@ -68,6 +68,15 @@ bool isStruct(const Node& declaration);
 
 /// <summary>列挙の宣言かどうかを返す。</summary>
 bool isEnum(const Node& declaration);
+
+/// <summary>クラスの宣言かどうかを返す。</summary>
+bool isClass(const Node& declaration);
+
+/// <summary>別のコンパイル単位から参照できることがある、メンバーのアクセス修飾子かどうかを返す。</summary>
+bool isVisibleOutside(Access access);
+
+/// <summary>構造体・列挙・クラスの宣言が表す型を返す。それ以外の宣言の場合は None。</summary>
+Type declaredType(const Node& declaration);
 
 /// <summary>構造体の継承元の宣言を返す。無い場合は nullptr。</summary>
 const Node* baseOf(const Node& structure);

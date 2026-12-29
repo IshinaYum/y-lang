@@ -11,18 +11,44 @@ namespace yca {
 namespace {
 
 constexpr std::string_view magic = "YLANGMD1";
-// 構造体・列挙の宣言を含まないメタデータのバージョンと、含むメタデータのバージョン
+// 関数だけのメタデータ、構造体・列挙を含むメタデータ、クラスを含むメタデータのバージョン
 constexpr uint16_t functionMajorVersion = 1;
 constexpr uint16_t typeMajorVersion = 2;
+constexpr uint16_t classMajorVersion = 3;
 
 constexpr uint16_t packageKind = 1;
 constexpr uint16_t functionKind = 2;
 constexpr uint16_t structKind = 3;
 constexpr uint16_t enumKind = 4;
 constexpr uint16_t externalTypeKind = 5;
+constexpr uint16_t classKind = 6;
 
-constexpr uint8_t publicVisibility = 1;
-constexpr uint8_t internalVisibility = 3;
+// 引数のレコードの isConst
+constexpr uint8_t constParameter = 1;
+constexpr uint8_t ownerParameter = 2;
+
+// 関数のレコードの hasReturnType
+constexpr uint8_t borrowedReturnType = 1;
+constexpr uint8_t ownedReturnType = 2;
+
+// プロパティの flags
+constexpr uint8_t ownerProperty = 1;
+constexpr uint8_t staticProperty = 2;
+constexpr uint8_t readonlyProperty = 4;
+constexpr uint8_t accessorProperty = 8;
+constexpr uint8_t settableProperty = 16;
+
+// メソッドの flags
+constexpr uint8_t classFunction = 1;
+
+// オブジェクトの先頭の、型の情報へのポインタのサイズ。オブジェクトのアラインメントでもある
+constexpr uint64_t objectHeaderSize = 8;
+
+// 可視性の番号の順に並べたアクセス修飾子。番号は 1 から始まる
+constexpr Access visibilities[] = {
+	Access::Public, Access::Publicted, Access::Internal, Access::Protected, Access::Intected,
+	Access::Instance, Access::Inside, Access::Private, Access::Owner,
+};
 
 // 参照する側からは見えない関数
 constexpr std::string_view entrypointName = "entrypoint";
@@ -92,6 +118,35 @@ private:
 	std::string_view data_;
 };
 
+/// <summary>プロパティの値のサイズを返す。</summary>
+/// <returns>サイズ。アラインメントと同じ。構造体と、参照する DLL だけからは分からない型の場合は 0。</returns>
+uint64_t scalarSizeOf(const Type& type)
+{
+	switch (type.kind) {
+	case ValueType::Int8:
+	case ValueType::UInt8:
+	case ValueType::Char8:
+	case ValueType::Bool:
+		return 1;
+	case ValueType::Int16:
+	case ValueType::UInt16:
+	case ValueType::Char16:
+		return 2;
+	case ValueType::Int32:
+	case ValueType::UInt32:
+	case ValueType::Char32:
+	case ValueType::Float:
+	case ValueType::Enum:
+		return 4;
+	case ValueType::Struct:
+	case ValueType::Unknown:
+	case ValueType::None:
+		return 0;
+	default:
+		return 8;
+	}
+}
+
 /// <summary>識別子を「.」で区切った形かどうかを返す。</summary>
 bool isQualifiedName(std::string_view text)
 {
@@ -119,8 +174,9 @@ public:
 		Reader reader(metadata);
 		require(reader.bytes(magic.size()) == magic);
 		const uint16_t majorVersion = reader.integer<uint16_t>();
-		if (majorVersion != functionMajorVersion && majorVersion != typeMajorVersion) throw MetadataError{ Status::UnsupportedMetadata };
-		const uint16_t lastKind = majorVersion == functionMajorVersion ? functionKind : externalTypeKind;
+		if (majorVersion < functionMajorVersion || majorVersion > classMajorVersion) throw MetadataError{ Status::UnsupportedMetadata };
+		allowsOwner_ = majorVersion == classMajorVersion;
+		const uint16_t lastKind = allowsOwner_ ? classKind : majorVersion == typeMajorVersion ? externalTypeKind : functionKind;
 		allowsUnknown_ = reader.integer<uint16_t>() != 0;
 		require(reader.integer<uint32_t>() == metadata.size());
 		const uint32_t recordCount = reader.integer<uint32_t>();
@@ -148,8 +204,11 @@ public:
 			case enumKind:
 				readEnum(payload);
 				break;
-			default:
+			case externalTypeKind:
 				readExternalType(payload);
+				break;
+			default:
+				readClass(payload);
 				break;
 			}
 			require(payload.atEnd() || allowsUnknown_);
@@ -157,6 +216,7 @@ public:
 		require(reader.atEnd());
 		resolveTypes();
 		checkStructures();
+		checkClasses();
 		checkExposure();
 	}
 
@@ -190,26 +250,54 @@ private:
 	{
 		const Declaration declaration = readDeclaration(payload);
 
-		const bool hasReturnType = payload.boolean();
-		const uint16_t parameterCount = payload.integer<uint16_t>();
-		Node* const returnType = hasReturnType ? readType(payload) : nullptr;
-		Node* const parameters = create(NodeKind::ParameterList, {});
-		std::set<std::string_view> parameterNames;
-		for (uint16_t i = 0; i < parameterCount; ++i) {
-			const std::string_view parameterName = payload.text();
-			require(isIdentifierShape(parameterName) && parameterNames.insert(parameterName).second);
-			Node* const parameter = create(NodeKind::Parameter, parameterName);
-			parameter->isConst = payload.boolean();
-			Node* const type = readType(payload);
-			parameter->children = { type };
-			parameters->children.push_back(parameter);
-		}
-
+		const Signature signature = readSignature(payload);
 		if (declaration.name == entrypointName) return;
-		add(declaration, NodeKind::ReferenceFunction, { parameters, returnType });
+		Node* const node = add(declaration, NodeKind::ReferenceFunction, { signature.parameters, signature.returnType });
+		if (signature.returnsOwner) node->flags |= NodeFlagOwner;
 	}
 
-	/// <summary>関数・構造体・列挙に共通の、レコードの先頭の項目。</summary>
+	/// <summary>関数・メソッドの、引数と戻り値。</summary>
+	struct Signature {
+		/// <summary>ParameterList のノード。</summary>
+		Node* parameters;
+		/// <summary>戻り値の型。値を返さない場合は nullptr。</summary>
+		Node* returnType;
+		/// <summary>戻り値と一緒に所有権を渡すかどうか。</summary>
+		bool returnsOwner;
+	};
+
+	/// <summary>関数・メソッドの、戻り値と引数を読む。</summary>
+	Signature readSignature(Reader& payload)
+	{
+		const uint8_t returnKind = payload.integer<uint8_t>();
+		require(returnKind <= (allowsOwner_ ? ownedReturnType : borrowedReturnType));
+		const uint16_t parameterCount = payload.integer<uint16_t>();
+		const bool returnsOwner = returnKind == ownedReturnType;
+		Node* const returnType = returnKind != 0 ? readType(payload, returnsOwner) : nullptr;
+		return { readParameters(payload, parameterCount), returnType, returnsOwner };
+	}
+
+	/// <summary>引数の列を読み、ParameterList のノードを作る。</summary>
+	Node* readParameters(Reader& payload, uint16_t count)
+	{
+		Node* const parameters = create(NodeKind::ParameterList, {});
+		std::set<std::string_view> names;
+		for (uint16_t i = 0; i < count; ++i) {
+			const std::string_view name = payload.text();
+			require(isIdentifierShape(name) && names.insert(name).second);
+			const uint8_t flags = payload.integer<uint8_t>();
+			require(flags <= (allowsOwner_ ? constParameter | ownerParameter : constParameter));
+			const bool isOwner = (flags & ownerParameter) != 0;
+			Node* const parameter = create(NodeKind::Parameter, name);
+			parameter->isConst = (flags & constParameter) != 0;
+			if (isOwner) parameter->flags |= NodeFlagOwner;
+			parameter->children = { readType(payload, isOwner) };
+			parameters->children.push_back(parameter);
+		}
+		return parameters;
+	}
+
+	/// <summary>関数と型に共通の、レコードの先頭の項目。</summary>
 	struct Declaration {
 		/// <summary>ReferencePackage のノード。</summary>
 		Node* package;
@@ -226,9 +314,17 @@ private:
 		require(package != packages_.end());
 		const std::string_view name = payload.text();
 		require(isIdentifierShape(name) && package->second.names.insert(name).second);
+		const Access access = readAccess(payload);
+		require(access == Access::Public || access == Access::Internal);
+		return { package->second.node, name, access == Access::Public };
+	}
+
+	/// <summary>アクセス修飾子を読む。</summary>
+	static Access readAccess(Reader& payload)
+	{
 		const uint8_t visibility = payload.integer<uint8_t>();
-		require(visibility == publicVisibility || visibility == internalVisibility);
-		return { package->second.node, name, visibility == publicVisibility };
+		require(visibility >= 1 && visibility <= std::size(visibilities));
+		return visibilities[visibility - 1];
 	}
 
 	/// <summary>宣言のノードを作る。public な宣言はパッケージに追加し、internal な宣言は名前だけを記録する。</summary>
@@ -288,6 +384,99 @@ private:
 		addType(declaration, type);
 	}
 
+	/// <summary>クラスのレコードを読む。</summary>
+	void readClass(Reader& payload)
+	{
+		const Declaration declaration = readDeclaration(payload);
+		// 継承とインタフェースの実装は、まだ扱えない
+		if (payload.boolean()) throw MetadataError{ Status::UnsupportedMetadata };
+		const uint32_t size = payload.integer<uint32_t>();
+		require(size >= objectHeaderSize && size <= INT32_MAX && size % objectHeaderSize == 0);
+		if (payload.integer<uint32_t>() != 0) throw MetadataError{ Status::UnsupportedMetadata };
+
+		std::vector<Node*> children{ nullptr };
+		std::set<std::string_view> names;
+		const uint32_t propertyCount = payload.integer<uint32_t>();
+		for (uint32_t i = 0; i < propertyCount; ++i) {
+			Node* const property = readProperty(payload);
+			require(names.insert(property->text).second);
+			children.push_back(property);
+		}
+		const uint32_t constructorCount = payload.integer<uint32_t>();
+		require(constructorCount != 0);
+		std::set<std::vector<std::string_view>> constructors;
+		for (uint32_t i = 0; i < constructorCount; ++i) {
+			Node* const constructor = create(NodeKind::ReferenceConstructor, declaration.name);
+			constructor->access = readAccess(payload);
+			constructor->children = { readParameters(payload, payload.integer<uint16_t>()) };
+			std::vector<std::string_view> types;
+			for (const Node* parameter : constructor->children[0]->children) types.push_back(parameter->children[0]->text);
+			require(constructors.insert(std::move(types)).second);
+			children.push_back(constructor);
+		}
+		const uint32_t methodCount = payload.integer<uint32_t>();
+		for (uint32_t i = 0; i < methodCount; ++i) {
+			const std::string_view name = payload.text();
+			require(isIdentifierShape(name) && names.insert(name).second);
+			Node* const method = create(NodeKind::ReferenceMethod, name);
+			method->access = readAccess(payload);
+			const uint8_t flags = payload.integer<uint8_t>();
+			require(flags <= classFunction);
+			if (flags & classFunction) method->flags |= NodeFlagStatic;
+			const Signature signature = readSignature(payload);
+			if (signature.returnsOwner) method->flags |= NodeFlagOwner;
+			method->children = { signature.parameters, signature.returnType };
+			children.push_back(method);
+		}
+		Node* const node = add(declaration, NodeKind::ReferenceClass, std::move(children));
+		node->integerValue = size;
+		classes_.push_back(node);
+		addType(declaration, Type(ValueType::Class, *node));
+	}
+
+	/// <summary>プロパティを読み、ReferenceProperty のノードを作る。</summary>
+	Node* readProperty(Reader& payload)
+	{
+		const std::string_view name = payload.text();
+		require(isIdentifierShape(name));
+		const Access access = readAccess(payload);
+		// 所有者かどうかは、型の後に記録されている
+		Node* const type = readType(payload, false);
+		const uint8_t flags = payload.integer<uint8_t>();
+		require(flags < settableProperty * 2);
+		const Access setterAccess = readAccess(payload);
+		const uint32_t offset = payload.integer<uint32_t>();
+		const bool isStatic = (flags & staticProperty) != 0;
+		const bool isReadonly = (flags & readonlyProperty) != 0;
+		const bool isAccessor = (flags & accessorProperty) != 0;
+		const bool hasSetter = (flags & settableProperty) != 0;
+		require(!hasSetter || (isAccessor && !isReadonly));
+		require((!isStatic && !isAccessor) || offset == 0);
+
+		Node* const node = create(NodeKind::ReferenceProperty, name);
+		node->access = access;
+		node->integerValue = offset;
+		if (isStatic) node->flags |= NodeFlagStatic;
+		if (isReadonly) node->flags |= NodeFlagReadonly;
+		if (isAccessor) node->flags |= NodeFlagAccessor;
+		if (flags & ownerProperty) {
+			require(!isAccessor && !isReadonly && !isStatic);
+			node->flags |= NodeFlagOwner;
+			ownerTypes_.insert(type);
+		}
+		Node* setter = nullptr;
+		if (hasSetter) {
+			Node* const parameter = create(NodeKind::Parameter, "value");
+			parameter->children = { type };
+			setter = create(NodeKind::Setter, {});
+			setter->access = setterAccess;
+			setter->flags = node->flags & NodeFlagStatic;
+			setter->children = { parameter, nullptr };
+		}
+		node->children = { type, nullptr, nullptr, setter };
+		return node;
+	}
+
 	/// <summary>別の DLL の型のレコードを読む。</summary>
 	void readExternalType(Reader& payload)
 	{
@@ -308,7 +497,7 @@ private:
 		types_.emplace(std::move(name), type);
 	}
 
-	/// <summary>すべてのレコードを読んだ後で、構造体と列挙を表す型を決める。</summary>
+	/// <summary>すべてのレコードを読んだ後で、構造体・列挙・クラスを表す型を決める。</summary>
 	void resolveTypes()
 	{
 		for (Node* node : unresolved_) {
@@ -320,22 +509,38 @@ private:
 			require(external != externalTypes_.end());
 			ExternalType& use = reference_.externalTypes.emplace_back(external->second);
 			use.node = node;
+			use.isOwner = ownerTypes_.contains(node);
 			node->type = ValueType::Unknown;
 		}
+		for (const Node* node : ownerTypes_) require(node->type.kind == ValueType::Class || node->type.kind == ValueType::Unknown);
 	}
 
 	/// <summary>public な宣言が、internal な型を使っていないことを調べる。</summary>
 	void checkExposure() const
 	{
 		const auto check = [](const Node* type) { require(!type || !type->type.declaration || type->type.declaration->access == Access::Public); };
+		const auto checkParameters = [&](const Node& list) {
+			for (const Node* parameter : list.children) check(parameter->children[0]);
+		};
 		for (const Node* package : reference_.ast.root->children) {
 			for (const Node* node : package->children) {
 				if (node->kind == NodeKind::ReferenceFunction) {
-					for (const Node* parameter : node->children[0]->children) check(parameter->children[0]);
+					checkParameters(*node->children[0]);
 					check(node->children[1]);
 				} else if (node->kind == NodeKind::ReferenceStruct) {
 					check(node->children[0]);
 					for (size_t i = 1; i < node->children.size(); ++i) check(node->children[i]->children[0]);
+				} else if (node->kind == NodeKind::ReferenceClass) {
+					for (size_t i = 1; i < node->children.size(); ++i) {
+						const Node& member = *node->children[i];
+						if (!isVisibleOutside(member.access)) continue;
+						if (member.kind == NodeKind::ReferenceProperty) {
+							check(member.children[0]);
+							continue;
+						}
+						checkParameters(*member.children[0]);
+						if (member.kind == NodeKind::ReferenceMethod) check(member.children[1]);
+					}
 				}
 			}
 		}
@@ -347,6 +552,7 @@ private:
 		for (const Node* structure : structures_) {
 			const Node* const base = structure->children[0];
 			require(!base || base->type.kind == ValueType::Struct || base->type.kind == ValueType::Unknown);
+			for (size_t i = 1; i < structure->children.size(); ++i) require(structure->children[i]->children[0]->type.kind != ValueType::Class);
 		}
 		orderStructures(structures_, [](const Node&, Node&) { require(false); });
 		for (const Node* structure : structures_) {
@@ -357,8 +563,29 @@ private:
 		}
 	}
 
+	/// <summary>クラスのプロパティが、宣言した順に重ならずに並び、オブジェクトに収まることを調べる。</summary>
+	void checkClasses() const
+	{
+		for (const Node* declaration : classes_) {
+			uint64_t end = objectHeaderSize;
+			for (size_t i = 1; i < declaration->children.size(); ++i) {
+				const Node& property = *declaration->children[i];
+				if (property.kind != NodeKind::ReferenceProperty) continue;
+				const Type& type = property.children[0]->type;
+				if (property.has(NodeFlagAccessor) || property.has(NodeFlagStatic)) continue;
+				require(type.kind != ValueType::Class || property.has(NodeFlagOwner));
+				const uint64_t size = scalarSizeOf(type);
+				require(property.integerValue >= end && (size == 0 || property.integerValue % size == 0));
+				// 構造体などの正確なサイズはここでは分からないので、1 バイト以上であることだけを使う
+				end = property.integerValue + (std::max)(size, uint64_t{ 1 });
+				require(end <= declaration->integerValue);
+			}
+		}
+	}
+
 	/// <summary>型を読み、Type のノードを作る。</summary>
-	Node* readType(Reader& payload)
+	/// <param name="isOwner">所有者を表す箇所の型かどうか。その場合は、クラスでなければならない。</param>
+	Node* readType(Reader& payload, bool isOwner = false)
 	{
 		const std::string_view name = payload.text();
 		const std::optional<Type> type = findType(name);
@@ -369,6 +596,7 @@ private:
 			unresolved_.push_back(node);
 		}
 		node->children = { nullptr };
+		if (isOwner) ownerTypes_.insert(node);
 		return node;
 	}
 
@@ -378,8 +606,11 @@ private:
 	std::set<std::string_view> packageNames_;
 	std::unordered_map<std::string, Type> types_; // キーは「パッケージ名.型名」
 	std::unordered_map<std::string, ExternalType> externalTypes_; // キーは types_ と同じ
-	std::vector<Node*> unresolved_; // 構造体または列挙を表す Type のノード
+	std::vector<Node*> unresolved_; // 構造体・列挙・クラスを表す Type のノード
 	std::vector<const Node*> structures_;
+	std::vector<const Node*> classes_;
+	std::set<const Node*> ownerTypes_; // 所有者を表す箇所の、Type のノード
+	bool allowsOwner_ = false; // クラスを含むバージョンかどうか
 };
 
 } // namespace

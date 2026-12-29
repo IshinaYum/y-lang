@@ -73,6 +73,42 @@ bool isTypeDeclaration(const LexToken& token)
 	return isAny(token, { "class", "struct", "interface", "enum", "abstract", "override", "readonly", "static" });
 }
 
+/// <summary>クラスのメンバーの、アクセス修飾子の後に付ける修飾子かどうかを返す。</summary>
+bool isMemberModifier(const LexToken& token)
+{
+	return isAny(token, { "static", "readonly", "override", "abstract" });
+}
+
+/// <summary>クラスのメンバーの始まりかどうかを返す。</summary>
+bool isMemberStart(const LexToken& token)
+{
+	return isAccessModifier(token) || isMemberModifier(token) || isAny(token, { "prop", "method", "func" });
+}
+
+/// <summary>アクセス修飾子のトークンが表す値を返す。</summary>
+Access accessOf(const LexToken& token)
+{
+	struct Entry {
+		std::string_view text;
+		Access access;
+	};
+	constexpr Entry entries[] = {
+		{ "public", Access::Public },
+		{ "internal", Access::Internal },
+		{ "publicted", Access::Publicted },
+		{ "protected", Access::Protected },
+		{ "intected", Access::Intected },
+		{ "instance", Access::Instance },
+		{ "inside", Access::Inside },
+		{ "private", Access::Private },
+		{ "owner", Access::Owner },
+	};
+	for (const Entry& entry : entries) {
+		if (token.is(entry.text)) return entry.access;
+	}
+	return Access::None;
+}
+
 /// <summary>構造体のフィールドに付けられない修飾子かどうかを返す。</summary>
 bool isFieldModifier(const LexToken& token)
 {
@@ -413,6 +449,7 @@ private:
 		const LexToken& keyword = isAccessModifier(current()) ? next() : current();
 		if (keyword.is("struct")) return parseStruct();
 		if (keyword.is("enum")) return parseEnum();
+		if (keyword.is("class")) return parseClass();
 		if (isTypeDeclaration(keyword)) return parseUnsupportedType();
 		if (!isAccessModifier(current()) && !current().is("func")) {
 			failUnexpected();
@@ -466,7 +503,7 @@ private:
 		return node;
 	}
 
-	/// <summary>関数・構造体・列挙のアクセス修飾子を読む。無い場合と使えない場合は報告し、None を返す。</summary>
+	/// <summary>関数・構造体・列挙・クラスのアクセス修飾子を読む。無い場合と使えない場合は報告し、None を返す。</summary>
 	/// <param name="target">メッセージに書く、宣言の種類。</param>
 	Access parseAccess(const std::string& target)
 	{
@@ -476,7 +513,7 @@ private:
 			return Access::None;
 		}
 		const LexToken& modifier = take();
-		if (!isMemberOnlyAccess(modifier)) return modifier.is("public") ? Access::Public : Access::Internal;
+		if (!isMemberOnlyAccess(modifier)) return accessOf(modifier);
 		report(ErrorCode::InvalidAccessModifier, begin, "アクセス修飾子 '" + std::string(modifier.text) + "' は" + target + "に使えません");
 		return Access::None;
 	}
@@ -591,20 +628,236 @@ private:
 		}
 	}
 
+	/// <summary>クラスの宣言を読む。</summary>
+	Node* parseClass()
+	{
+		const SourcePosition begin = current().begin;
+		const Access access = parseAccess("クラス");
+		expect("class");
+		const LexToken& name = parseDeclaredName(TokenKind::Class);
+		Node* node = setName(ast_.create(NodeKind::Class, begin, name.text, { nullptr }), name);
+		node->access = access;
+		if (current().is(":")) {
+			report(ErrorCode::UnexpectedToken, current().begin, "クラスの継承とインタフェースの実装には、まだ対応していません");
+			node->children[0] = ast_.create(NodeKind::BaseList, take().begin);
+			do {
+				node->children[0]->children.push_back(parseType());
+			} while (accept(","));
+		}
+		expect("{");
+		while (!atEnd() && !current().is("}") && !isNextDeclaration()) {
+			const size_t start = index_;
+			try {
+				node->children.push_back(parseClassMember(node->text));
+			} catch (const SyntaxError&) {
+				skipToMember(start);
+			}
+		}
+		if (!accept("}")) {
+			report(ErrorCode::MissingToken, previousEnd(), "'}' がありません");
+		}
+		return node;
+	}
+
+	/// <summary>クラスのメンバーではなく、ファイルの直下に書く宣言が続いているかどうかを返す。</summary>
+	bool isNextDeclaration() const
+	{
+		size_t modifiers = 0;
+		while (isAccessModifier(ahead(modifiers)) || isMemberModifier(ahead(modifiers))) ++modifiers;
+		return isAny(ahead(modifiers), { "class", "struct", "interface", "enum", "import", "package", "using" });
+	}
+
+	/// <summary>誤りのあったクラスのメンバーを、次のメンバーの始まりまで読み飛ばす。</summary>
+	void skipToMember(size_t start)
+	{
+		if (index_ == start) take();
+		int depth = 0;
+		while (!atEnd() && !isMemberStart(current()) && !isDeclarationStart(current())) {
+			if (current().is("}") && depth == 0) return;
+			const LexToken& token = take();
+			if (token.is("{")) ++depth;
+			if (token.is("}")) --depth;
+			if (depth == 0 && (token.is("}") || token.is(";"))) return;
+		}
+	}
+
+	/// <summary>クラスのメンバーを 1 つ読む。</summary>
+	Node* parseClassMember(const std::string& className)
+	{
+		const SourcePosition begin = current().begin;
+		Access access = Access::None;
+		if (isAccessModifier(current())) {
+			access = accessOf(take());
+		} else {
+			report(ErrorCode::MissingMemberAccess, begin, "クラスのメンバーにはアクセス修飾子が必要です");
+		}
+		const LexToken& modifier = current();
+		uint32_t flags = NodeFlagNone;
+		while (isMemberModifier(current())) {
+			if (isAny(current(), { "override", "abstract" })) reportUnsupported();
+			const uint32_t flag = current().is("static") ? NodeFlagStatic : current().is("readonly") ? NodeFlagReadonly : NodeFlagOverride;
+			if ((flags & flag) != 0) failUnexpected();
+			flags |= flag;
+			take();
+		}
+
+		Node* node = nullptr;
+		if (current().is("prop")) {
+			node = parseProperty(access, flags);
+		} else if (isAny(current(), { "method", "func" })) {
+			if ((flags & (NodeFlagStatic | NodeFlagReadonly)) != 0) {
+				report(ErrorCode::MethodModifier, modifier.begin, "'" + std::string(current().text) + "' に '" + std::string(modifier.text) + "' は付けられません");
+			}
+			node = parseFunctionRest(current().is("method") ? NodeKind::Method : NodeKind::ClassFunction, begin);
+		} else if (flags == NodeFlagNone && (current().is("~") || (current().kind == LexKind::Identifier && next().is("(")))) {
+			node = parseConstructorOrDestructor(className);
+		} else {
+			failUnexpected();
+		}
+		node->position = begin;
+		node->access = access;
+		return node;
+	}
+
+	/// <summary>コンストラクタまたはデストラクタを、名前または ~ から読む。</summary>
+	Node* parseConstructorOrDestructor(const std::string& className)
+	{
+		const bool isDestructor = accept("~");
+		const LexToken& name = parseDeclaredName(TokenKind::Method);
+		// text はクラス名にして、書かれた名前が違う場合だけ detail に残す。違うことは意味解析で報告する
+		Node* node = setName(ast_.create(isDestructor ? NodeKind::Destructor : NodeKind::Constructor, name.begin, className), name);
+		if (name.text != className) node->detail = name.text;
+		if (isDestructor) {
+			expect("(");
+			expect(")");
+			node->children = { parseBlock() };
+			return node;
+		}
+		Node* parameters = parseParameterList(false);
+		Node* base = nullptr;
+		if (current().is(":")) {
+			report(ErrorCode::UnexpectedToken, current().begin, "基底クラスのコンストラクタの呼び出しには、まだ対応していません");
+			take();
+			const LexToken& keyword = parseName();
+			base = ast_.create(NodeKind::BaseInitializer, keyword.begin);
+			expect("(");
+			parseArguments(*base);
+		}
+		node->children = { parameters, base, parseBlock() };
+		return node;
+	}
+
+	/// <summary>プロパティの宣言を、prop から読む。</summary>
+	/// <param name="access">アクセス修飾子。</param>
+	/// <param name="flags">NodeFlagStatic と NodeFlagReadonly の組み合わせ。</param>
+	Node* parseProperty(Access access, uint32_t flags)
+	{
+		take();
+		const LexToken& mark = current();
+		const bool isOwner = accept("$");
+		const bool isStatic = (flags & NodeFlagStatic) != 0;
+		const bool isReadonly = (flags & NodeFlagReadonly) != 0;
+		const LexToken& name = parseDeclaredName(TokenKind::Property,
+			(isStatic ? TokenModifierStatic : TokenModifierNone) | (isReadonly ? TokenModifierReadonly : TokenModifierNone));
+		expect(":");
+		Node* type = parseType();
+		if (current().is("[")) failUnsupported();
+		Node* node = setName(ast_.create(NodeKind::Property, name.begin, name.text, { type, nullptr, nullptr, nullptr }), name);
+		node->flags = flags | (isOwner ? NodeFlagOwner : NodeFlagNone);
+
+		if (current().is("{")) {
+			if (isOwner) report(ErrorCode::AccessorOwner, mark.begin, "アクセサ付きプロパティの名前に '$' は付けられません");
+			if (isStatic && isReadonly) {
+				report(ErrorCode::UnexpectedToken, current().begin, "static と readonly を両方付けたプロパティに、get と set は書けません");
+			}
+			node->flags |= NodeFlagAccessor;
+			parseAccessors(*node, access);
+			return node;
+		}
+		if (isOwner && isReadonly) {
+			report(ErrorCode::UnexpectedToken, mark.begin, "readonly を付けたプロパティの名前に '$' は付けられません");
+		}
+		if (accept("=")) {
+			// 関数の本体ではないので、値の中の if に return を書かせない
+			isInInitializer_ = true;
+			try {
+				node->children[1] = parseExpression();
+			} catch (const SyntaxError&) {
+				isInInitializer_ = false;
+				throw;
+			}
+			isInInitializer_ = false;
+		} else if (isStatic) {
+			report(ErrorCode::MissingInitializer, previousEnd(), "静的プロパティの宣言には初期値が必要です");
+		}
+		expectSemicolon();
+		return node;
+	}
+
+	/// <summary>プロパティの get と set を、{ から読む。</summary>
+	void parseAccessors(Node& property, Access access)
+	{
+		expect("{");
+		SourcePosition setPosition = current().begin;
+		while (!atEnd() && !current().is("}")) {
+			const LexToken* const modifier = isAccessModifier(current()) ? &take() : nullptr;
+			const LexToken& name = current();
+			const bool isGet = name.kind == LexKind::Identifier && name.text == "get";
+			const bool isSet = name.kind == LexKind::Identifier && name.text == "set";
+			if ((!isGet && !isSet) || property.children[isGet ? 2 : 3]) failUnexpected();
+			if (isSet && property.has(NodeFlagReadonly)) {
+				report(ErrorCode::UnexpectedToken, name.begin, "readonly を付けたプロパティに set は書けません");
+			}
+			if (isGet && modifier) {
+				report(ErrorCode::InvalidAccessModifier, modifier->begin, "get にアクセス修飾子は付けられません");
+			}
+			take();
+			classify(name, TokenKind::Keyword, TokenModifierNone);
+			if (isGet) {
+				property.children[2] = parseBlock();
+				continue;
+			}
+			setPosition = name.begin;
+			// 引数 value は、プロパティと同じ型を持つ
+			Node* parameter = ast_.create(NodeKind::Parameter, name.begin, "value", { property.children[0] });
+			Node* setter = ast_.create(NodeKind::Setter, modifier ? modifier->begin : name.begin, {}, { parameter, parseBlock() });
+			setter->access = modifier ? accessOf(*modifier) : access;
+			setter->flags = property.flags & NodeFlagStatic;
+			property.children[3] = setter;
+		}
+		if (!property.children[2]) {
+			if (property.children[3]) {
+				report(ErrorCode::SetterWithoutGetter, setPosition, "プロパティ '" + property.text + "' に get がありません");
+			} else {
+				report(ErrorCode::MissingToken, current().begin, "プロパティ '" + property.text + "' に get がありません");
+			}
+		}
+		expect("}");
+	}
+
 	/// <summary>関数または外部関数の宣言を読む。</summary>
 	Node* parseFunction(NodeKind kind)
 	{
 		const SourcePosition begin = current().begin;
 		const Access access = parseAccess("関数");
-		expect("func");
-
-		const LexToken& name = parseDeclaredName(TokenKind::Function);
-		Node* node = setName(ast_.create(kind, begin, name.text), name);
+		if (!current().is("func")) expect("func");
+		Node* node = parseFunctionRest(kind, begin);
 		node->access = access;
-		node->children.push_back(parseParameterList());
+		return node;
+	}
+
+	/// <summary>関数・メソッドの宣言を、func または method から読む。</summary>
+	Node* parseFunctionRest(NodeKind kind, const SourcePosition& begin)
+	{
+		take();
+		const bool isOwner = accept("$");
+		const LexToken& name = parseDeclaredName(kind == NodeKind::Method ? TokenKind::Method : TokenKind::Function);
+		Node* node = setName(ast_.create(kind, begin, name.text), name);
+		if (isOwner) node->flags |= NodeFlagOwner;
+		node->children.push_back(parseParameterList(kind == NodeKind::ExternFunction));
 		node->children.push_back(accept(":") ? parseType() : nullptr);
 
-		if (kind == NodeKind::Function) {
+		if (kind != NodeKind::ExternFunction) {
 			node->children.push_back(parseBlock());
 			return node;
 		}
@@ -619,14 +872,19 @@ private:
 	}
 
 	/// <summary>引数の宣言の一覧を読む。</summary>
-	Node* parseParameterList()
+	/// <param name="isExtern">外部関数の引数かどうか。</param>
+	Node* parseParameterList(bool isExtern)
 	{
 		Node* list = ast_.create(NodeKind::ParameterList, current().begin);
 		expect("(");
 		if (accept(")")) return list;
 		do {
+			const LexToken& mark = current();
+			const bool isOwner = accept("$");
+			if (isOwner && isExtern) report(ErrorCode::ExternOwnerParameter, mark.begin, "外部関数の引数名に '$' は付けられません");
 			const LexToken& name = parseDeclaredName(TokenKind::Parameter);
 			Node* parameter = setName(ast_.create(NodeKind::Parameter, name.begin, name.text), name);
+			if (isOwner) parameter->flags |= NodeFlagOwner;
 			expect(":");
 			if (accept("const")) {
 				parameter->isConst = true;
@@ -719,6 +977,7 @@ private:
 			return node;
 		}
 		if (token.is("return")) {
+			if (isInInitializer_) failUnexpected();
 			take();
 			Node* value = current().is(";") || current().is("}") ? nullptr : parseExpression();
 			Node* node = ast_.create(NodeKind::Return, token.begin, {}, { value });
@@ -740,6 +999,7 @@ private:
 	{
 		const LexToken& keyword = take();
 		const bool isConst = keyword.is("const");
+		const bool isOwner = accept("$");
 		const LexToken& name = parseDeclaredName(TokenKind::Variable, isConst ? TokenModifierReadonly : TokenModifierNone);
 		Node* type = accept(":") ? parseType() : nullptr;
 		Node* initializer = nullptr;
@@ -756,6 +1016,7 @@ private:
 		}
 		Node* node = setName(ast_.create(NodeKind::Variable, keyword.begin, name.text, { type, initializer }), name);
 		node->isConst = isConst;
+		if (isOwner) node->flags |= NodeFlagOwner;
 		return node;
 	}
 
@@ -883,8 +1144,13 @@ private:
 			return parsePostfix();
 		}
 		const DepthGuard guard(depth_);
-		if (current().is("$")) reportUnsupported();
 		const LexToken& op = take();
+		if (op.is("$")) {
+			if (current().kind != LexKind::Identifier) {
+				fail(ErrorCode::MissingIdentifier, current().begin, "'$' の後には、変数または関数の名前が必要です");
+			}
+			return ast_.create(NodeKind::Move, op.begin, {}, { parsePostfix() });
+		}
 		Node* operand = parsePrefix();
 		return ast_.create(NodeKind::Prefix, op.begin, op.text, { operand });
 	}
@@ -904,8 +1170,17 @@ private:
 				expectAfterExpression("]");
 				node = setName(ast_.create(NodeKind::Index, node->position, {}, { node, index }), op);
 			} else if (accept(".")) {
+				const LexToken& mark = current();
+				const bool isMove = accept("$");
 				const LexToken& name = parseName();
 				node = setName(ast_.create(NodeKind::Member, node->position, name.text, { node }), name);
+				if (!isMove) continue;
+				if (accept("(")) {
+					node = ast_.create(NodeKind::Call, node->position, {}, { node });
+					parseArguments(*node);
+				}
+				node = ast_.create(NodeKind::Move, node->position, {}, { node });
+				node->namePosition = mark.begin;
 			} else if (accept("++") || accept("--")) {
 				node = setName(ast_.create(NodeKind::Postfix, node->position, op.text, { node }), op);
 			} else {
@@ -914,7 +1189,7 @@ private:
 		}
 	}
 
-	/// <summary>関数呼び出しの引数を、'(' の次から読む。</summary>
+	/// <summary>関数呼び出しなどの引数を、'(' の次から読み、call の子ノードに加える。</summary>
 	void parseArguments(Node& call)
 	{
 		if (accept(")")) return;
@@ -1051,7 +1326,18 @@ private:
 			expect(")");
 			return ast_.create(NodeKind::AddressOf, token.begin, {}, { target });
 		}
-		if (isAny(token, { "new", "this", "null" })) failUnsupported();
+		if (token.is("this")) {
+			take();
+			return ast_.create(NodeKind::This, token.begin);
+		}
+		if (token.is("new")) {
+			take();
+			Node* node = ast_.create(NodeKind::New, token.begin);
+			expect("(");
+			parseArguments(*node);
+			return node;
+		}
+		if (token.is("null")) failUnsupported();
 		failMissingExpression();
 	}
 
@@ -1092,6 +1378,7 @@ private:
 	Ast ast_;
 	size_t index_ = 0;
 	int depth_ = 0;
+	bool isInInitializer_ = false; // プロパティの初期値を読んでいる
 	bool hasReported_ = false;
 	uint32_t lastErrorOffset_ = 0;
 };

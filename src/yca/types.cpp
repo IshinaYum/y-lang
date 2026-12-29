@@ -161,6 +161,24 @@ bool isEnum(const Node& declaration)
 	return declaration.kind == NodeKind::Enum || declaration.kind == NodeKind::ReferenceEnum;
 }
 
+bool isClass(const Node& declaration)
+{
+	return declaration.kind == NodeKind::Class || declaration.kind == NodeKind::ReferenceClass;
+}
+
+bool isVisibleOutside(Access access)
+{
+	return access == Access::Public || access == Access::Publicted || access == Access::Protected || access == Access::Instance;
+}
+
+Type declaredType(const Node& declaration)
+{
+	if (isStruct(declaration)) return { ValueType::Struct, declaration };
+	if (isEnum(declaration)) return { ValueType::Enum, declaration };
+	if (isClass(declaration)) return { ValueType::Class, declaration };
+	return {};
+}
+
 const Node* baseOf(const Node& structure)
 {
 	const Node* const base = structure.children[0];

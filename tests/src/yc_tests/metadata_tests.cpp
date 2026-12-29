@@ -76,6 +76,30 @@ private:
 	std::string_view data_;
 };
 
+/// <summary>引数の列を読み、文字列にする。所有者には「$」を付ける。</summary>
+std::string describeParameters(Reader& payload, uint16_t count)
+{
+	std::string result = "(";
+	for (uint16_t i = 0; i < count; ++i) {
+		if (i != 0) result += ",";
+		const std::string name = payload.text();
+		const int flags = payload.integer<uint8_t>();
+		Assert::IsTrue(flags <= 3);
+		result += (flags & 2 ? "$" : "") + name + (flags & 1 ? ":const " : ":") + payload.text();
+	}
+	return result + ")";
+}
+
+/// <summary>関数の戻り値と引数を読み、文字列にする。所有権付きの戻り値の型には「$」を付ける。</summary>
+std::string describeSignature(Reader& payload)
+{
+	const int returnKind = payload.integer<uint8_t>();
+	Assert::IsTrue(returnKind <= 2);
+	const uint16_t parameterCount = payload.integer<uint16_t>();
+	const std::string returnType = returnKind ? (returnKind == 2 ? ":$" : ":") + payload.text() : "";
+	return describeParameters(payload, parameterCount) + returnType;
+}
+
 /// <summary>メタデータを meta-data.md の「4」に従って読み、1 レコードを 1 行にした文字列にする。</summary>
 /// <param name="metadata">メタデータの内容。</param>
 /// <param name="majorVersion">期待するメジャーバージョン。</param>
@@ -123,24 +147,41 @@ std::string describe(const std::string& metadata, int majorVersion = 1)
 			result += "external " + payload.text();
 			result += " " + payload.text();
 			result += " " + payload.text() + "\n";
+		} else if (kind == 6) {
+			result += "class " + std::to_string(payload.integer<uint32_t>());
+			const std::string name = payload.text();
+			result += " " + std::to_string(payload.integer<uint8_t>()) + " " + name;
+			Assert::AreEqual(0, static_cast<int>(payload.integer<uint8_t>())); // 継承元
+			result += " size=" + std::to_string(payload.integer<uint32_t>()) + "\n";
+			Assert::AreEqual(0u, payload.integer<uint32_t>()); // インタフェース
+			const uint32_t propertyCount = payload.integer<uint32_t>();
+			for (uint32_t j = 0; j < propertyCount; ++j) {
+				result += "  prop " + payload.text();
+				result += " " + std::to_string(payload.integer<uint8_t>());
+				result += " " + payload.text();
+				result += " flags=" + std::to_string(payload.integer<uint8_t>());
+				result += " set=" + std::to_string(payload.integer<uint8_t>());
+				result += " at=" + std::to_string(payload.integer<uint32_t>()) + "\n";
+			}
+			const uint32_t constructorCount = payload.integer<uint32_t>();
+			for (uint32_t j = 0; j < constructorCount; ++j) {
+				result += "  new " + std::to_string(payload.integer<uint8_t>());
+				const uint16_t parameterCount = payload.integer<uint16_t>();
+				result += " " + describeParameters(payload, parameterCount) + "\n";
+			}
+			const uint32_t methodCount = payload.integer<uint32_t>();
+			for (uint32_t j = 0; j < methodCount; ++j) {
+				const std::string method = payload.text();
+				const int visibility = payload.integer<uint8_t>();
+				result += payload.integer<uint8_t>() ? "  func " : "  method ";
+				result += std::to_string(visibility) + " " + method + describeSignature(payload) + "\n";
+			}
 		} else {
 			Assert::AreEqual(2, static_cast<int>(kind));
 			const uint32_t package = payload.integer<uint32_t>();
 			const std::string name = payload.text();
 			const int visibility = payload.integer<uint8_t>();
-			const int hasReturnType = payload.integer<uint8_t>();
-			Assert::IsTrue(hasReturnType == 0 || hasReturnType == 1);
-			const uint16_t parameterCount = payload.integer<uint16_t>();
-			const std::string returnType = hasReturnType ? ":" + payload.text() : "";
-			result += std::to_string(package) + " " + std::to_string(visibility) + " " + name + "(";
-			for (uint16_t j = 0; j < parameterCount; ++j) {
-				if (j != 0) result += ",";
-				result += payload.text();
-				const int isConst = payload.integer<uint8_t>();
-				Assert::IsTrue(isConst == 0 || isConst == 1);
-				result += (isConst ? ":const " : ":") + payload.text();
-			}
-			result += ")" + returnType + "\n";
+			result += std::to_string(package) + " " + std::to_string(visibility) + " " + name + describeSignature(payload) + "\n";
 		}
 		Assert::IsTrue(payload.atEnd(), L"レコードに余分なデータがある");
 	}
@@ -226,6 +267,57 @@ public:
 		directory.write(L"c.y", "package c; using x.y; public func g(s: S) { }");
 		compile(L"--target=dll -r lib.dll c.y", directory);
 		Assert::AreEqual(std::string("package c\nexternal lib.dll x.y S\n0 1 g(s:x.y.S)\n"), describe(readMetadata(directory.path() / L"c.dll"), 2));
+	}
+
+	/// <summary>クラスのすべてのメンバーと、オブジェクトの配置を記録すること。</summary>
+	TEST_METHOD(Classes)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"a.y", "package p;\n"
+			"public class C {\n"
+			"	public prop a: int8 = 1i8;\n"
+			"	publicted readonly prop b: int64;\n"
+			"	internal prop $item: Item = new();\n"
+			"	protected static prop s: int16 = 2i16;\n"
+			"	intected static readonly prop t: int32 = 2;\n"
+			"	public prop acc: string { get { \"\" } private set { } }\n"
+			"	instance static prop only: S { get { { x = 1 } } }\n"
+			"	inside prop st: S = { x = 1 };\n"
+			"	owner prop last: bool = true;\n"
+			"	public C(value: const int64, $item: Item) { b = value; this.item = $item; }\n"
+			"	private C() { b = 0; }\n"
+			"	public ~C() { }\n"
+			"	public method $m(): Item { new() }\n"
+			"	private func f($a: const Item, b: Item): Item { b }\n"
+			"}\n"
+			"public class Item { }\n"
+			"public struct S { x: int32; y: int8; }\n"
+			"public func g(c: C) { }\n");
+		compile(L"--target=dll a.y", directory);
+		Assert::AreEqual(std::string("package p\n"
+			"struct 0 1 S x:int32 y:int8\n"
+			"class 0 1 C size=48\n"
+			"  prop a 1 int8 flags=0 set=1 at=8\n"
+			"  prop b 2 int64 flags=4 set=2 at=16\n"
+			"  prop item 3 p.Item flags=1 set=3 at=24\n"
+			"  prop s 4 int16 flags=2 set=4 at=0\n"
+			"  prop t 5 int32 flags=6 set=5 at=0\n"
+			"  prop acc 1 string16 flags=24 set=8 at=0\n"
+			"  prop only 6 p.S flags=10 set=6 at=0\n"
+			"  prop st 7 p.S flags=0 set=7 at=32\n"
+			"  prop last 9 bool flags=0 set=9 at=40\n"
+			"  new 1 (value:const int64,$item:p.Item)\n"
+			"  new 8 ()\n"
+			"  method 1 m():$p.Item\n"
+			"  func 8 f($a:const p.Item,b:p.Item):p.Item\n"
+			"class 0 1 Item size=8\n"
+			"  new 1 ()\n"
+			"0 1 g(c:p.C)\n"), describe(readMetadata(directory.path() / L"a.dll"), 3));
+
+		// 自分ではクラスを宣言せず、別の DLL のクラスを使うだけの場合
+		directory.write(L"c.y", "package c; using p; public func $h($i: Item): Item { $i }");
+		compile(L"--target=dll -r a.dll c.y", directory);
+		Assert::AreEqual(std::string("package c\nexternal a.dll p Item\n0 1 h($i:p.Item):$p.Item\n"), describe(readMetadata(directory.path() / L"c.dll"), 3));
 	}
 
 	/// <summary>エイリアスは、オプションを適用した後の実際の型で記録すること。</summary>

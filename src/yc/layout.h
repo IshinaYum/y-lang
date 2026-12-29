@@ -1,4 +1,4 @@
-﻿// layout.h : 構造体のメモリ上の配置
+﻿// layout.h : 構造体とオブジェクトのメモリ上の配置
 #pragma once
 #include <cstdint>
 #include <unordered_map>
@@ -30,11 +30,19 @@ public:
 	/// <summary>Struct または ReferenceStruct の配置を返す。</summary>
 	const TypeLayout& ofStructure(const yca::INode& structure);
 
+	/// <summary>Class または ReferenceClass の、オブジェクトの配置を返す。大きすぎる場合は FatalError を投げる。</summary>
+	TypeLayout ofObject(const yca::INode& declaration);
+
+	/// <summary>値を保持するインスタンスのプロパティの、オブジェクトの先頭からの位置を返す。</summary>
+	/// <param name="declaration">プロパティを宣言したクラス。</param>
+	/// <param name="property">Property または ReferenceProperty のノード。</param>
+	uint64_t propertyOffset(const yca::INode& declaration, const yca::INode& property);
+
 private:
 	/// <summary>使っている構造体の配置が決まっている状態で、構造体 1 つの配置を計算する。</summary>
 	TypeLayout calculate(const yca::INode& structure);
 
-	std::unordered_map<const yca::INode*, TypeLayout> structures_;
+	std::unordered_map<const yca::INode*, TypeLayout> structures_; // 構造体と、ソースで定義しているクラスのオブジェクト
 	std::unordered_map<const yca::INode*, uint64_t> offsets_;
 };
 

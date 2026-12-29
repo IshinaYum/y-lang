@@ -237,9 +237,9 @@ void build(const CommandLine& commandLine, const std::vector<std::wstring>& sour
 	LinkRequest request;
 	request.inputs.assign(cache.used().begin(), cache.used().end());
 	size_t importCount = 0;
-	for (const auto& [library, functions] : program.imports()) {
+	for (const auto& [library, names] : program.imports()) {
 		const std::wstring path = cache.pathOf(L"import" + std::to_wstring(++importCount) + L".lib");
-		writeImportLibrary(library, functions, toUtf8(path));
+		writeImportLibrary(library, names, toUtf8(path));
 		request.inputs.push_back(path);
 	}
 	request.inputs.push_back(cache.pathOf(L"metadata.res"));

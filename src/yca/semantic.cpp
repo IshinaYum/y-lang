@@ -24,7 +24,7 @@ constexpr int maxDepth = 512;
 
 constexpr std::string_view entrypointName = "entrypoint";
 
-/// <summary>関数・構造体・列挙の定義。外部関数と、参照する DLL の定義を含む。</summary>
+/// <summary>関数・構造体・列挙・クラスの定義。外部関数、クラスのメソッド・関数・コンストラクタと、参照する DLL の定義を含む。</summary>
 struct Definition {
 	/// <summary>構文木のノード。</summary>
 	Node* node = nullptr;
@@ -36,6 +36,14 @@ struct Definition {
 	Type returnType;
 	/// <summary>使うために必要なのに、参照していない DLL のファイル名。無い場合は空。</summary>
 	std::string_view missingLibrary;
+};
+
+/// <summary>クラスのメンバー。</summary>
+struct ClassInfo {
+	/// <summary>プロパティ・メソッド・関数。同じ名前がある場合は、最初の宣言だけを入れる。</summary>
+	std::unordered_map<std::string_view, const Node*> members;
+	/// <summary>コンストラクタ。省略している場合は空。</summary>
+	std::vector<const Definition*> constructors;
 };
 
 /// <summary>パッケージの中の定義。同じ名前がある場合は、最初の宣言だけを入れる。</summary>
@@ -69,6 +77,8 @@ struct Local {
 	bool isConst = false;
 	/// <summary>引数かどうか。</summary>
 	bool isParameter = false;
+	/// <summary>宣言した有効範囲の番号。関数の引数の場合は 0。</summary>
+	size_t scope = 0;
 };
 
 /// <summary>変数の有効範囲。</summary>
@@ -83,10 +93,80 @@ struct Scope {
 struct Resolved {
 	/// <summary>変数または引数。</summary>
 	const Local* local = nullptr;
-	/// <summary>関数・構造体・列挙。</summary>
+	/// <summary>関数・構造体・列挙・クラスと、クラスのメソッド・関数。</summary>
 	const Definition* definition = nullptr;
-	/// <summary>フィールドまたは列挙のメンバーの型。それ以外は None。</summary>
+	/// <summary>フィールド・プロパティ・列挙のメンバーの型。それ以外は None。</summary>
 	Type memberType;
+};
+
+/// <summary>調べている本体の種類。使える名前が変わる。</summary>
+enum class BodyKind {
+	Function,          // クラスの外の関数
+	ClassFunction,     // クラスの関数
+	Method,            // メソッドと、インスタンスのプロパティのアクセサ
+	Constructor,
+	Destructor,
+	StaticAccessor,    // 静的プロパティのアクセサ
+	Initializer,       // プロパティの初期値
+	StaticInitializer, // 静的プロパティの初期値
+};
+
+/// <summary>今は使えない変数またはプロパティの情報。</summary>
+struct Unusable {
+	/// <summary>所有権を移した位置。初期化していないプロパティの場合は使わない。</summary>
+	SourcePosition position;
+	/// <summary>変数を宣言した有効範囲の番号。プロパティの場合は 0。</summary>
+	size_t scope = 0;
+};
+
+/// <summary>プログラムのある位置で、使えない変数とプロパティ。</summary>
+/// <remarks>所有権を移した変数・プロパティと、コンストラクタで初期化していないプロパティを、同じ方法で扱う。</remarks>
+struct FlowState {
+	/// <summary>この位置に到達することがあるかどうか。</summary>
+	bool isReachable = true;
+	/// <summary>使えないものの宣言と、その情報。</summary>
+	std::map<const Node*, Unusable> items;
+};
+
+/// <summary>2 つの経路が合わさった後の状態を返す。どちらかで使えないものは、使えない。</summary>
+FlowState join(FlowState left, FlowState right)
+{
+	if (!left.isReachable) return right;
+	if (right.isReachable) left.items.merge(right.items);
+	return left;
+}
+
+/// <summary>調べている途中の繰り返し。</summary>
+struct Loop {
+	/// <summary>この繰り返しを終了する break があるかどうか。</summary>
+	bool hasBreak = false;
+	/// <summary>繰り返しの本体の、有効範囲の番号。</summary>
+	size_t scope = 0;
+	/// <summary>break で抜けた後の状態。</summary>
+	FlowState breakState{ false, {} };
+	/// <summary>continue で進んだ後の状態。</summary>
+	FlowState continueState{ false, {} };
+};
+
+/// <summary>オブジェクトを受け取る側。</summary>
+enum class Receiver {
+	OwnerVariable,    // 所有権を持つ変数・プロパティ
+	OwnerArgument,    // 所有権を要求する引数
+	OwnerReturn,      // 所有権付きの戻り値
+	BorrowerVariable, // 所有権を持たない変数
+	BorrowerReturn,   // 所有権を渡さない戻り値
+	Use,              // 所有権を持たない引数や、メンバーの参照など、式の中だけで使うもの
+	None,             // 受け取らない
+};
+
+/// <summary>代入や ++・-- の対象。</summary>
+struct Target {
+	/// <summary>型。誤りがある場合は Unknown。</summary>
+	Type type = ValueType::Unknown;
+	/// <summary>対象の全体を表す、変数またはプロパティの宣言。構造体のフィールドの場合は nullptr。</summary>
+	const Node* declaration = nullptr;
+	/// <summary>対象の式の先頭にある、変数または自分のプロパティの宣言。無い場合は nullptr。</summary>
+	const Node* root = nullptr;
 };
 
 /// <summary>文やブロックがどのように終わるか。</summary>
@@ -121,10 +201,47 @@ bool isIf(const Node& node)
 	return node.kind == NodeKind::IfStatement || node.kind == NodeKind::IfExpression;
 }
 
-/// <summary>関数の定義かどうかを返す。</summary>
+/// <summary>関数・メソッドの定義かどうかを返す。</summary>
 bool isFunction(const Definition& definition)
 {
-	return !isStruct(*definition.node) && !isEnum(*definition.node);
+	return declaredType(*definition.node) == ValueType::None;
+}
+
+/// <summary>プロパティの宣言かどうかを返す。</summary>
+bool isProperty(const Node& node)
+{
+	return node.kind == NodeKind::Property || node.kind == NodeKind::ReferenceProperty;
+}
+
+/// <summary>クラスのメンバーが、インスタンスに属するかどうかを返す。</summary>
+bool isInstanceMember(const Node& member)
+{
+	return member.kind != NodeKind::ClassFunction && !member.has(NodeFlagStatic);
+}
+
+/// <summary>メンバーを参照できる範囲を、ビットの組み合わせで返す。</summary>
+/// <remarks>syntax.md の「7.1 参照できる範囲」の表の 1 行を、左の列を上位のビットにして表す。</remarks>
+uint32_t accessRange(Access access)
+{
+	switch (access) {
+	case Access::None: break;
+	case Access::Public: return 0b11111111;
+	case Access::Publicted: return 0b11111110;
+	case Access::Internal: return 0b11111000;
+	case Access::Protected: return 0b11110110;
+	case Access::Intected: return 0b11110000;
+	case Access::Instance: return 0b10100100;
+	case Access::Inside: return 0b10100000;
+	case Access::Private: return 0b11000000;
+	case Access::Owner: return 0b10000000;
+	}
+	return 0;
+}
+
+/// <summary>型の宣言の使用箇所に付ける、トークンの種類を返す。</summary>
+TokenKind typeTokenKind(const Node& declaration)
+{
+	return isStruct(declaration) ? TokenKind::Struct : isEnum(declaration) ? TokenKind::Enum : TokenKind::Class;
 }
 
 /// <summary>DLL の名前が同じかどうかを返す。ASCII の大文字と小文字は区別しない。</summary>
@@ -169,11 +286,18 @@ public:
 		resolveEnums();
 		resolveStructures();
 		for (Definition& definition : definitions_) {
-			if (definition.node->kind == NodeKind::Function || definition.node->kind == NodeKind::ExternFunction) resolveSignature(definition);
+			if (definition.node->kind == NodeKind::Class) resolveClass(definition);
+			if (definition.node->kind == NodeKind::Function || definition.node->kind == NodeKind::ExternFunction) {
+				resolveSignature(definition, definition.node->access == Access::Public);
+			}
 		}
 		checkEntrypoints();
-		for (Definition& function : definitions_) {
-			if (function.node->kind == NodeKind::Function) checkFunction(function);
+		for (const Definition& definition : definitions_) {
+			if (definition.node->kind == NodeKind::Function) {
+				checkFunction(definition, *definition.node->children[2], definition.node->children[0]->children, BodyKind::Function);
+			} else if (definition.node->kind == NodeKind::Class) {
+				checkClass(definition);
+			}
 		}
 	}
 
@@ -223,32 +347,70 @@ private:
 	/// <summary>参照する DLL の宣言を集める。</summary>
 	void collectReferences()
 	{
-		const std::unordered_map<const Node*, std::string_view> missingTypes = resolveExternalTypes();
+		missingTypes_ = resolveExternalTypes();
 		for (const Reference& reference : references_) {
 			for (const Node* package : reference.ast.root->children) {
 				auto& definitions = referencedPackages_[package->text];
 				for (Node* node : package->children) {
 					Definition& definition = definitions_.emplace_back();
 					definition.node = node;
-					if (const auto missing = missingTypes.find(node); missing != missingTypes.end()) definition.missingLibrary = missing->second;
-					if (isFunction(definition)) {
-						const auto addType = [&](const Node& type) {
-							const auto missing = missingTypes.find(type.type.declaration ? type.type.declaration : &type);
-							if (missing != missingTypes.end()) definition.missingLibrary = missing->second;
-						};
-						for (Node* parameter : node->children[0]->children) {
-							parameter->type = parameter->children[0]->type;
-							definition.parameters.push_back(parameter->type);
-							addType(*parameter->children[0]);
-						}
-						if (node->children[1]) {
-							definition.returnType = node->children[1]->type;
-							addType(*node->children[1]);
-						}
-					}
+					definition.missingLibrary = missingLibraryOf(*node);
+					if (isFunction(definition)) readSignature(definition);
+					if (isClass(*node)) collectReferencedMembers(*node);
 					const auto [existing, inserted] = definitions.emplace(node->text, ReferencedDefinition{ &definition, reference.ast.root->text });
 					if (!inserted) existing->second.isAmbiguous = true;
 				}
+			}
+		}
+	}
+
+	/// <summary>使うために必要なのに、参照していない DLL のファイル名を返す。無い場合は空。</summary>
+	/// <param name="node">参照する DLL の、型の宣言または型のノード。</param>
+	std::string_view missingLibraryOf(const Node& node) const
+	{
+		const auto missing = missingTypes_.find(node.type.declaration ? node.type.declaration : &node);
+		return missing == missingTypes_.end() ? std::string_view() : missing->second;
+	}
+
+	/// <summary>参照する DLL の関数・メソッド・コンストラクタの、引数と戻り値の型を設定する。</summary>
+	void readSignature(Definition& function)
+	{
+		Node& node = *function.node;
+		const auto addType = [&](const Node& type) {
+			if (const std::string_view missing = missingLibraryOf(type); !missing.empty()) function.missingLibrary = missing;
+		};
+		for (Node* parameter : node.children[0]->children) {
+			parameter->type = parameter->children[0]->type;
+			function.parameters.push_back(parameter->type);
+			addType(*parameter->children[0]);
+		}
+		if (node.kind != NodeKind::ReferenceConstructor && node.children[1]) {
+			function.returnType = node.children[1]->type;
+			addType(*node.children[1]);
+		}
+	}
+
+	/// <summary>参照する DLL のクラスのメンバーを集める。</summary>
+	void collectReferencedMembers(const Node& node)
+	{
+		ClassInfo& info = classes_[&node];
+		for (size_t i = 1; i < node.children.size(); ++i) {
+			Node& member = *node.children[i];
+			memberClasses_.emplace(&member, &node);
+			if (member.kind == NodeKind::ReferenceProperty) {
+				member.type = member.children[0]->type;
+				if (member.children[3]) member.children[3]->children[0]->type = member.type;
+				info.members.emplace(member.text, &member);
+				continue;
+			}
+			Definition& definition = memberDefinitions_.emplace_back();
+			definition.node = &member;
+			readSignature(definition);
+			if (member.kind == NodeKind::ReferenceConstructor) {
+				info.constructors.push_back(&definition);
+			} else {
+				info.members.emplace(member.text, &member);
+				methods_.emplace(&member, &definition);
 			}
 		}
 	}
@@ -262,6 +424,7 @@ private:
 		for (const Reference& reference : references_) {
 			for (const ExternalType& external : reference.externalTypes) {
 				external.node->type = findExternalType(external);
+				if (external.isOwner && external.node->type.kind != ValueType::Class) external.node->type = ValueType::Unknown;
 				if (external.node->type == ValueType::Unknown) missing.emplace(external.node, external.library);
 			}
 			for (const Node* package : reference.ast.root->children) {
@@ -280,6 +443,7 @@ private:
 				if (!child) continue;
 				const Node& type = child->kind == NodeKind::Field ? *child->children[0] : *child;
 				child->type = type.type;
+				if (type.type.kind == ValueType::Class) missing.emplace(structure, unknownLibrary);
 				const auto found = missing.find(type.type.declaration ? type.type.declaration : &type);
 				if (found != missing.end()) missing.emplace(structure, std::string_view(found->second));
 			}
@@ -296,8 +460,7 @@ private:
 				if (package->text != external.package) continue;
 				for (const Node* node : package->children) {
 					if (node->text != external.name) continue;
-					if (isStruct(*node)) return { ValueType::Struct, *node };
-					if (isEnum(*node)) return { ValueType::Enum, *node };
+					if (const Type type = declaredType(*node); type != ValueType::None) return type;
 				}
 			}
 		}
@@ -325,7 +488,7 @@ private:
 
 		Package& package = packages_[packageName];
 		for (Node* child : root.children) {
-			if (child->kind == NodeKind::Function || child->kind == NodeKind::Struct || child->kind == NodeKind::Enum) {
+			if (child->kind == NodeKind::Function || child->kind == NodeKind::Struct || child->kind == NodeKind::Enum || child->kind == NodeKind::Class) {
 				declare(packageName, package, *child);
 			} else if (child->kind == NodeKind::ImportDeclaration) {
 				for (Node* function : child->children) {
@@ -335,7 +498,7 @@ private:
 		}
 	}
 
-	/// <summary>関数・構造体・列挙を 1 つ登録する。</summary>
+	/// <summary>関数・構造体・列挙・クラスを 1 つ登録する。</summary>
 	void declare(std::string_view packageName, Package& package, Node& node)
 	{
 		Definition& definition = definitions_.emplace_back();
@@ -356,36 +519,169 @@ private:
 		}
 	}
 
-	/// <summary>関数の引数と戻り値の型を決める。</summary>
-	void resolveSignature(Definition& function)
+	/// <summary>関数・メソッド・コンストラクタの、引数と戻り値の型を決める。</summary>
+	/// <param name="function">対象の定義。</param>
+	/// <param name="isExposed">別のコンパイル単位から参照できるかどうか。</param>
+	void resolveSignature(Definition& function, bool isExposed)
 	{
 		sourceIndex_ = function.sourceIndex;
 		const Node& node = *function.node;
+		const bool isExtern = node.kind == NodeKind::ExternFunction;
+		const auto resolve = [&](Node& typeNode) {
+			const Type type = resolveType(typeNode);
+			checkExposure(isExposed, node, typeNode);
+			if (isExtern && type.kind == ValueType::Class) {
+				report(ErrorCode::ExternClassType, typeNode.position, "外部関数の引数と戻り値の型に、クラス " + quoted(type) + " は使えません");
+			}
+			return type;
+		};
 		for (Node* parameter : node.children[0]->children) {
-			parameter->type = resolveType(*parameter->children[0]);
+			parameter->type = resolve(*parameter->children[0]);
 			function.parameters.push_back(parameter->type);
-			checkExposure(node, *parameter->children[0]);
+			checkOwnerType(*parameter, parameter->type);
 		}
-		if (node.children[1]) {
-			function.returnType = resolveType(*node.children[1]);
-			checkExposure(node, *node.children[1]);
-		}
-		if (node.kind == NodeKind::ExternFunction && isString(function.returnType)) {
+		Node* const result = node.kind == NodeKind::Constructor ? nullptr : node.children[1];
+		if (result) function.returnType = resolve(*result);
+		checkOwnerType(node, function.returnType);
+		if (isExtern && isString(function.returnType)) {
 			// DLL が返す文字列には、y-lang の文字列が前に持つ長さが無い
-			report(ErrorCode::ExternReturnsString, node.children[1]->position,
+			report(ErrorCode::ExternReturnsString, result->position,
 				"外部関数の戻り値の型に " + quoted(function.returnType) + " は使えません。handle で受け取ってください");
 		}
 		checkParameterNames(node);
 	}
 
-	/// <summary>public な宣言が、internal な型を使っていないことを調べる。</summary>
-	/// <param name="declaration">関数または構造体。</param>
-	/// <param name="type">declaration が使う型のノード。</param>
-	void checkExposure(const Node& declaration, const Node& type)
+	/// <summary>名前に $ を付けた宣言の型が、クラスであることを調べる。</summary>
+	/// <param name="declaration">変数・引数・プロパティ・関数・メソッド。</param>
+	/// <param name="type">変数などの型。関数とメソッドの場合は、戻り値の型。</param>
+	void checkOwnerType(const Node& declaration, Type type)
 	{
-		if (declaration.access != Access::Public || !type.type.declaration || type.type.declaration->access != Access::Internal) return;
+		if (!declaration.has(NodeFlagOwner) || type == ValueType::Unknown || type.kind == ValueType::Class) return;
+		report(ErrorCode::OwnerOfNonClass, declaration.namePosition, type == ValueType::None
+			? "戻り値の無い '" + declaration.text + "' の名前に '$' は付けられません"
+			: "'" + declaration.text + "' の型 " + quoted(type) + " はクラスではないので、名前に '$' は付けられません");
+	}
+
+	/// <summary>別のコンパイル単位から参照できる宣言が、internal な型を使っていないことを調べる。</summary>
+	/// <param name="isExposed">別のコンパイル単位から参照できるかどうか。</param>
+	/// <param name="declaration">関数・型・クラスのメンバー。</param>
+	/// <param name="type">declaration が使う型のノード。</param>
+	void checkExposure(bool isExposed, const Node& declaration, const Node& type)
+	{
+		if (!isExposed || !type.type.declaration || type.type.declaration->access != Access::Internal) return;
 		report(ErrorCode::InternalTypeExposed, type.position,
-			"public な '" + declaration.text + "' の宣言に、internal な型 " + quoted(type.type) + " は使えません");
+			std::string(accessNameOf(declaration)) + " な '" + declaration.text + "' の宣言に、internal な型 " + quoted(type.type) + " は使えません");
+	}
+
+	/// <summary>別のコンパイル単位から参照できる宣言の、アクセス修飾子の名前を返す。</summary>
+	static std::string_view accessNameOf(const Node& declaration)
+	{
+		switch (declaration.access) {
+		case Access::Publicted: return "publicted";
+		case Access::Protected: return "protected";
+		case Access::Instance: return "instance";
+		default: return "public";
+		}
+	}
+
+	/// <summary>クラスのメンバーの、型と名前を調べる。</summary>
+	void resolveClass(const Definition& definition)
+	{
+		sourceIndex_ = definition.sourceIndex;
+		const Node& node = *definition.node;
+		ClassInfo& info = classes_[&node];
+		if (node.children[0]) {
+			for (Node* base : node.children[0]->children) resolveType(*base);
+		}
+		bool hasDestructor = false;
+		for (size_t i = 1; i < node.children.size(); ++i) {
+			Node& member = *node.children[i];
+			const bool isExposed = node.access == Access::Public && isVisibleOutside(member.access);
+			memberClasses_.emplace(&member, &node);
+			switch (member.kind) {
+			case NodeKind::Property:
+				addMember(info, member);
+				resolveProperty(member, isExposed);
+				break;
+			case NodeKind::Method:
+			case NodeKind::ClassFunction:
+				addMember(info, member);
+				methods_.emplace(&member, &addMemberDefinition(definition, member, isExposed));
+				break;
+			case NodeKind::Constructor:
+				checkConstructorName(member);
+				addConstructor(info, addMemberDefinition(definition, member, isExposed));
+				break;
+			case NodeKind::Destructor:
+				checkConstructorName(member);
+				if (hasDestructor) report(ErrorCode::DuplicateClassMember, member.namePosition, "クラス '" + node.text + "' にデストラクタが複数あります");
+				hasDestructor = true;
+				break;
+			default:
+				break;
+			}
+		}
+	}
+
+	/// <summary>プロパティ・メソッド・関数の名前を登録する。</summary>
+	void addMember(ClassInfo& info, const Node& member)
+	{
+		if (info.members.emplace(member.text, &member).second) return;
+		report(ErrorCode::DuplicateClassMember, member.namePosition, "'" + member.text + "' は、同じクラスの中で既に使われています");
+	}
+
+	/// <summary>メソッド・関数・コンストラクタの定義を作り、引数と戻り値の型を決める。</summary>
+	Definition& addMemberDefinition(const Definition& owner, Node& member, bool isExposed)
+	{
+		Definition& definition = memberDefinitions_.emplace_back();
+		definition.node = &member;
+		definition.sourceIndex = owner.sourceIndex;
+		resolveSignature(definition, isExposed);
+		return definition;
+	}
+
+	/// <summary>コンストラクタを登録する。</summary>
+	void addConstructor(ClassInfo& info, const Definition& constructor)
+	{
+		const bool isDuplicate = std::any_of(info.constructors.begin(), info.constructors.end(), [&](const Definition* other) {
+			return other->parameters == constructor.parameters;
+		});
+		const bool isKnown = std::find(constructor.parameters.begin(), constructor.parameters.end(), Type(ValueType::Unknown)) == constructor.parameters.end();
+		if (isDuplicate && isKnown) {
+			report(ErrorCode::DuplicateConstructor, constructor.node->namePosition, "同じ引数のコンストラクタが既に定義されています");
+		}
+		info.constructors.push_back(&constructor);
+	}
+
+	/// <summary>コンストラクタまたはデストラクタの名前が、クラス名と同じことを調べる。</summary>
+	void checkConstructorName(const Node& node)
+	{
+		if (node.detail.empty()) return;
+		report(ErrorCode::ConstructorName, node.namePosition, "'" + node.detail + "' がクラス名 '" + node.text + "' と異なります");
+	}
+
+	/// <summary>プロパティの型と修飾を調べる。</summary>
+	void resolveProperty(Node& node, bool isExposed)
+	{
+		if (node.text == "get" || node.text == "set" || node.text == "value") {
+			report(ErrorCode::InvalidPropertyName, node.namePosition, "'" + node.text + "' はプロパティの名前に使えません");
+		}
+		node.type = resolveType(*node.children[0]);
+		checkExposure(isExposed, node, *node.children[0]);
+		checkOwnerType(node, node.type);
+		if (!node.has(NodeFlagAccessor)) {
+			if (node.type.kind == ValueType::Class && !node.has(NodeFlagOwner)) {
+				report(ErrorCode::PropertyWithoutOwner, node.namePosition,
+					"クラス " + quoted(node.type) + " の値を保持するプロパティ '" + node.text + "' の名前には '$' が必要です");
+			}
+			return;
+		}
+		Node* const setter = node.children[3];
+		if (!setter) return;
+		setter->children[0]->type = node.type;
+		if ((accessRange(setter->access) & ~accessRange(node.access)) != 0) {
+			report(ErrorCode::SetterAccessTooWide, setter->position, "set を参照できる範囲が、プロパティ '" + node.text + "' より広くなっています");
+		}
 	}
 
 	/// <summary>すべての列挙の、メンバーの値を決める。</summary>
@@ -475,7 +771,7 @@ private:
 				report(ErrorCode::TypeNotFound, base->position, "継承元の " + quoted(type) + " は構造体ではありません");
 				base->type = ValueType::Unknown;
 			}
-			checkExposure(node, *base);
+			checkExposure(node.access == Access::Public, node, *base);
 		} else if (node.children.size() == 1) {
 			report(ErrorCode::EmptyStruct, node.namePosition, "構造体 '" + node.text + "' にフィールドがありません");
 		}
@@ -489,8 +785,11 @@ private:
 				type.type = ValueType::Unknown;
 				continue;
 			}
-			resolveType(type);
-			checkExposure(node, type);
+			if (resolveType(type).kind == ValueType::Class) {
+				report(ErrorCode::InvalidFieldType, type.position, "構造体のフィールドの型に、クラス " + quoted(type.type) + " は使えません");
+				type.type = ValueType::Unknown;
+			}
+			checkExposure(node.access == Access::Public, node, type);
 		}
 	}
 
@@ -523,8 +822,8 @@ private:
 			if (match.definition && !isFunction(*match.definition)) {
 				if (reportMissingLibrary(node, *match.definition)) return node.type;
 				const Node& declaration = *match.definition->node;
-				classify(node, isStruct(declaration) ? TokenKind::Struct : TokenKind::Enum);
-				type = Type(isStruct(declaration) ? ValueType::Struct : ValueType::Enum, declaration);
+				classify(node, typeTokenKind(declaration));
+				type = declaredType(declaration);
 			} else if (!match.definition && isInternalOfVisible(node.text)) {
 				reportInaccessible(node, node.text);
 				return node.type;
@@ -599,22 +898,38 @@ private:
 
 	// ---- 関数の本体と文 ----
 
-	/// <summary>関数の本体を調べる。</summary>
-	void checkFunction(const Definition& function)
+	/// <summary>本体または初期値を調べる前の状態にする。</summary>
+	void beginBody(size_t sourceIndex, const Node* owner, BodyKind kind)
 	{
-		sourceIndex_ = function.sourceIndex;
-		function_ = &function;
+		sourceIndex_ = sourceIndex;
+		class_ = owner;
+		body_ = kind;
 		scopes_.clear();
-		loops_.clear();
-		depth_ = 0;
-
 		scopes_.emplace_back();
-		for (const Node* parameter : function.node->children[0]->children) {
+		loops_.clear();
+		state_ = {};
+		exitState_ = { false, {} };
+		depth_ = 0;
+	}
+
+	/// <summary>関数・メソッド・アクセサなどの本体を調べる。</summary>
+	/// <param name="function">対象の定義。</param>
+	/// <param name="block">本体。</param>
+	/// <param name="parameters">引数。</param>
+	/// <param name="kind">本体の種類。</param>
+	/// <param name="owner">本体を持つクラス。クラスの外の関数の場合は nullptr。</param>
+	void checkFunction(const Definition& function, Node& block, const std::vector<Node*>& parameters, BodyKind kind, const Node* owner = nullptr)
+	{
+		beginBody(function.sourceIndex, owner, kind);
+		function_ = &function;
+		for (const Node* parameter : parameters) {
 			// 重複は宣言を集めるときに報告している
 			scopes_.back().locals.insert_or_assign(parameter->text, Local{ parameter, parameter->type, parameter->isConst, true });
 		}
+		if (kind == BodyKind::Constructor) {
+			forEachUninitialized(*owner, [&](const Node& property) { state_.items.emplace(&property, Unusable{}); });
+		}
 
-		Node& block = *function.node->children[2];
 		const Flow flow = checkBlock(block, function.returnType);
 		if (flow.kind == FlowKind::Value) {
 			checkReturnValue(*block.children.back(), flow.type);
@@ -622,6 +937,121 @@ private:
 			// 最後の文の位置とする。文が無い場合は閉じかっこの位置
 			const SourcePosition& position = block.children.empty() ? block.namePosition : block.children.back()->position;
 			report(ErrorCode::MissingReturnValue, position, "戻り値の型がある関数の末尾に、値がありません");
+		}
+
+		if (kind != BodyKind::Constructor) return;
+		const FlowState end = join(exitState_, state_);
+		forEachUninitialized(*owner, [&](const Node& property) {
+			if (!end.isReachable || !end.items.contains(&property)) return;
+			report(ErrorCode::PropertyNotInitialized, function.node->namePosition, "プロパティ '" + property.text + "' を初期化しないまま、コンストラクタが終わることがあります");
+		});
+	}
+
+	/// <summary>コンストラクタで初期化しなければならないプロパティを、宣言の順に処理する。</summary>
+	template <typename Function>
+	static void forEachUninitialized(const Node& owner, Function&& function)
+	{
+		for (size_t i = 1; i < owner.children.size(); ++i) {
+			const Node& member = *owner.children[i];
+			if (member.kind == NodeKind::Property && !member.has(NodeFlagAccessor) && !member.has(NodeFlagStatic) && !member.children[1]) function(member);
+		}
+	}
+
+	/// <summary>クラスのメンバーの本体と、プロパティの初期値を調べる。</summary>
+	void checkClass(const Definition& definition)
+	{
+		const Node& node = *definition.node;
+		const ClassInfo& info = classes_.at(&node);
+		if (info.constructors.empty()) {
+			sourceIndex_ = definition.sourceIndex;
+			forEachUninitialized(node, [&](const Node& property) {
+				report(ErrorCode::PropertyNotInitialized, property.namePosition, "プロパティ '" + property.text + "' が初期化されません。初期値を書くか、コンストラクタで初期化してください");
+			});
+		}
+		for (const Definition* constructor : info.constructors) {
+			checkFunction(*constructor, *constructor->node->children[2], constructor->node->children[0]->children, BodyKind::Constructor, &node);
+		}
+		for (size_t i = 1; i < node.children.size(); ++i) {
+			Node& member = *node.children[i];
+			switch (member.kind) {
+			case NodeKind::Method:
+			case NodeKind::ClassFunction:
+				checkFunction(*methods_.at(&member), *member.children[2], member.children[0]->children,
+					member.kind == NodeKind::Method ? BodyKind::Method : BodyKind::ClassFunction, &node);
+				break;
+			case NodeKind::Destructor:
+				checkAccessor(definition, member, {}, *member.children[0], {}, BodyKind::Destructor);
+				break;
+			case NodeKind::Property:
+				checkProperty(definition, member);
+				break;
+			default:
+				break;
+			}
+		}
+	}
+
+	/// <summary>アクセサまたはデストラクタの本体を調べる。</summary>
+	/// <param name="owner">本体を持つクラスの定義。</param>
+	/// <param name="node">Property・Setter・Destructor。</param>
+	/// <param name="returnType">戻り値の型。値を返さない場合は None。</param>
+	/// <param name="block">本体。</param>
+	/// <param name="parameters">引数。</param>
+	/// <param name="kind">本体の種類。</param>
+	void checkAccessor(const Definition& owner, Node& node, Type returnType, Node& block, const std::vector<Node*>& parameters, BodyKind kind)
+	{
+		Definition function;
+		function.node = &node;
+		function.sourceIndex = owner.sourceIndex;
+		function.returnType = returnType;
+		checkFunction(function, block, parameters, kind, owner.node);
+		function_ = nullptr;
+	}
+
+	/// <summary>プロパティのアクセサと初期値を調べる。</summary>
+	void checkProperty(const Definition& owner, Node& node)
+	{
+		const bool isStatic = node.has(NodeFlagStatic);
+		const BodyKind kind = isStatic ? BodyKind::StaticAccessor : BodyKind::Method;
+		if (node.children[2]) checkAccessor(owner, node, node.type, *node.children[2], {}, kind);
+		if (Node* const setter = node.children[3]) checkAccessor(owner, *setter, {}, *setter->children[1], { setter->children[0] }, kind);
+		Node* const value = node.children[1];
+		if (!value) return;
+
+		beginBody(owner.sourceIndex, owner.node, isStatic ? BodyKind::StaticInitializer : BodyKind::Initializer);
+		if (node.has(NodeFlagReadonly) && !isStatic) {
+			report(ErrorCode::ReadonlyInitialization, value->position, "readonly のプロパティ '" + node.text + "' は、コンストラクタの本体で初期化してください");
+		}
+		const Type type = checkValue(*value, node.type);
+		// 所有権のないクラス型のプロパティは、宣言の誤りとして報告済み
+		const bool isInvalid = node.type.kind == ValueType::Class && !node.has(NodeFlagOwner);
+		if (checkAssignable(*value, type, node.type) && !isInvalid) checkReceiver(*value, node.has(NodeFlagOwner) ? Receiver::OwnerVariable : Receiver::BorrowerVariable);
+		if (isStatic && type != ValueType::Unknown && !isStaticInitializer(*value)) {
+			report(ErrorCode::InvalidStaticInitializer, value->position,
+				"静的プロパティの初期値に使えるのは、リテラル、列挙のメンバー、sizeof と、それらの cast だけです");
+		}
+	}
+
+	/// <summary>静的プロパティの初期値に使える式かどうかを返す。</summary>
+	static bool isStaticInitializer(Node& value)
+	{
+		const Node* node = &withoutParentheses(value);
+		while (node->kind == NodeKind::Cast) node = &withoutParentheses(*node->children[1]);
+		if (node->kind == NodeKind::Prefix && (node->text == "+" || node->text == "-")) {
+			node = node->children[0];
+			return node->kind == NodeKind::IntegerLiteral || node->kind == NodeKind::FloatLiteral;
+		}
+		switch (node->kind) {
+		case NodeKind::IntegerLiteral:
+		case NodeKind::FloatLiteral:
+		case NodeKind::BoolLiteral:
+		case NodeKind::StringLiteral:
+		case NodeKind::SizeOf:
+			return true;
+		case NodeKind::Member:
+			return node->declaration && node->declaration->kind == NodeKind::EnumMember;
+		default:
+			return false;
 		}
 	}
 
@@ -637,6 +1067,7 @@ private:
 				"戻り値の型 " + quoted(expected) + " へ、" + quoted(type) + " から暗黙的に変換できません");
 		} else {
 			value.convertedType = expected;
+			checkReceiver(value, function_->node->has(NodeFlagOwner) ? Receiver::OwnerReturn : Receiver::BorrowerReturn);
 		}
 	}
 
@@ -650,6 +1081,21 @@ private:
 		}
 	}
 
+	/// <summary>有効範囲を終える。</summary>
+	void endScope()
+	{
+		scopes_.pop_back();
+		leaveScope(state_, scopes_.size());
+	}
+
+	/// <summary>有効範囲から抜けた後の状態にする。抜けた範囲で宣言した変数を取り除く。</summary>
+	/// <param name="state">状態。</param>
+	/// <param name="scope">抜けた範囲のうち、最も外側の番号。</param>
+	static void leaveScope(FlowState& state, size_t scope)
+	{
+		std::erase_if(state.items, [&](const auto& item) { return item.second.scope >= scope; });
+	}
+
 	/// <summary>ブロックを調べる。</summary>
 	/// <param name="expected">ブロックの値を受け取る型。決まらない場合は None。</param>
 	Flow checkBlock(Node& block, Type expected = {})
@@ -657,9 +1103,11 @@ private:
 		beginScope(block.children);
 		Flow flow;
 		for (Node* statement : block.children) {
-			flow = checkStatement(*statement, statement == block.children.back() ? expected : Type());
+			const bool isLast = statement == block.children.back();
+			flow = checkStatement(*statement, isLast ? expected : Type());
+			if (!isLast && flow.kind == FlowKind::Value) checkReceiver(*statement, Receiver::None);
 		}
-		scopes_.pop_back();
+		endScope();
 		return flow;
 	}
 
@@ -670,7 +1118,7 @@ private:
 		if (body.kind == NodeKind::Block) return checkBlock(body, expected);
 		beginScope({ &body });
 		const Flow flow = checkStatement(body, expected);
-		scopes_.pop_back();
+		endScope();
 		return flow;
 	}
 
@@ -684,13 +1132,12 @@ private:
 			checkVariable(node);
 			return {};
 		case NodeKind::ExpressionStatement:
-			checkExpression(*node.children[0]);
+			checkDiscarded(*node.children[0]);
 			return {};
 		case NodeKind::IfStatement:
 			return checkIf(node, true, expected);
 		case NodeKind::While:
-			checkCondition(*node.children[0]);
-			checkLoopBody(*node.children[1]);
+			checkWhile(node);
 			return {};
 		case NodeKind::Loop:
 			return checkLoop(node);
@@ -717,26 +1164,41 @@ private:
 	/// <summary>変数宣言を調べる。</summary>
 	void checkVariable(Node& node)
 	{
+		Node& value = *node.children[1];
 		const Type declared = node.children[0] ? resolveType(*node.children[0]) : ValueType::None;
-		const Type initial = checkValue(*node.children[1], declared);
-		if (declared != ValueType::None) {
-			checkAssignable(*node.children[1], initial, declared);
+		const bool isNewWithoutType = declared == ValueType::None && withoutParentheses(value).kind == NodeKind::New;
+		if (isNewWithoutType) {
+			report(ErrorCode::NewTypeUnknown, node.namePosition, "new() で初期化する変数 '" + node.text + "' には、型の指定が必要です");
 		}
+		const Type initial = checkValue(value, isNewWithoutType ? ValueType::Unknown : declared);
 		node.type = declared != ValueType::None ? declared : initial;
+		if (declared == ValueType::None || checkAssignable(value, initial, declared)) {
+			checkReceiver(value, node.has(NodeFlagOwner) ? Receiver::OwnerVariable : Receiver::BorrowerVariable);
+		}
+		checkOwnerType(node, node.type);
 
 		if (findLocal(node.text)) reportDuplicateVariable(node);
-		scopes_.back().locals.insert_or_assign(node.text, Local{ &node, node.type, node.isConst, false });
+		scopes_.back().locals.insert_or_assign(node.text, Local{ &node, node.type, node.isConst, false, scopes_.size() - 1 });
+	}
+
+	/// <summary>値を使わない式を調べる。</summary>
+	void checkDiscarded(Node& node)
+	{
+		checkExpression(node);
+		checkReceiver(node, Receiver::None);
 	}
 
 	/// <summary>代入できる型かどうかを調べる。</summary>
-	void checkAssignable(Node& value, Type from, Type to)
+	/// <returns>代入できる場合は true。</returns>
+	bool checkAssignable(Node& value, Type from, Type to)
 	{
 		if (canConvert(from, to)) {
 			value.convertedType = to;
-			return;
+			return true;
 		}
 		report(ErrorCode::AssignmentTypeMismatch, value.position,
 			"受け取り先の型 " + quoted(to) + " へ、" + quoted(from) + " から暗黙的に変換できません");
+		return false;
 	}
 
 	/// <summary>条件式を調べる。</summary>
@@ -748,25 +1210,58 @@ private:
 		}
 	}
 
-	/// <summary>繰り返しの本体を調べる。</summary>
-	/// <returns>本体に、この繰り返しを終了する break がある場合は true。</returns>
-	bool checkLoopBody(Node& body)
+	/// <summary>繰り返しの本体を調べる。調べた後の状態は、本体の終わりと continue を合わせたものになる。</summary>
+	/// <returns>本体の中の break の情報。</returns>
+	Loop checkLoopBody(Node& body)
 	{
-		loops_.push_back(false);
-		checkBody(body);
-		const bool hasBreak = loops_.back();
+		loops_.push_back(Loop{ false, scopes_.size() });
+		const Flow flow = checkBody(body);
+		if (flow.kind == FlowKind::Value) checkReceiver(body, Receiver::None);
+		Loop loop = std::move(loops_.back());
 		loops_.pop_back();
-		return hasBreak;
+		state_ = join(std::move(state_), std::move(loop.continueState));
+		return loop;
+	}
+
+	/// <summary>繰り返しの中で所有権を移したまま、次の繰り返しに進まないことを調べ、繰り返しの後の状態にする。</summary>
+	/// <param name="start">繰り返しの始まりの状態。</param>
+	/// <param name="exit">条件が成り立たずに終わる場合の状態。</param>
+	/// <param name="loop">本体の中の break の情報。</param>
+	void finishLoop(const FlowState& start, FlowState exit, Loop loop)
+	{
+		for (const auto& [declaration, item] : state_.items) {
+			if (!state_.isReachable || start.items.contains(declaration)) continue;
+			report(ErrorCode::MoveInLoop, item.position, "'" + declaration->text + "' の所有権を移したまま、次の繰り返しに進むことがあります");
+			// 同じ原因のエラーを、繰り返しの後で報告しない
+			exit.items.erase(declaration);
+			loop.breakState.items.erase(declaration);
+		}
+		state_ = join(std::move(exit), std::move(loop.breakState));
+	}
+
+	/// <summary>while 文を調べる。</summary>
+	void checkWhile(Node& node)
+	{
+		const FlowState start = state_;
+		checkCondition(*node.children[0]);
+		FlowState exit = state_;
+		Loop loop = checkLoopBody(*node.children[1]);
+		finishLoop(start, std::move(exit), std::move(loop));
 	}
 
 	/// <summary>loop 文を調べる。</summary>
 	Flow checkLoop(Node& node)
 	{
-		const bool hasBreak = checkLoopBody(*node.children[0]);
+		const FlowState start = state_;
+		Loop loop = checkLoopBody(*node.children[0]);
+		const bool hasBreak = loop.hasBreak;
+		FlowState exit{ false, {} };
 		if (node.children[1]) {
 			checkCondition(*node.children[1]);
-			return {};
+			exit = state_;
 		}
+		finishLoop(start, std::move(exit), std::move(loop));
+		if (node.children[1]) return {};
 		return { hasBreak ? FlowKind::None : FlowKind::Endless };
 	}
 
@@ -779,13 +1274,19 @@ private:
 			if (initializer->kind == NodeKind::Variable) {
 				checkVariable(*initializer);
 			} else {
-				checkExpression(*initializer);
+				checkDiscarded(*initializer);
 			}
 		}
-		if (node.children[1]) checkCondition(*node.children[1]);
-		if (node.children[2]) checkExpression(*node.children[2]);
-		checkLoopBody(*node.children[3]);
-		scopes_.pop_back();
+		const FlowState start = state_;
+		FlowState exit{ false, {} };
+		if (node.children[1]) {
+			checkCondition(*node.children[1]);
+			exit = state_;
+		}
+		Loop loop = checkLoopBody(*node.children[3]);
+		if (node.children[2]) checkDiscarded(*node.children[2]);
+		finishLoop(start, std::move(exit), std::move(loop));
+		endScope();
 	}
 
 	/// <summary>break 文または continue 文を調べる。</summary>
@@ -794,9 +1295,15 @@ private:
 		const bool isBreak = node.kind == NodeKind::Break;
 		if (loops_.empty()) {
 			report(ErrorCode::JumpOutsideLoop, node.position, std::string(isBreak ? "break" : "continue") + " が繰り返しの中にありません");
-		} else if (isBreak) {
-			loops_.back() = true;
+		} else {
+			Loop& loop = loops_.back();
+			loop.hasBreak = loop.hasBreak || isBreak;
+			FlowState state = state_;
+			leaveScope(state, loop.scope);
+			FlowState& target = isBreak ? loop.breakState : loop.continueState;
+			target = join(std::move(target), std::move(state));
 		}
+		state_.isReachable = false;
 		return { isBreak ? FlowKind::Break : FlowKind::Continue };
 	}
 
@@ -808,6 +1315,8 @@ private:
 		} else if (function_->returnType != ValueType::None) {
 			report(ErrorCode::MissingReturnValue, node.position, "戻り値の型がある関数の return に、値がありません");
 		}
+		if (body_ == BodyKind::Constructor) exitState_ = join(std::move(exitState_), state_);
+		state_.isReachable = false;
 	}
 
 	/// <summary>if 文または if 式を調べる。</summary>
@@ -818,9 +1327,11 @@ private:
 	{
 		const DepthGuard guard(depth_);
 		checkCondition(*node.children[0]);
+		FlowState other = state_;
 		const Flow thenFlow = checkBody(*node.children[1], expected);
 		Node* elseBody = node.children[2];
 		if (!elseBody) {
+			state_ = join(std::move(state_), std::move(other));
 			if (thenFlow.kind != FlowKind::Value) return {};
 			if (thenFlow.type != ValueType::Unknown) {
 				report(ErrorCode::IfWithoutElse, node.position, "値を返す if には else が必要です");
@@ -829,7 +1340,9 @@ private:
 		}
 
 		const bool isElseIf = isIf(*elseBody);
+		std::swap(state_, other);
 		const Flow elseFlow = isElseIf ? checkIf(*elseBody, false, expected) : checkBody(*elseBody, expected);
+		state_ = join(std::move(state_), std::move(other));
 		const FlowKind elseExit = isElseIf ? elseFlow.uniformExit : elseFlow.kind;
 		if (isExit(thenFlow.kind) && thenFlow.kind == elseExit) {
 			if (!isHead) return { FlowKind::None, ValueType::None, elseExit };
@@ -882,6 +1395,360 @@ private:
 	{
 		node.type = ValueType::Unknown;
 		return { FlowKind::Value, ValueType::Unknown };
+	}
+
+	// ---- 所有権 ----
+
+	/// <summary>オブジェクトの値と、それを受け取る側の組み合わせを調べる。値がオブジェクトでない場合は何もしない。</summary>
+	void checkReceiver(Node& value, Receiver receiver)
+	{
+		std::vector<const Node*> blocks;
+		checkReceiver(value, receiver, blocks);
+	}
+
+	/// <summary>オブジェクトの値と、それを受け取る側の組み合わせを調べる。</summary>
+	/// <param name="value">値の式、または、値で終わるブロックや if。</param>
+	/// <param name="receiver">受け取る側。</param>
+	/// <param name="blocks">値が抜けるブロック。外側が先頭。</param>
+	void checkReceiver(Node& value, Receiver receiver, std::vector<const Node*>& blocks)
+	{
+		Node& node = withoutParentheses(value);
+		if (node.kind == NodeKind::Block) {
+			if (node.children.empty()) return;
+			blocks.push_back(&node);
+			checkReceiver(*node.children.back(), receiver, blocks);
+			blocks.pop_back();
+			return;
+		}
+		if (node.type.kind != ValueType::Class) return;
+		const bool isOwnerReceiver = receiver == Receiver::OwnerVariable || receiver == Receiver::OwnerArgument || receiver == Receiver::OwnerReturn;
+		switch (node.kind) {
+		case NodeKind::Variable:
+			return;
+		case NodeKind::IfStatement:
+		case NodeKind::IfExpression:
+			// 途中の if は、else の無いブロックと同じように扱う
+			blocks.push_back(nullptr);
+			checkReceiver(*node.children[1], receiver, blocks);
+			if (node.children[2]) checkReceiver(*node.children[2], receiver, blocks);
+			blocks.pop_back();
+			return;
+		case NodeKind::New:
+		case NodeKind::Move:
+			if (!isOwnerReceiver) {
+				report(ErrorCode::OwnershipNotReceived, node.position, "オブジェクトの所有権を、受け取る先がありません");
+			}
+			return;
+		case NodeKind::Call:
+			if (const Node* const function = withoutParentheses(*node.children[0]).declaration; function && function->has(NodeFlagOwner)) {
+				// ブロックの値にすると、受け取る側が使う前に破棄される
+				if (isOwnerReceiver || receiver == Receiver::BorrowerVariable || receiver == Receiver::BorrowerReturn
+					|| (receiver == Receiver::Use && !blocks.empty())) {
+					report(ErrorCode::OwnedResultWithoutMove, node.position, "'" + function->text + "' の戻り値の所有権を受け取るには、名前の直前に '$' が必要です");
+				}
+				return;
+			}
+			break;
+		case NodeKind::Name:
+		case NodeKind::Member:
+			if (node.declaration->has(NodeFlagOwner)) {
+				checkOwnerValue(node, receiver, blocks);
+				return;
+			}
+			break;
+		default:
+			break;
+		}
+		if (isOwnerReceiver) {
+			report(ErrorCode::MoveFromBorrower, node.position, "所有権を持たない参照から、所有権を渡すことはできません");
+		}
+	}
+
+	/// <summary>所有者を $ を付けずに書いた値と、それを受け取る側の組み合わせを調べる。</summary>
+	void checkOwnerValue(const Node& node, Receiver receiver, const std::vector<const Node*>& blocks)
+	{
+		const std::string name = "'" + node.text + "'";
+		switch (receiver) {
+		case Receiver::OwnerVariable:
+			report(ErrorCode::AssignmentWithoutMove, node.position, "所有者 " + name + " から別の所有者へ所有権を移すには、名前の直前に '$' が必要です");
+			return;
+		case Receiver::OwnerArgument:
+			report(ErrorCode::ArgumentWithoutMove, node.position, "引数に所有者 " + name + " の所有権を渡すには、名前の直前に '$' が必要です");
+			return;
+		case Receiver::OwnerReturn:
+			report(ErrorCode::ReturnWithoutMove, node.position, "所有者 " + name + " の所有権を返すには、名前の直前に '$' が必要です");
+			return;
+		case Receiver::None:
+			return;
+		case Receiver::BorrowerVariable:
+		case Receiver::BorrowerReturn:
+		case Receiver::Use:
+			break;
+		}
+		const Node& declaration = *node.declaration;
+		if (isProperty(declaration)) return;
+		const bool leaves = receiver == Receiver::BorrowerReturn || std::any_of(blocks.begin(), blocks.end(), [&](const Node* block) {
+			return block && std::find(block->children.begin(), block->children.end(), &declaration) != block->children.end();
+		});
+		if (leaves) {
+			report(ErrorCode::OwnerLeavesScope, node.position, "所有者 " + name + " のオブジェクトは、有効範囲を抜けるときに破棄されるので、値として返せません");
+		}
+	}
+
+	/// <summary>「$x」または「$f()」の型を返す。</summary>
+	Type moveType(Node& node)
+	{
+		Node& operand = *node.children[0];
+		const bool isCall = operand.kind == NodeKind::Call;
+		const Node& target = isCall ? withoutParentheses(*operand.children[0]) : operand;
+		// 「o.$make()」の場合は、式の先頭と $ の位置が違う
+		const bool isAtHead = node.position.offset == node.namePosition.offset;
+		const bool isMisplaced = target.kind != NodeKind::Name && (target.kind != NodeKind::Member || isAtHead);
+		if (isMisplaced) {
+			report(ErrorCode::OwnedResultWithoutMove, node.namePosition, "'$' は、所有権を移す変数や関数の、最後の名前の直前に書きます");
+		}
+		const Type type = isCall ? checkExpression(operand) : checkValue(operand);
+		if (type == ValueType::Unknown || isMisplaced) return ValueType::Unknown;
+		const Node& declaration = *target.declaration;
+		if (isCall) {
+			if (declaration.has(NodeFlagOwner)) return type;
+			report(ErrorCode::MoveFromBorrower, node.namePosition, "'" + declaration.text + "' は、所有権を渡す関数ではありません");
+			return ValueType::Unknown;
+		}
+		if (type.kind != ValueType::Class) {
+			report(ErrorCode::OwnerOfNonClass, node.namePosition, "'" + target.text + "' の型 " + quoted(type) + " はクラスではないので、'$' は付けられません");
+			return ValueType::Unknown;
+		}
+		if (!declaration.has(NodeFlagOwner)) {
+			report(ErrorCode::MoveFromBorrower, node.namePosition, "'" + target.text + "' は所有権を持っていません");
+			return type;
+		}
+		if (isProperty(declaration) && (body_ != BodyKind::Destructor || !isSelfAccess(target) || declaration.has(NodeFlagStatic))) {
+			report(ErrorCode::MoveFromProperty, node.namePosition, "プロパティ '" + target.text + "' の所有権を移せるのは、自分のクラスのデストラクタの中だけです");
+			return type;
+		}
+		const Local* const local = isProperty(declaration) ? nullptr : findLocal(target.text);
+		state_.items.insert_or_assign(&declaration, Unusable{ node.namePosition, local ? local->scope : 0 });
+		return type;
+	}
+
+	/// <summary>プロパティまたはメソッドの参照が、自己アクセスかどうかを返す。</summary>
+	/// <param name="node">Name または Member のノード。</param>
+	static bool isSelfAccess(const Node& node)
+	{
+		return node.kind == NodeKind::Name || withoutParentheses(*node.children[0]).kind == NodeKind::This;
+	}
+
+	/// <summary>new() の型を返す。</summary>
+	Type newType(Node& node, Type expected)
+	{
+		if (expected.kind == ValueType::Class) {
+			selectConstructor(node, *expected.declaration);
+			return expected;
+		}
+		if (expected == ValueType::None) {
+			report(ErrorCode::OwnershipNotReceived, node.position, "new() で生成したオブジェクトの所有権を、受け取る先がありません");
+		} else if (expected != ValueType::Unknown) {
+			report(ErrorCode::AssignmentTypeMismatch, node.position, "受け取り先の型 " + quoted(expected) + " はクラスではないので、new() で生成できません");
+		}
+		for (Node* argument : node.children) checkValue(*argument, ValueType::Unknown);
+		return ValueType::Unknown;
+	}
+
+	/// <summary>new() の引数を調べ、呼び出すコンストラクタを決める。</summary>
+	void selectConstructor(Node& node, const Node& owner)
+	{
+		const size_t count = node.children.size();
+		std::vector<const Definition*> candidates;
+		const std::vector<const Definition*>& constructors = classes_.at(&owner).constructors;
+		std::copy_if(constructors.begin(), constructors.end(), std::back_inserter(candidates),
+			[&](const Definition* constructor) { return constructor->parameters.size() == count; });
+
+		std::vector<Type> types;
+		for (size_t i = 0; i < count; ++i) {
+			types.push_back(checkValue(*node.children[i], argumentTypeOf(*node.children[i], candidates, i)));
+		}
+		if (constructors.empty() && count == 0) return; // コンストラクタを省略したクラス
+		const bool isKnown = std::find(types.begin(), types.end(), Type(ValueType::Unknown)) == types.end();
+		const auto exact = std::find_if(candidates.begin(), candidates.end(), [&](const Definition* constructor) { return constructor->parameters == types; });
+		const Definition* selected = exact == candidates.end() ? nullptr : *exact;
+		if (!selected) {
+			std::erase_if(candidates, [&](const Definition* constructor) {
+				return !std::equal(types.begin(), types.end(), constructor->parameters.begin(), canConvert);
+			});
+			if (candidates.size() != 1) {
+				if (!isKnown) return;
+				report(candidates.empty() ? ErrorCode::ConstructorNotFound : ErrorCode::AmbiguousConstructor, node.position,
+					"クラス '" + owner.text + (candidates.empty() ? "' に、この引数を受け付けるコンストラクタがありません" : "' の、この引数を受け付けるコンストラクタを 1 つに決められません"));
+				return;
+			}
+			selected = candidates.front();
+		}
+		if (reportMissingLibrary(node, *selected)) return;
+		if (!canAccess(*selected->node, owner, false)) {
+			reportInaccessibleMember(node.position, *selected->node);
+			return;
+		}
+		node.declaration = selected->node;
+		for (size_t i = 0; i < count; ++i) checkArgument(*node.children[i], *selected, i);
+	}
+
+	/// <summary>コンストラクタの引数を受け取る型を返す。決まらない場合は None。</summary>
+	Type argumentTypeOf(Node& argument, const std::vector<const Definition*>& candidates, size_t index)
+	{
+		const NodeKind kind = withoutParentheses(argument).kind;
+		const bool isStructure = kind == NodeKind::StructInitializer;
+		if (candidates.empty()) return ValueType::Unknown;
+		Type result = candidates.front()->parameters[index];
+		if (candidates.size() == 1) return result;
+		// 受け取る型によって意味が決まる式の場合は、使える型が 1 つだけのときに、それを使う
+		result = {};
+		for (const Definition* candidate : candidates) {
+			const Type type = candidate->parameters[index];
+			if (type.kind != (isStructure ? ValueType::Struct : ValueType::Class) || type == result) continue;
+			if (result != ValueType::None) {
+				if (!isStructure && kind != NodeKind::New) return {};
+				report(ErrorCode::AmbiguousConstructor, argument.position, "引数の型が決まらないので、コンストラクタを 1 つに決められません");
+				return ValueType::Unknown;
+			}
+			result = type;
+		}
+		return result;
+	}
+
+	/// <summary>型の合っている引数の、暗黙変換と所有権を調べる。</summary>
+	void checkArgument(Node& argument, const Definition& function, size_t index)
+	{
+		argument.convertedType = function.parameters[index];
+		const Node& parameter = *function.node->children[0]->children[index];
+		checkReceiver(argument, parameter.has(NodeFlagOwner) ? Receiver::OwnerArgument : Receiver::Use);
+	}
+
+	// ---- クラスのメンバー ----
+
+	/// <summary>クラスのメンバーを名前で探す。無い場合は nullptr。</summary>
+	const Node* findMember(const Node& owner, std::string_view name) const
+	{
+		const auto& members = classes_.at(&owner).members;
+		const auto found = members.find(name);
+		return found == members.end() ? nullptr : found->second;
+	}
+
+	/// <summary>調べている本体から、修飾なしで参照できるメンバーを探す。無い場合は nullptr。</summary>
+	const Node* findOwnMember(std::string_view name) const
+	{
+		return class_ ? findMember(*class_, name) : nullptr;
+	}
+
+	/// <summary>メンバーを参照できるかどうかを返す（syntax.md の「7.1 参照できる範囲」）。</summary>
+	/// <param name="member">メンバーまたは Setter。</param>
+	/// <param name="owner">メンバーを宣言したクラス。</param>
+	/// <param name="isSelf">自己アクセスかどうか。</param>
+	bool canAccess(const Node& member, const Node& owner, bool isSelf) const
+	{
+		const bool isSameUnit = owner.kind == NodeKind::Class;
+		const uint32_t column = class_ == &owner ? (isSelf ? 0 : 1) : isSameUnit ? 4 : 7;
+		return (accessRange(member.access) & 0x80U >> column) != 0;
+	}
+
+	/// <summary>参照できないメンバーを使っていることを報告する。</summary>
+	void reportInaccessibleMember(const SourcePosition& position, const Node& member)
+	{
+		report(ErrorCode::InaccessibleName, position, "'" + member.text + "' は、アクセス修飾子によって、ここからは参照できません");
+	}
+
+	/// <summary>インスタンスのメンバーまたは this を使える本体かどうかを調べる。使えない場合は報告する。</summary>
+	/// <returns>使える場合は true。</returns>
+	bool requireInstance(const Node& node)
+	{
+		const bool isThis = node.kind == NodeKind::This;
+		const std::string name = isThis ? "this" : "インスタンスのメンバー '" + node.text + "'";
+		switch (body_) {
+		case BodyKind::Method:
+		case BodyKind::Constructor:
+		case BodyKind::Destructor:
+			return true;
+		case BodyKind::Initializer:
+			report(ErrorCode::InstanceInInitializer, node.position, "プロパティの初期値の中で、" + name + " は使えません");
+			break;
+		case BodyKind::StaticInitializer:
+			report(ErrorCode::InvalidStaticInitializer, node.position, "静的プロパティの初期値の中で、" + name + " は使えません");
+			break;
+		case BodyKind::StaticAccessor:
+			report(isThis ? ErrorCode::ThisOutsideMethod : ErrorCode::StaticAccessorUsesInstance, node.position, "静的プロパティの get と set の中で、" + name + " は使えません");
+			break;
+		case BodyKind::Function:
+		case BodyKind::ClassFunction:
+			report(ErrorCode::ThisOutsideMethod, node.position, "関数（func）の中で、" + name + " は使えません");
+			break;
+		}
+		return false;
+	}
+
+	/// <summary>コンストラクタで、すべてのプロパティを初期化した後であることを調べる。</summary>
+	void requireInitialized(const Node& node, const std::string& name)
+	{
+		if (body_ != BodyKind::Constructor || !state_.isReachable) return;
+		if (std::none_of(state_.items.begin(), state_.items.end(), [](const auto& item) { return isProperty(*item.first); })) return;
+		report(ErrorCode::UsedBeforeInitialization, node.position, "すべてのプロパティを初期化する前に、" + name + " は使えません");
+	}
+
+	/// <summary>クラスのメンバーの使用箇所を調べる。</summary>
+	/// <param name="node">Name または Member のノード。</param>
+	/// <param name="member">node が指すメンバー。</param>
+	/// <param name="isSelf">自己アクセスかどうか。</param>
+	/// <returns>メンバー。使えない場合は空。</returns>
+	Resolved useMember(Node& node, const Node& member, bool isSelf)
+	{
+		const bool isInstance = isInstanceMember(member);
+		const uint32_t modifiers = (isInstance ? TokenModifierNone : TokenModifierStatic) | (member.has(NodeFlagReadonly) ? TokenModifierReadonly : TokenModifierNone);
+		classify(node, isProperty(member) ? TokenKind::Property : isInstance ? TokenKind::Method : TokenKind::Function,
+			isProperty(member) ? modifiers : TokenModifierNone);
+		if (!canAccess(member, *memberClasses_.at(&member), isSelf)) {
+			reportInaccessibleMember(node.namePosition, member);
+			return {};
+		}
+		if (isSelf && isInstance && !requireInstance(node)) return {};
+		node.declaration = &member;
+		if (!isProperty(member)) {
+			const Definition& definition = *methods_.at(&member);
+			if (reportMissingLibrary(node, definition)) return {};
+			if (isSelf && isInstance) requireInitialized(node, "メソッド '" + member.text + "'");
+			return { nullptr, &definition, {} };
+		}
+		if (const std::string_view missing = member.kind == NodeKind::ReferenceProperty ? missingLibraryOf(*member.children[0]) : std::string_view(); !missing.empty()) {
+			reportMissingLibrary(node, member.text, missing);
+			return {};
+		}
+		if (isSelf && isInstance) checkPropertyState(node, member);
+		return { nullptr, nullptr, member.type };
+	}
+
+	/// <summary>自分のプロパティが、初期化も所有権の移動も終わっていない状態で使われていないことを調べる。</summary>
+	void checkPropertyState(const Node& node, const Node& property)
+	{
+		if (property.has(NodeFlagAccessor)) {
+			requireInitialized(node, "アクセサ付きプロパティ '" + property.text + "'");
+			return;
+		}
+		if (!state_.isReachable || !state_.items.contains(&property)) return;
+		if (body_ != BodyKind::Constructor) {
+			reportUsedAfterMove(node);
+		} else if (&node != initializationTarget_) {
+			report(ErrorCode::UsedBeforeInitialization, node.position, "プロパティ '" + property.text + "' を、初期化する前に使っています");
+		}
+	}
+
+	/// <summary>所有権を移した後の変数を使っていることを報告する。</summary>
+	void reportUsedAfterMove(const Node& node)
+	{
+		report(ErrorCode::UsedAfterMove, node.position, "'" + node.text + "' は、所有権を移した後なので使えません");
+	}
+
+	/// <summary>this の型を返す。使えない場合は報告し、Unknown を返す。</summary>
+	Type thisType(Node& node)
+	{
+		return requireInstance(node) ? Type(ValueType::Class, *class_) : ValueType::Unknown;
 	}
 
 	// ---- 名前 ----
@@ -949,15 +1816,21 @@ private:
 	bool reportMissingLibrary(const Node& node, const Definition& definition)
 	{
 		if (definition.missingLibrary.empty()) return false;
-		report(ErrorCode::MissingReference, node.position, "'" + definition.node->text + "' が使う型を決められません。"
-			+ (definition.missingLibrary == "?" ? "参照する DLL どうしの宣言が合っていません" : "DLL '" + std::string(definition.missingLibrary) + "' を -r で指定してください"));
+		reportMissingLibrary(node, definition.node->text, definition.missingLibrary);
 		return true;
+	}
+
+	/// <summary>名前の指すものを使うために必要な DLL を、参照していないことを報告する。</summary>
+	void reportMissingLibrary(const Node& node, const std::string& name, std::string_view library)
+	{
+		report(ErrorCode::MissingReference, node.position, "'" + name + "' が使う型を決められません。"
+			+ (library == "?" ? "参照する DLL どうしの宣言が合っていません" : "DLL '" + std::string(library) + "' を -r で指定してください"));
 	}
 
 	/// <summary>定義の使用箇所のトークンに種類を付ける。</summary>
 	void classifyDefinition(const Node& node, const Definition& definition)
 	{
-		classify(node, isStruct(*definition.node) ? TokenKind::Struct : isEnum(*definition.node) ? TokenKind::Enum : TokenKind::Function);
+		classify(node, isFunction(definition) ? TokenKind::Function : typeTokenKind(*definition.node));
 	}
 
 	/// <summary>候補が複数あり、名前が指すものを決められないことを報告する。</summary>
@@ -985,8 +1858,10 @@ private:
 		if (const Local* local = findLocal(node.text)) {
 			classifyLocal(node, *local);
 			node.declaration = local->declaration;
+			if (state_.isReachable && state_.items.contains(local->declaration)) reportUsedAfterMove(node);
 			return { local, nullptr, {} };
 		}
+		if (const Node* const member = findOwnMember(node.text)) return useMember(node, *member, true);
 
 		const DefinitionMatch match = findVisible(node.text);
 		if (match.isAmbiguous) {
@@ -1022,12 +1897,20 @@ private:
 			base = base->children[0];
 		}
 
-		if (base->kind != NodeKind::Name || findLocal(base->text)) return resolveFields(*base, members);
+		if (base->kind != NodeKind::Name || findLocal(base->text) || findOwnMember(base->text)) return resolveFields(*base, members);
 
 		std::string packageName = base->text;
 		std::string enumPackageName;
+		// 「クラス名.メンバー」と「パッケージ名.クラス名.メンバー」。後ろに、メンバーの値のメンバーが続いてもよい
+		DefinitionMatch classMatch = findVisible(base->text);
+		if (classMatch.definition && !isClass(*classMatch.definition->node)) classMatch = {};
+		size_t classMember = members.size() - 1; // members の中での、クラスのメンバーの番号
 		for (size_t i = members.size() - 1; i > 0; --i) {
 			if (i == 1) enumPackageName = packageName;
+			if (const DefinitionMatch found = findDefinition(packageName, members[i]->text); found.definition && isClass(*found.definition->node)) {
+				classMatch = { found.definition, found.isAmbiguous || classMatch.definition };
+				classMember = i - 1;
+			}
 			packageName += '.';
 			packageName += members[i]->text;
 		}
@@ -1038,7 +1921,8 @@ private:
 		const DefinitionMatch enumMatch = isQualifiedEnum ? findDefinition(enumPackageName, enumName.text) : findVisible(enumName.text);
 		const bool hasEnum = enumMatch.definition && (enumMatch.isAmbiguous || isEnum(*enumMatch.definition->node));
 		const std::string name = packageName + "." + node.text;
-		if (match.isAmbiguous || (hasEnum && (match.definition || enumMatch.isAmbiguous))) {
+		if (match.isAmbiguous || (hasEnum && (match.definition || enumMatch.isAmbiguous))
+			|| (classMatch.definition && (match.definition || hasEnum || classMatch.isAmbiguous))) {
 			reportAmbiguous(node, name);
 			return {};
 		}
@@ -1061,6 +1945,10 @@ private:
 			node.declaration = member;
 			return { nullptr, nullptr, member->type };
 		}
+		if (classMatch.definition) {
+			if (classMember + 1 < members.size()) classifyPackage(classMember + 1);
+			return resolveClassMember(*classMatch.definition->node, members, classMember);
+		}
 		if (!match.definition) {
 			if (isInternalOfReference(packageName, node.text)) {
 				reportInaccessible(node, name);
@@ -1078,25 +1966,73 @@ private:
 		return { nullptr, match.definition, {} };
 	}
 
-	/// <summary>値のフィールドを順にたどる。</summary>
+	/// <summary>「クラス名.メンバー」の形の名前が指すものを探す。</summary>
+	/// <param name="owner">クラス。</param>
+	/// <param name="members">Member のノード。外側（最後の名前）が先頭。</param>
+	/// <param name="index">members の中での、クラスのメンバーの番号。</param>
+	Resolved resolveClassMember(const Node& owner, const std::vector<Node*>& members, size_t index)
+	{
+		Node& node = *members[index];
+		classify(*node.children[0], TokenKind::Class);
+		const Node* const member = findMember(owner, node.text);
+		if (!member || isInstanceMember(*member)) {
+			report(ErrorCode::NameNotFound, node.namePosition, member ? "'" + node.text + "' はインスタンスのメンバーなので、オブジェクトを通して参照してください"
+				: "クラス '" + owner.text + "' にメンバー '" + node.text + "' はありません");
+			return {};
+		}
+		const Resolved resolved = useMember(node, *member, false);
+		if (index == 0) return resolved;
+		node.type = nameType(node, resolved);
+		return resolveChain(node.type, false, members, index);
+	}
+
+	/// <summary>値のメンバーを順にたどる。</summary>
 	/// <param name="base">最初の値の式。</param>
-	/// <param name="members">Member のノード。外側（最後のフィールド）が先頭。</param>
+	/// <param name="members">Member のノード。外側（最後のメンバー）が先頭。</param>
 	Resolved resolveFields(Node& base, const std::vector<Node*>& members)
 	{
-		Type type = checkValue(base);
-		for (auto item = members.rbegin(); item != members.rend(); ++item) {
+		Node& inner = withoutParentheses(base);
+		if (inner.kind == NodeKind::This) {
+			inner.type = thisType(inner);
+			return resolveChain(inner.type, true, members, members.size());
+		}
+		const Type type = checkValue(base);
+		checkReceiver(base, Receiver::Use);
+		return resolveChain(type, false, members, members.size());
+	}
+
+	/// <summary>値のメンバーを順にたどる。</summary>
+	/// <param name="type">最初の値の型。</param>
+	/// <param name="isSelf">最初の値が this かどうか。</param>
+	/// <param name="members">Member のノード。外側（最後のメンバー）が先頭。</param>
+	/// <param name="count">たどる数。members の先頭から数える。</param>
+	Resolved resolveChain(Type type, bool isSelf, const std::vector<Node*>& members, size_t count)
+	{
+		Resolved resolved;
+		for (size_t i = count; i > 0; --i) {
 			if (type == ValueType::Unknown) return {};
-			Node& member = **item;
-			const Node* const field = type.kind == ValueType::Struct ? findField(type.declaration, member.text) : nullptr;
+			Node& member = *members[i - 1];
+			const Node* const field = type.kind == ValueType::Struct ? findField(type.declaration, member.text)
+				: type.kind == ValueType::Class ? findMember(*type.declaration, member.text) : nullptr;
 			if (!field) {
 				report(ErrorCode::NameNotFound, member.namePosition, quoted(type) + " にメンバー '" + member.text + "' はありません");
 				return {};
 			}
-			classify(member, TokenKind::Property);
-			member.declaration = field;
-			member.type = type = field->type;
+			if (type.kind == ValueType::Struct) {
+				classify(member, TokenKind::Property);
+				member.declaration = field;
+				resolved = { nullptr, nullptr, field->type };
+			} else if (!isInstanceMember(*field)) {
+				report(isSelf ? ErrorCode::StaticThroughThis : ErrorCode::NameNotFound, member.namePosition,
+					"'" + member.text + "' はインスタンスに属さないので、'" + type.declaration->text + "." + member.text + "' と書いて参照してください");
+				return {};
+			} else {
+				resolved = useMember(member, *field, isSelf);
+			}
+			isSelf = false;
+			if (i > 1) member.type = type = nameType(member, resolved);
 		}
-		return { nullptr, nullptr, type };
+		return resolved;
 	}
 
 	// ---- 式 ----
@@ -1157,8 +2093,20 @@ private:
 			return ifExpressionType(node, expected);
 		case NodeKind::StructInitializer:
 			return structInitializerType(node, expected);
+		case NodeKind::This:
+			if (const Type type = thisType(node); type != ValueType::Unknown) {
+				requireInitialized(node, "this");
+				return type;
+			}
+			return ValueType::Unknown;
+		case NodeKind::New:
+			return newType(node, expected);
+		case NodeKind::Move:
+			return moveType(node);
 		case NodeKind::SizeOf:
-			resolveType(*node.children[0]);
+			if (const Type type = resolveType(*node.children[0]); type.kind == ValueType::Class) {
+				report(ErrorCode::SizeOfClass, node.children[0]->position, "sizeof にクラス " + quoted(type) + " は指定できません");
+			}
 			return ValueType::Int64;
 		case NodeKind::AddressOf:
 			return addressOfType(node);
@@ -1238,7 +2186,6 @@ private:
 		}
 
 		const Type type = checkValue(operand);
-		if (op == "$") return ValueType::Unknown; // 未対応の構文として、構文解析で報告済み
 		if (type == ValueType::Unknown) return type;
 		if (op == "!") {
 			if (type == ValueType::Bool) return type;
@@ -1269,38 +2216,105 @@ private:
 	/// <summary>インクリメントまたはデクリメントの型を返す。</summary>
 	Type incrementType(Node& node)
 	{
-		const Type type = checkTarget(*node.children[0]);
+		const Type type = checkTarget(*node.children[0], false).type;
 		if (type == ValueType::Unknown || isInteger(type)) return type;
 		reportOperand(ErrorCode::IncrementOperand, node, "整数", type);
 		return ValueType::Unknown;
 	}
 
-	/// <summary>代入や ++・-- の対象を調べ、型を返す。</summary>
-	Type checkTarget(Node& target)
+	/// <summary>代入や ++・-- の対象を調べる。</summary>
+	/// <param name="target">対象の式。</param>
+	/// <param name="isInitialization">元の値を読まずに、全体を書き換えるかどうか。</param>
+	Target checkTarget(Node& target, bool isInitialization)
 	{
 		Node& node = withoutParentheses(target);
-		// 「a.b.c」の場合は、先頭の変数を変更できるかどうかで決まる
-		const Node* root = &node;
-		while (root->kind == NodeKind::Member || root->kind == NodeKind::Parenthesized) root = root->children[0];
-		const Local* const local = root->kind == NodeKind::Name ? findLocal(root->text) : nullptr;
-		if (!local && node.kind == NodeKind::Name) {
-			if (resolveName(node).definition) reportNotAssignable(node);
-			return ValueType::Unknown;
+		if (node.kind == NodeKind::This) {
+			report(ErrorCode::ThisModified, node.position, "this は変更できません");
+			return {};
 		}
-		const Type type = checkValue(node);
-		if (type == ValueType::Unknown) return type;
-		if (!local) {
+		initializationTarget_ = isInitialization ? &node : nullptr;
+		if (node.kind == NodeKind::Name) {
+			const Resolved resolved = resolveName(node);
+			if (resolved.definition) reportNotAssignable(node);
+			node.type = resolved.definition ? ValueType::Unknown : nameType(node, resolved);
+		} else {
+			checkValue(node);
+		}
+		initializationTarget_ = nullptr;
+		if (node.type == ValueType::Unknown) return {};
+
+		// 構造体のフィールドの場合は、構造体を持つ変数またはプロパティを変更できるかどうかで決まる
+		const Node* storage = &node;
+		while (storage->kind == NodeKind::Member && storage->declaration->kind == NodeKind::Field) storage = &withoutParentheses(*storage->children[0]);
+		const bool isField = storage != &node;
+		const Node* const declaration = storage->kind == NodeKind::Name || storage->kind == NodeKind::Member ? storage->declaration : nullptr;
+		if (!declaration || (!isProperty(*declaration) && declaration->kind != NodeKind::Variable && declaration->kind != NodeKind::Parameter)) {
 			reportNotAssignable(node);
-			return ValueType::Unknown;
+			return {};
 		}
-		if (local->isConst) {
-			report(local->isParameter ? ErrorCode::ConstParameterModified : ErrorCode::ConstVariableModified, node.position,
-				std::string("const の") + (local->isParameter ? "引数" : "変数") + " '" + root->text + "' は変更できません");
+		if (isProperty(*declaration)) {
+			if (!checkPropertyTarget(node, *storage, *declaration, isField)) return {};
+		} else if (declaration->isConst) {
+			const bool isParameter = declaration->kind == NodeKind::Parameter;
+			report(isParameter ? ErrorCode::ConstParameterModified : ErrorCode::ConstVariableModified, node.position,
+				std::string("const の") + (isParameter ? "引数" : "変数") + " '" + declaration->text + "' は変更できません");
 		}
 		for (Node* outer = &target; outer != &node; outer = outer->children[0]) {
-			outer->type = type;
+			outer->type = node.type;
 		}
-		return type;
+		return { node.type, isField ? nullptr : declaration, rootOf(node) };
+	}
+
+	/// <summary>代入や ++・-- の対象になるプロパティが、変更できることを調べる。</summary>
+	/// <param name="node">対象の式の全体。</param>
+	/// <param name="storage">プロパティを指す Name または Member。</param>
+	/// <param name="property">プロパティの宣言。</param>
+	/// <param name="isField">プロパティの値の、構造体のフィールドを変更するかどうか。</param>
+	/// <returns>変更できる場合は true。</returns>
+	bool checkPropertyTarget(const Node& node, const Node& storage, const Node& property, bool isField)
+	{
+		const bool isSelf = isSelfAccess(storage);
+		if (property.has(NodeFlagAccessor)) {
+			const Node* const setter = property.children[3];
+			if (isField) {
+				// get が返した値の複製を書き換えるだけになる
+				reportNotAssignable(node);
+			} else if (!setter) {
+				reportReadonly(node, property);
+			} else if (canAccess(*setter, *memberClasses_.at(&property), isSelf)) {
+				return true;
+			} else {
+				report(ErrorCode::InaccessibleName, node.position, "プロパティ '" + property.text + "' の set は、アクセス修飾子によって、ここからは参照できません");
+			}
+			return false;
+		}
+		if (!property.has(NodeFlagReadonly)) return true;
+		if (property.has(NodeFlagStatic)) {
+			reportReadonly(node, property);
+			return false;
+		}
+		if (isSelf && body_ == BodyKind::Constructor) return true;
+		report(ErrorCode::ReadonlyInitialization, node.position, "readonly のプロパティ '" + property.text + "' に代入できるのは、自分のクラスのコンストラクタの本体だけです");
+		return false;
+	}
+
+	/// <summary>読み取り専用のプロパティを変更していることを報告する。</summary>
+	void reportReadonly(const Node& node, const Node& property)
+	{
+		report(ErrorCode::ReadonlyPropertyModified, node.position, "プロパティ '" + property.text + "' は読み取り専用です");
+	}
+
+	/// <summary>「a.b.c」の形の式の先頭にある、変数または自分のプロパティの宣言を返す。無い場合は nullptr。</summary>
+	static const Node* rootOf(Node& node)
+	{
+		const Node* member = nullptr;
+		Node* current = &node;
+		while (current->kind == NodeKind::Member) {
+			member = current;
+			current = &withoutParentheses(*current->children[0]);
+		}
+		if (current->kind == NodeKind::Name) return current->declaration;
+		return current->kind == NodeKind::This && member ? member->declaration : nullptr;
 	}
 
 	/// <summary>変更できない式を変更していることを報告する。</summary>
@@ -1320,10 +2334,23 @@ private:
 		}
 		Type type = checkValue(*first);
 		for (auto item = chain.rbegin(); item != chain.rend(); ++item) {
-			const Type right = checkValue(*(*item)->children[1]);
+			const Type right = checkRight(*(*item)->children[1], (*item)->text);
 			type = binaryType(**item, (*item)->text, type, right);
 			(*item)->type = type;
 		}
+		return type;
+	}
+
+	/// <summary>二項演算または代入の、右側の式を調べる。評価されない場合があるときは、両方の場合を合わせた状態にする。</summary>
+	/// <param name="node">右側の式。</param>
+	/// <param name="op">演算子。複合代入の場合は '=' を除いたもの。</param>
+	/// <param name="expected">値を受け取る型。決まらない場合は None。</param>
+	Type checkRight(Node& node, std::string_view op, Type expected = {})
+	{
+		if (op != "&&" && op != "||") return checkValue(node, expected);
+		FlowState skipped = state_;
+		const Type type = checkValue(node, expected);
+		state_ = join(std::move(state_), std::move(skipped));
 		return type;
 	}
 
@@ -1340,6 +2367,8 @@ private:
 				reportOperandPair(ErrorCode::EqualityTypeMismatch, node, left, right, " が異なります");
 			} else if (left == right && left.kind == ValueType::Struct) {
 				report(ErrorCode::StructComparison, node.namePosition, "構造体 " + quoted(left) + " どうしは比較できません");
+			} else if (left == right && left.kind == ValueType::Class) {
+				report(ErrorCode::StructComparison, node.namePosition, "クラス " + quoted(left) + " どうしは比較できません");
 			}
 			return ValueType::Bool;
 		}
@@ -1420,13 +2449,28 @@ private:
 	/// <summary>代入の型を返す。</summary>
 	Type assignmentType(Node& node)
 	{
-		const Type left = checkTarget(*node.children[0]);
-		const Type right = checkValue(*node.children[1], node.text == "=" ? left : Type());
-		if (node.text == "=") {
-			checkAssignable(*node.children[1], right, left);
+		const bool isPlain = node.text == "=";
+		const std::string_view op = std::string_view(node.text).substr(0, node.text.size() - 1);
+		Node& value = *node.children[1];
+		const Target target = checkTarget(*node.children[0], isPlain);
+		const Type left = target.type;
+		const bool wasUsable = target.root && !state_.items.contains(target.root);
+		const Type right = checkRight(value, op, isPlain ? left : Type());
+		if (wasUsable && state_.items.erase(target.root) != 0) {
+			report(ErrorCode::MoveToSelf, value.position, "代入先の '" + target.root->text + "' の所有権を、右側の式で移しています");
+		}
+		// 値の誤りなどは別に報告するので、初期化していないことは重ねて報告しない
+		if (body_ == BodyKind::Constructor && target.declaration && target.root == target.declaration && isProperty(*target.declaration)) {
+			state_.items.erase(target.declaration);
+		}
+		if (isPlain) {
+			if (checkAssignable(value, right, left) && target.declaration) {
+				const Node& declaration = *target.declaration;
+				checkReceiver(value, declaration.has(NodeFlagOwner) ? Receiver::OwnerVariable
+					: declaration.has(NodeFlagAccessor) ? Receiver::Use : Receiver::BorrowerVariable);
+			}
 			return left;
 		}
-		const std::string_view op = std::string_view(node.text).substr(0, node.text.size() - 1);
 		const Type result = binaryType(node, op, left, right);
 		// 論理演算の結果は必ず bool で、左側が bool でない場合は報告済み
 		if (result != ValueType::Bool && !canConvert(result, left)) {
@@ -1456,7 +2500,7 @@ private:
 			const Type type = checkValue(argument, function && i < function->parameters.size() ? function->parameters[i] : ValueType::Unknown);
 			if (!isCountCorrect) continue;
 			if (canConvert(type, function->parameters[i])) {
-				argument.convertedType = function->parameters[i];
+				checkArgument(argument, *function, i);
 			} else {
 				report(ErrorCode::ArgumentTypeMismatch, argument.position,
 					"引数の型 " + quoted(function->parameters[i]) + " へ、" + quoted(type) + " から暗黙的に変換できません");
@@ -1481,6 +2525,7 @@ private:
 	{
 		const Type to = resolveType(*node.children[0]);
 		const Type from = checkValue(*node.children[1]);
+		checkReceiver(*node.children[1], Receiver::Use);
 		if (!canCast(from, to)) {
 			report(ErrorCode::InvalidCast, node.position, quoted(from) + " から " + quoted(to) + " へは変換できません");
 		}
@@ -1518,13 +2563,19 @@ private:
 	Type addressOfType(Node& node)
 	{
 		Node& target = *node.children[0];
-		if (const Local* const local = findLocal(target.text)) {
+		const Node* const member = findOwnMember(target.text);
+		const Local* const local = findLocal(target.text);
+		if (!local && member && member->kind != NodeKind::ClassFunction) {
+			report(ErrorCode::NameNotFound, target.position, "メソッドとプロパティに addressof は使えません");
+			return ValueType::Unknown;
+		}
+		if (local) {
 			const DefinitionMatch match = findVisible(target.text);
 			if (local->isParameter) {
 				report(ErrorCode::AddressOfParameter, target.position, "引数 '" + target.text + "' に addressof は使えません");
 				return ValueType::Unknown;
 			}
-			if (match.definition && isFunction(*match.definition)) {
+			if ((member && member->kind == NodeKind::ClassFunction) || (match.definition && isFunction(*match.definition))) {
 				report(ErrorCode::AmbiguousAddressOf, target.position, "'" + target.text + "' は変数と関数の両方にあり、addressof の対象を決められません");
 				return ValueType::Unknown;
 			}
@@ -1553,6 +2604,11 @@ private:
 	const std::vector<Reference>& references_;
 	const Options& options_;
 	std::deque<Definition> definitions_;
+	std::deque<Definition> memberDefinitions_; // クラスのメソッド・関数・コンストラクタ
+	std::unordered_map<const Node*, ClassInfo> classes_;
+	std::unordered_map<const Node*, const Definition*> methods_; // メソッドとクラスの関数の宣言から、定義を探す
+	std::unordered_map<const Node*, const Node*> memberClasses_; // メンバーから、宣言したクラスを探す
+	std::unordered_map<const Node*, std::string_view> missingTypes_; // 参照していない DLL の型を使うノードと、DLL のファイル名
 	std::map<std::string_view, Package, std::less<>> packages_;
 	std::map<std::string_view, std::unordered_map<std::string_view, ReferencedDefinition>, std::less<>> referencedPackages_;
 	std::vector<std::vector<std::string_view>> visiblePackages_;
@@ -1561,8 +2617,13 @@ private:
 	// 処理中のソースと関数の状態
 	size_t sourceIndex_ = 0;
 	const Definition* function_ = nullptr;
+	const Node* class_ = nullptr; // 調べている本体を持つクラス
+	BodyKind body_ = BodyKind::Function;
 	std::vector<Scope> scopes_;
-	std::vector<bool> loops_; // 繰り返しごとの、それを終了する break があるかどうか
+	std::vector<Loop> loops_;
+	FlowState state_;
+	FlowState exitState_; // コンストラクタの、すべての return を合わせた状態
+	const Node* initializationTarget_ = nullptr; // 元の値を読まずに代入する対象
 	int depth_ = 0;
 };
 

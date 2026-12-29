@@ -7,14 +7,16 @@
 #include <tuple>
 
 #include "errors.h"
+#include "layout.h"
 
 namespace yc {
 namespace {
 
 constexpr std::string_view magic = "YLANGMD1";
-// 構造体・列挙を宣言していない場合は、古い yc でも読めるように 1 のままにする
+// 新しい種類の宣言を使っていない場合は、古い yc でも読めるように、前のバージョンのままにする
 constexpr uint16_t functionMajorVersion = 1;
 constexpr uint16_t typeMajorVersion = 2;
+constexpr uint16_t classMajorVersion = 3;
 constexpr uint16_t minorVersion = 0;
 constexpr size_t headerSize = 24;
 
@@ -23,9 +25,26 @@ constexpr uint16_t functionKind = 2;
 constexpr uint16_t structKind = 3;
 constexpr uint16_t enumKind = 4;
 constexpr uint16_t externalTypeKind = 5;
+constexpr uint16_t classKind = 6;
 
-constexpr uint8_t publicVisibility = 1;
-constexpr uint8_t internalVisibility = 3;
+// 引数のレコードの isConst
+constexpr uint8_t constParameter = 1;
+constexpr uint8_t ownerParameter = 2;
+
+// 関数のレコードの hasReturnType
+constexpr uint8_t noReturnType = 0;
+constexpr uint8_t borrowedReturnType = 1;
+constexpr uint8_t ownedReturnType = 2;
+
+// プロパティの flags
+constexpr uint8_t ownerProperty = 1;
+constexpr uint8_t staticProperty = 2;
+constexpr uint8_t readonlyProperty = 4;
+constexpr uint8_t accessorProperty = 8;
+constexpr uint8_t settableProperty = 16;
+
+// メソッドの flags
+constexpr uint8_t classFunction = 1;
 
 /// <summary>名前の順に並べた宣言。</summary>
 using Declarations = std::map<std::string_view, const yca::INode*>;
@@ -36,6 +55,8 @@ struct Package {
 	Declarations structures;
 	/// <summary>列挙。</summary>
 	Declarations enumerations;
+	/// <summary>クラス。</summary>
+	Declarations classes;
 	/// <summary>関数。</summary>
 	Declarations functions;
 };
@@ -75,38 +96,22 @@ void appendRecord(std::string& output, uint16_t kind, std::string_view payload)
 	output += payload;
 }
 
-/// <summary>記録するプリミティブ型の名前を返す。参照側のオプションで意味が変わらないように、エイリアスではなく実際の型の名前にする。</summary>
-std::string_view primitiveTypeName(yca::ValueType type)
+/// <summary>アクセス修飾子を表す番号を返す。</summary>
+uint8_t visibilityOf(yca::Access access)
 {
-	using yca::ValueType;
-	switch (type) {
-	case ValueType::Int8: return "int8";
-	case ValueType::Int16: return "int16";
-	case ValueType::Int32: return "int32";
-	case ValueType::Int64: return "int64";
-	case ValueType::UInt8: return "uint8";
-	case ValueType::UInt16: return "uint16";
-	case ValueType::UInt32: return "uint32";
-	case ValueType::UInt64: return "uint64";
-	case ValueType::Float: return "float";
-	case ValueType::Double: return "double";
-	case ValueType::Bool: return "bool";
-	case ValueType::Char8: return "char8";
-	case ValueType::Char16: return "char16";
-	case ValueType::Char32: return "char32";
-	case ValueType::String8: return "string8";
-	case ValueType::String16: return "string16";
-	case ValueType::String32: return "string32";
-	case ValueType::Handle: return "handle";
-	case ValueType::Struct:
-	case ValueType::Enum:
-	case ValueType::VariablePointer:
-	case ValueType::FunctionPointer:
-	case ValueType::None:
-	case ValueType::Unknown:
-		break;
+	switch (access) {
+	case yca::Access::Public: return 1;
+	case yca::Access::Publicted: return 2;
+	case yca::Access::Internal: return 3;
+	case yca::Access::Protected: return 4;
+	case yca::Access::Intected: return 5;
+	case yca::Access::Instance: return 6;
+	case yca::Access::Inside: return 7;
+	case yca::Access::Private: return 8;
+	case yca::Access::Owner: return 9;
+	case yca::Access::None: break;
 	}
-	throw FatalError(ExitCode::InternalError, "内部エラーが発生しました（メタデータに記録できない型です）");
+	throw FatalError(ExitCode::InternalError, "内部エラーが発生しました（アクセス修飾子が決まっていません）");
 }
 
 /// <summary>宣言の内容から、レコードの payload を作る。</summary>
@@ -122,23 +127,8 @@ public:
 	/// <param name="function">Function のノード。</param>
 	std::string function(uint32_t packageIndex, const yca::INode& function)
 	{
-		const yca::INode& parameters = *function.getChild(0);
-		const yca::INode* const returnType = function.getChild(1);
-		if (parameters.getChildCount() > UINT16_MAX) {
-			throw FatalError(ExitCode::InternalError, "関数 '" + std::string(textOf(function)) + "' の引数が多すぎるため、メタデータを作成できません（上限は "
-				+ std::to_string(UINT16_MAX) + " 個）");
-		}
-
 		std::string payload = begin(packageIndex, function);
-		append(payload, static_cast<uint8_t>(returnType ? 1 : 0));
-		append(payload, static_cast<uint16_t>(parameters.getChildCount()));
-		if (returnType) appendType(payload, *returnType);
-		for (uint32_t i = 0; i < parameters.getChildCount(); ++i) {
-			const yca::INode& parameter = *parameters.getChild(i);
-			appendString(payload, textOf(parameter));
-			append(payload, static_cast<uint8_t>(parameter.isConstant() ? 1 : 0));
-			appendType(payload, parameter);
-		}
+		appendSignature(payload, function);
 		return payload;
 	}
 
@@ -175,6 +165,69 @@ public:
 		return payload;
 	}
 
+	/// <summary>クラスレコードの payload を作る。</summary>
+	/// <param name="packageIndex">所属パッケージのレコード番号。</param>
+	/// <param name="declaration">Class のノード。</param>
+	std::string classRecord(uint32_t packageIndex, const yca::INode& declaration)
+	{
+		usesClasses_ = true;
+		std::string payload = begin(packageIndex, declaration);
+		append(payload, uint8_t{ 0 }); // 継承元の有無
+		append(payload, static_cast<uint32_t>(layouts_.ofObject(declaration).size));
+		append(payload, uint32_t{ 0 }); // 実装したインタフェースの数
+
+		std::string properties;
+		std::string constructors;
+		std::string methods;
+		uint32_t propertyCount = 0;
+		uint32_t constructorCount = 0;
+		uint32_t methodCount = 0;
+		for (uint32_t i = 1; i < declaration.getChildCount(); ++i) {
+			const yca::INode& member = *declaration.getChild(i);
+			switch (member.getKind()) {
+			case yca::NodeKind::Property:
+				appendProperty(properties, declaration, member);
+				++propertyCount;
+				break;
+			case yca::NodeKind::Constructor:
+				append(constructors, visibilityOf(member.getAccess()));
+				append(constructors, parameterCountOf(member));
+				appendParameters(constructors, member);
+				++constructorCount;
+				break;
+			case yca::NodeKind::Method:
+			case yca::NodeKind::ClassFunction:
+				appendString(methods, textOf(member));
+				append(methods, visibilityOf(member.getAccess()));
+				append(methods, member.getKind() == yca::NodeKind::ClassFunction ? classFunction : uint8_t{ 0 });
+				appendSignature(methods, member);
+				++methodCount;
+				break;
+			default:
+				break;
+			}
+		}
+		if (constructorCount == 0) {
+			// 省略した場合は、引数の無い public なコンストラクタがある
+			append(constructors, visibilityOf(yca::Access::Public));
+			append(constructors, uint16_t{ 0 });
+			constructorCount = 1;
+		}
+		append(payload, propertyCount);
+		payload += properties;
+		append(payload, constructorCount);
+		payload += constructors;
+		append(payload, methodCount);
+		payload += methods;
+		return payload;
+	}
+
+	/// <summary>ここまでに、クラスを宣言または使用したかどうかを返す。</summary>
+	bool usesClasses() const
+	{
+		return usesClasses_;
+	}
+
 	/// <summary>ここまでに使われた、別の DLL の型を返す。</summary>
 	const ExternalTypes& externalTypes() const
 	{
@@ -182,14 +235,63 @@ public:
 	}
 
 private:
-	/// <summary>関数・構造体・列挙に共通の、先頭の項目を作る。</summary>
+	/// <summary>関数と型に共通の、先頭の項目を作る。</summary>
 	static std::string begin(uint32_t packageIndex, const yca::INode& declaration)
 	{
 		std::string payload;
 		append(payload, packageIndex);
 		appendString(payload, textOf(declaration));
-		append(payload, declaration.getAccess() == yca::Access::Public ? publicVisibility : internalVisibility);
+		append(payload, visibilityOf(declaration.getAccess()));
 		return payload;
+	}
+
+	/// <summary>引数の数を返す。多すぎる場合は FatalError を投げる。</summary>
+	/// <param name="function">最初の子が ParameterList のノード。</param>
+	static uint16_t parameterCountOf(const yca::INode& function)
+	{
+		const uint32_t count = function.getChild(0)->getChildCount();
+		if (count > UINT16_MAX) {
+			throw FatalError(ExitCode::InternalError, "関数 '" + std::string(textOf(function)) + "' の引数が多すぎるため、メタデータを作成できません（上限は "
+				+ std::to_string(UINT16_MAX) + " 個）");
+		}
+		return static_cast<uint16_t>(count);
+	}
+
+	/// <summary>関数・メソッドの戻り値と引数を追加する。</summary>
+	void appendSignature(std::string& payload, const yca::INode& function)
+	{
+		const yca::INode* const returnType = function.getChild(1);
+		append(payload, !returnType ? noReturnType : hasFlag(function, yca::NodeFlagOwner) ? ownedReturnType : borrowedReturnType);
+		append(payload, parameterCountOf(function));
+		if (returnType) appendType(payload, *returnType);
+		appendParameters(payload, function);
+	}
+
+	/// <summary>引数の列を追加する。</summary>
+	/// <param name="function">最初の子が ParameterList のノード。</param>
+	void appendParameters(std::string& payload, const yca::INode& function)
+	{
+		const yca::INode& parameters = *function.getChild(0);
+		for (uint32_t i = 0; i < parameters.getChildCount(); ++i) {
+			const yca::INode& parameter = *parameters.getChild(i);
+			appendString(payload, textOf(parameter));
+			append(payload, static_cast<uint8_t>((parameter.isConstant() ? constParameter : 0) | (hasFlag(parameter, yca::NodeFlagOwner) ? ownerParameter : 0)));
+			appendType(payload, parameter);
+		}
+	}
+
+	/// <summary>プロパティを追加する。</summary>
+	void appendProperty(std::string& payload, const yca::INode& declaration, const yca::INode& property)
+	{
+		const yca::INode* const setter = property.getChild(3);
+		const auto bit = [&](yca::NodeFlag flag, uint8_t value) { return hasFlag(property, flag) ? value : 0; };
+		appendString(payload, textOf(property));
+		append(payload, visibilityOf(property.getAccess()));
+		appendType(payload, property);
+		append(payload, static_cast<uint8_t>(bit(yca::NodeFlagOwner, ownerProperty) | bit(yca::NodeFlagStatic, staticProperty)
+			| bit(yca::NodeFlagReadonly, readonlyProperty) | bit(yca::NodeFlagAccessor, accessorProperty) | (setter ? settableProperty : 0)));
+		append(payload, visibilityOf((setter ? *setter : property).getAccess()));
+		append(payload, isStoredProperty(property) ? static_cast<uint32_t>(layouts_.propertyOffset(declaration, property)) : uint32_t{ 0 });
 	}
 
 	/// <summary>式や宣言のノードが表す型の名前を追加する。</summary>
@@ -200,13 +302,16 @@ private:
 			appendString(payload, primitiveTypeName(node.getType()));
 			return;
 		}
+		if (isClass(*declaration)) usesClasses_ = true;
 		const TypeOwner& owner = program_.ownerOf(*declaration);
-		appendString(payload, std::string(owner.package) + "." + std::string(textOf(*declaration)));
+		appendString(payload, program_.declaredNameOf(*declaration));
 		if (!owner.library.empty()) externalTypes_.emplace(owner.package, textOf(*declaration), owner.library);
 	}
 
 	const Program& program_;
+	Layouts layouts_;
 	ExternalTypes externalTypes_;
+	bool usesClasses_ = false;
 };
 
 /// <summary>すべてのソースのパッケージと宣言を、名前の UTF-8 のバイト順に集める。</summary>
@@ -227,6 +332,9 @@ std::map<std::string_view, Package> collectPackages(const std::vector<const yca:
 				break;
 			case yca::NodeKind::Enum:
 				package->enumerations.emplace(textOf(child), &child);
+				break;
+			case yca::NodeKind::Class:
+				package->classes.emplace(textOf(child), &child);
 				break;
 			case yca::NodeKind::Function:
 				package->functions.emplace(textOf(child), &child);
@@ -253,6 +361,7 @@ std::string createMetadata(const Program& program)
 	std::string packageRecords;
 	std::string structureRecords;
 	std::string enumerationRecords;
+	std::string classRecords;
 	std::string functionRecords;
 	PayloadWriter writer(program);
 	uint32_t packageIndex = 0;
@@ -262,6 +371,7 @@ std::string createMetadata(const Program& program)
 		add(packageRecords, packageKind, payload);
 		for (const auto& [structureName, structure] : package.structures) add(structureRecords, structKind, writer.structure(packageIndex, *structure));
 		for (const auto& [enumerationName, enumeration] : package.enumerations) add(enumerationRecords, enumKind, writer.enumeration(packageIndex, *enumeration));
+		for (const auto& [className, declaration] : package.classes) add(classRecords, classKind, writer.classRecord(packageIndex, *declaration));
 		for (const auto& [functionName, function] : package.functions) add(functionRecords, functionKind, writer.function(packageIndex, *function));
 		++packageIndex;
 	}
@@ -275,9 +385,9 @@ std::string createMetadata(const Program& program)
 	}
 
 	const bool hasTypes = !structureRecords.empty() || !enumerationRecords.empty() || !externalRecords.empty();
-	const std::string records = packageRecords + externalRecords + structureRecords + enumerationRecords + functionRecords;
+	const std::string records = packageRecords + externalRecords + structureRecords + enumerationRecords + classRecords + functionRecords;
 	std::string result(magic);
-	append(result, hasTypes ? typeMajorVersion : functionMajorVersion);
+	append(result, writer.usesClasses() ? classMajorVersion : hasTypes ? typeMajorVersion : functionMajorVersion);
 	append(result, minorVersion);
 	append(result, checkedLength(headerSize + records.size()));
 	append(result, recordCount);

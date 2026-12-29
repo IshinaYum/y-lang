@@ -173,6 +173,8 @@ enum class ValueType : uint32_t {
 	Enum = 21, // 列挙。値は uint32。宣言は INode::getTypeDeclaration
 	VariablePointer = 22, // addressof（変数）の結果
 	FunctionPointer = 23, // addressof（関数）の結果
+	Class = 24, // クラス。値はオブジェクトへのポインタ。宣言は INode::getTypeDeclaration
+	Interface = 25, // インタフェース（未対応）
 };
 
 /// <summary>
@@ -186,12 +188,12 @@ enum class NodeKind : uint32_t {
 	UsingDeclaration = 2, // パッケージ名
 	ImportDeclaration = 3, // DLL のパス [ExternFunction...]
 	ExternFunction = 4, // 関数名 [ParameterList, 戻り値の型?]。detail は as で指定した DLL 内の名前（省略した場合は空）
-	Function = 5, // 関数名 [ParameterList, 戻り値の型?, Block]
+	Function = 5, // 関数名 [ParameterList, 戻り値の型?, Block]。「$」付きの場合は NodeFlagOwner
 	ParameterList = 6, // [Parameter...]
-	Parameter = 7, // 引数名 [型]
+	Parameter = 7, // 引数名 [型]。「$」付きの場合は NodeFlagOwner
 	Type = 8, // 型名 [型引数?]
 	Block = 9, // [文...]。末尾が式そのもの（ExpressionStatement でない）の場合は、それがブロックの値
-	Variable = 10, // 変数名 [型?, 初期値]
+	Variable = 10, // 変数名 [型?, 初期値]。「$」付きの場合は NodeFlagOwner
 	ExpressionStatement = 11, // [式]。セミコロンで終わる式
 	IfStatement = 12, // [条件式, 本体, else の本体?]
 	IfExpression = 13, // [条件式, 値, else の値?]
@@ -217,7 +219,7 @@ enum class NodeKind : uint32_t {
 	Cast = 33, // [型, 式]
 	Error = 34, // 解析できなかった部分
 	Reference = 35, // 参照する DLL のファイル名 [ReferencePackage...]
-	ReferencePackage = 36, // パッケージ名 [ReferenceFunction・ReferenceStruct・ReferenceEnum...]。public な定義だけを含む
+	ReferencePackage = 36, // パッケージ名 [ReferenceFunction・ReferenceStruct・ReferenceEnum・ReferenceClass...]。public な定義だけを含む
 	ReferenceFunction = 37, // 関数名 [ParameterList, 戻り値の型?]
 	Struct = 38, // 構造体名 [継承元の型?, Field...]
 	Field = 39, // フィールド名 [型]
@@ -229,13 +231,50 @@ enum class NodeKind : uint32_t {
 	AddressOf = 45, // [Name]
 	ReferenceStruct = 46, // 構造体名 [継承元の型?, Field...]
 	ReferenceEnum = 47, // 列挙名 [EnumMember...]
+	Class = 48, // クラス名 [BaseList?, メンバー...]。メンバーは Property・Constructor・Destructor・Method・ClassFunction
+	BaseList = 49, // [型...]
+	Property = 50, // プロパティ名 [型, 初期値?, get の Block?, Setter?]。get がある場合は NodeFlagAccessor
+	Setter = 51, // [Parameter（value）, Block?]。参照する DLL の宣言には Block が無い
+	Constructor = 52, // クラス名 [ParameterList, BaseInitializer?, Block]
+	BaseInitializer = 53, // [引数...]
+	Destructor = 54, // クラス名 [Block]
+	Method = 55, // メソッド名 [ParameterList, 戻り値の型?, Block]
+	ClassFunction = 56, // 関数名 [ParameterList, 戻り値の型?, Block]
+	This = 57,
+	New = 58, // [引数...]。getDeclaration は、呼び出すコンストラクタ。クラスがコンストラクタを省略している場合は nullptr
+	Move = 59, // [式]。所有権を移す「$x」（Name または Member）と、所有権を受け取る「$f()」（Call）
+	Interface = 60, // 60〜62 はインタフェースのために予約（未対応）
+	InterfaceMethod = 61,
+	InterfaceProperty = 62,
+	ReferenceClass = 63, // クラス名 [BaseList?, ReferenceProperty・ReferenceConstructor・ReferenceMethod...]。getIntegerValue は、オブジェクトのサイズ
+	ReferenceInterface = 64, // 予約（未対応）
+	ReferenceProperty = 65, // プロパティ名 [型, nullptr, nullptr, Setter?]。getIntegerValue は、オブジェクトの先頭からの位置
+	ReferenceConstructor = 66, // クラス名 [ParameterList]
+	ReferenceMethod = 67, // メソッド名または関数名 [ParameterList, 戻り値の型?]。クラスの関数の場合は NodeFlagStatic
 };
 
-/// <summary>関数・構造体・列挙のアクセス修飾子。</summary>
+/// <summary>アクセス修飾子。Publicted 以降は、クラスのメンバーだけに使う。</summary>
 enum class Access : uint32_t {
 	None = 0,
 	Public = 1,
 	Internal = 2,
+	Publicted = 3,
+	Protected = 4,
+	Intected = 5,
+	Instance = 6,
+	Inside = 7,
+	Private = 8,
+	Owner = 9,
+};
+
+/// <summary>宣言の修飾。ビットを組み合わせて使う。</summary>
+enum NodeFlag : uint32_t {
+	NodeFlagNone = 0,
+	NodeFlagOwner = 1, // 名前に「$」が付いている
+	NodeFlagStatic = 2, // インスタンスに属さない（Property・Setter・ReferenceProperty・ReferenceMethod）
+	NodeFlagReadonly = 4,
+	NodeFlagOverride = 8, // 予約（未対応）
+	NodeFlagAccessor = 16, // 値を保持せず、get と set で読み書きするプロパティ
 };
 
 /// <summary>ソースの中の行と列（1 から。列は Unicode コードポイント数）。</summary>
@@ -261,7 +300,7 @@ public:
 	/// <summary>開始位置を返す。参照する DLL の宣言の場合は、行・列とも 0。</summary>
 	virtual Location getLocation() const noexcept = 0;
 
-	/// <summary>関数・構造体・列挙のアクセス修飾子を返す。</summary>
+	/// <summary>関数・型・クラスのメンバーと、Setter のアクセス修飾子を返す。省略した Setter の場合は、プロパティと同じ値。</summary>
 	virtual Access getAccess() const noexcept = 0;
 
 	/// <summary>const の変数または引数かどうかを返す。</summary>
@@ -273,15 +312,18 @@ public:
 	/// <summary>追加の文字列を返す。意味は NodeKind を参照。</summary>
 	virtual const char* getDetail(uint32_t* length) const noexcept = 0;
 
-	/// <summary>整数リテラルと EnumMember の値を返す。リテラルの直前の単項 - は含まない。</summary>
+	/// <summary>
+	/// 整数リテラルと EnumMember の値を返す。リテラルの直前の単項 - は含まない。
+	/// ReferenceClass と ReferenceProperty の場合は、サイズと位置（NodeKind を参照）。
+	/// </summary>
 	virtual uint64_t getIntegerValue() const noexcept = 0;
 
 	/// <summary>浮動小数リテラルの値を返す。float の場合は、float に丸めた値を返す。</summary>
 	virtual double getFloatValue() const noexcept = 0;
 
 	/// <summary>
-	/// Name・Member・AddressOf が指す宣言（Variable・Parameter・Function・ExternFunction・ReferenceFunction・Field・EnumMember）を返す。
-	/// FieldInitializer の場合は Field を返す。無い場合は nullptr。
+	/// Name・Member・AddressOf が指す宣言（変数、引数、関数、フィールド、列挙のメンバー、プロパティ、メソッド）を返す。
+	/// FieldInitializer の場合は Field、New の場合はコンストラクタを返す。無い場合は nullptr。
 	/// </summary>
 	virtual const INode* getDeclaration() const noexcept = 0;
 
@@ -294,8 +336,14 @@ public:
 	/// <summary>Block の、閉じかっこの位置を返す。それ以外は getLocation と同じ。</summary>
 	virtual Location getEndLocation() const noexcept = 0;
 
-	/// <summary>型が Struct または Enum の場合に、その宣言（Struct・ReferenceStruct・Enum・ReferenceEnum）を返す。それ以外は nullptr。</summary>
+	/// <summary>型が Struct・Enum・Class の場合に、その宣言（Struct・ReferenceStruct・Enum・ReferenceEnum・Class・ReferenceClass）を返す。それ以外は nullptr。</summary>
 	virtual const INode* getTypeDeclaration() const noexcept = 0;
+
+	/// <summary>宣言の修飾（NodeFlag の組み合わせ）を返す。</summary>
+	virtual uint32_t getFlags() const noexcept = 0;
+
+	/// <summary>暗黙変換した後の型の宣言を返す。変換しない場合は getTypeDeclaration と同じ。</summary>
+	virtual const INode* getConvertedTypeDeclaration() const noexcept = 0;
 
 protected:
 	~INode() = default;

@@ -176,13 +176,14 @@ std::string ObjectModule::compile()
 	return { object.data(), object.size() };
 }
 
-void writeImportLibrary(const std::string& library, const std::set<std::string>& functions, const std::string& path)
+void writeImportLibrary(const std::string& library, const ImportedNames& names, const std::string& path)
 {
 	std::vector<llvm::object::COFFShortExport> exports;
-	for (const std::string& name : functions) {
+	for (const auto& [name, isData] : names) {
 		llvm::object::COFFShortExport& item = exports.emplace_back();
 		item.Name = Program::importSymbol(library, name);
 		item.ExportAs = name;
+		item.Data = isData;
 	}
 	if (llvm::Error error = llvm::object::writeImportLibrary(library, path, exports, llvm::COFF::IMAGE_FILE_MACHINE_AMD64, false)) {
 		throw FatalError(ExitCode::InternalError, "インポートライブラリ '" + path + "' を作成できません（" + llvm::toString(std::move(error)) + "）");
