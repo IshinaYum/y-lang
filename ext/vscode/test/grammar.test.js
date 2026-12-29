@@ -118,6 +118,12 @@ const cases = [
     ["a: const myClass", "myClass", "entity.name.type"],
     ["cast<handle>(0)", "handle", "support.type.primitive"],
     ["cast<myType>(0)", "myType", "entity.name.type"],
+    ["sizeof(myType)", "sizeof", "keyword.operator.word"],
+    ["sizeof(myType)", "myType", "entity.name.type"],
+    ["sizeof(int32)", "sizeof", "keyword.operator.word"],
+    ["sizeof(int32)", "int32", "support.type.primitive"],
+    ["addressof(WndProc)", "addressof", "keyword.operator.word"],
+    ["addressof(WndProc)", "WndProc", "variable.other"],
     ["addInt(x)", "addInt", "entity.name.function.call"],
     ["if (a)", "if", "keyword.control"],
     ["iffy", "iffy", "variable.other"],
@@ -155,7 +161,7 @@ async function run() {
     }
 
     const spec = fs.readFileSync(path.join(repositoryRoot, "docs", "specs", "abstract.md"), "utf8");
-    const block = /### 2\.4 キーワード\s+```\s+([\s\S]*?)```/.exec(spec);
+    const block = /### 2\.4 キーワード[^#]*?```\s+([\s\S]*?)```/.exec(spec);
     test("仕様のキーワード一覧を読み取れる", () => assert.ok(block));
     for (const keyword of block?.[1].trim().split(/\s+/) ?? []) {
         test(`キーワード ${keyword}`, () => {

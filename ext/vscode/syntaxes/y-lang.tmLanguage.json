@@ -106,7 +106,7 @@
     "declarations": {
       "patterns": [
         {
-          "match": "\\b(func|method)\\s+((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(func|method)\\s+((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|addressof|sizeof|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": {
               "name": "storage.type.y-lang"
@@ -117,7 +117,7 @@
           }
         },
         {
-          "match": "\\b(class|struct|interface|enum)\\s+((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(class|struct|interface|enum)\\s+((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|addressof|sizeof|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": {
               "name": "storage.type.y-lang"
@@ -128,7 +128,7 @@
           }
         },
         {
-          "match": "\\b(prop)\\s+((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(prop)\\s+((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|addressof|sizeof|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": {
               "name": "storage.type.y-lang"
@@ -154,7 +154,7 @@
     "types": {
       "patterns": [
         {
-          "match": "(:)\\s*(?:(const)\\s+)?((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)(?!\\s*\\(|[A-Za-z0-9_.])",
+          "match": "(:)\\s*(?:(const)\\s+)?((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|addressof|sizeof|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)(?!\\s*\\(|[A-Za-z0-9_.])",
           "captures": {
             "1": {
               "name": "punctuation.separator.type.y-lang"
@@ -168,7 +168,7 @@
           }
         },
         {
-          "match": "\\b(cast)\\s*(<)\\s*((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)\\s*(>)",
+          "match": "\\b(cast)\\s*(<)\\s*((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|addressof|sizeof|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)\\s*(>)",
           "captures": {
             "1": {
               "name": "keyword.operator.word.y-lang"
@@ -181,6 +181,23 @@
             },
             "4": {
               "name": "punctuation.definition.typeparameters.y-lang"
+            }
+          }
+        },
+        {
+          "match": "\\b(sizeof)\\s*(\\()\\s*((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|addressof|sizeof|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)\\s*(\\))",
+          "captures": {
+            "1": {
+              "name": "keyword.operator.word.y-lang"
+            },
+            "2": {
+              "name": "punctuation.bracket.y-lang"
+            },
+            "3": {
+              "name": "entity.name.type.y-lang"
+            },
+            "4": {
+              "name": "punctuation.bracket.y-lang"
             }
           }
         }
@@ -206,7 +223,7 @@
         },
         {
           "name": "keyword.operator.word.y-lang",
-          "match": "\\b(?:new|is|as|and|or|not|cast)\\b"
+          "match": "\\b(?:new|is|as|and|or|not|cast|addressof|sizeof)\\b"
         },
         {
           "name": "constant.language.y-lang",
