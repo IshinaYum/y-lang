@@ -11,10 +11,15 @@ namespace yca {
 namespace {
 
 constexpr std::string_view magic = "YLANGMD1";
-constexpr uint16_t supportedMajorVersion = 1;
+// 構造体・列挙の宣言を含まないメタデータのバージョンと、含むメタデータのバージョン
+constexpr uint16_t functionMajorVersion = 1;
+constexpr uint16_t typeMajorVersion = 2;
 
 constexpr uint16_t packageKind = 1;
 constexpr uint16_t functionKind = 2;
+constexpr uint16_t structKind = 3;
+constexpr uint16_t enumKind = 4;
+constexpr uint16_t externalTypeKind = 5;
 
 constexpr uint8_t publicVisibility = 1;
 constexpr uint8_t internalVisibility = 3;
@@ -113,7 +118,9 @@ public:
 
 		Reader reader(metadata);
 		require(reader.bytes(magic.size()) == magic);
-		if (reader.integer<uint16_t>() != supportedMajorVersion) throw MetadataError{ Status::UnsupportedMetadata };
+		const uint16_t majorVersion = reader.integer<uint16_t>();
+		if (majorVersion != functionMajorVersion && majorVersion != typeMajorVersion) throw MetadataError{ Status::UnsupportedMetadata };
+		const uint16_t lastKind = majorVersion == functionMajorVersion ? functionKind : externalTypeKind;
 		allowsUnknown_ = reader.integer<uint16_t>() != 0;
 		require(reader.integer<uint32_t>() == metadata.size());
 		const uint32_t recordCount = reader.integer<uint32_t>();
@@ -123,19 +130,34 @@ public:
 			const uint16_t kind = reader.integer<uint16_t>();
 			const uint16_t flags = reader.integer<uint16_t>();
 			Reader payload(reader.bytes(reader.integer<uint32_t>()));
-			if (kind != packageKind && kind != functionKind) {
+			if (kind < packageKind || kind > lastKind) {
 				require(allowsUnknown_);
 				continue;
 			}
 			require(flags == 0);
-			if (kind == packageKind) {
+			switch (kind) {
+			case packageKind:
 				readPackage(i, payload);
-			} else {
+				break;
+			case functionKind:
 				readFunction(payload);
+				break;
+			case structKind:
+				readStruct(payload);
+				break;
+			case enumKind:
+				readEnum(payload);
+				break;
+			default:
+				readExternalType(payload);
+				break;
 			}
 			require(payload.atEnd() || allowsUnknown_);
 		}
 		require(reader.atEnd());
+		resolveTypes();
+		checkStructures();
+		checkExposure();
 	}
 
 private:
@@ -143,8 +165,8 @@ private:
 	struct Package {
 		/// <summary>ReferencePackage のノード。</summary>
 		Node* node = nullptr;
-		/// <summary>読み取った関数の名前。</summary>
-		std::set<std::string_view> functions;
+		/// <summary>読み取った定義の名前。</summary>
+		std::set<std::string_view> names;
 	};
 
 	/// <summary>ノードを作る。対応するソースが無いので、行と列は 0 とする。</summary>
@@ -166,12 +188,7 @@ private:
 	/// <summary>関数のレコードを読む。</summary>
 	void readFunction(Reader& payload)
 	{
-		const auto package = packages_.find(payload.integer<uint32_t>());
-		require(package != packages_.end());
-		const std::string_view name = payload.text();
-		require(isIdentifierShape(name) && package->second.functions.insert(name).second);
-		const uint8_t visibility = payload.integer<uint8_t>();
-		require(visibility == publicVisibility || visibility == internalVisibility);
+		const Declaration declaration = readDeclaration(payload);
 
 		const bool hasReturnType = payload.boolean();
 		const uint16_t parameterCount = payload.integer<uint16_t>();
@@ -184,31 +201,173 @@ private:
 			Node* const parameter = create(NodeKind::Parameter, parameterName);
 			parameter->isConst = payload.boolean();
 			Node* const type = readType(payload);
-			parameter->type = type->type;
 			parameter->children = { type };
 			parameters->children.push_back(parameter);
 		}
 
-		if (name == entrypointName) return;
-		Node& packageNode = *package->second.node;
-		if (visibility == internalVisibility) {
-			reference_.internals[packageNode.text].emplace(name);
-			return;
+		if (declaration.name == entrypointName) return;
+		add(declaration, NodeKind::ReferenceFunction, { parameters, returnType });
+	}
+
+	/// <summary>関数・構造体・列挙に共通の、レコードの先頭の項目。</summary>
+	struct Declaration {
+		/// <summary>ReferencePackage のノード。</summary>
+		Node* package;
+		/// <summary>名前。</summary>
+		std::string_view name;
+		/// <summary>public かどうか。</summary>
+		bool isPublic;
+	};
+
+	/// <summary>所属するパッケージ、名前、可視性を読む。</summary>
+	Declaration readDeclaration(Reader& payload)
+	{
+		const auto package = packages_.find(payload.integer<uint32_t>());
+		require(package != packages_.end());
+		const std::string_view name = payload.text();
+		require(isIdentifierShape(name) && package->second.names.insert(name).second);
+		const uint8_t visibility = payload.integer<uint8_t>();
+		require(visibility == publicVisibility || visibility == internalVisibility);
+		return { package->second.node, name, visibility == publicVisibility };
+	}
+
+	/// <summary>宣言のノードを作る。public な宣言はパッケージに追加し、internal な宣言は名前だけを記録する。</summary>
+	Node* add(const Declaration& declaration, NodeKind kind, std::vector<Node*> children)
+	{
+		Node* const node = create(kind, declaration.name);
+		node->access = declaration.isPublic ? Access::Public : Access::Internal;
+		node->children = std::move(children);
+		if (declaration.isPublic) {
+			declaration.package->children.push_back(node);
+		} else {
+			reference_.internals[declaration.package->text].emplace(declaration.name);
 		}
-		Node* const function = create(NodeKind::ReferenceFunction, name);
-		function->access = Access::Public;
-		function->children = { parameters, returnType };
-		packageNode.children.push_back(function);
+		return node;
+	}
+
+	/// <summary>構造体のレコードを読む。</summary>
+	void readStruct(Reader& payload)
+	{
+		const Declaration declaration = readDeclaration(payload);
+		const bool hasBase = payload.boolean();
+		const uint32_t fieldCount = payload.integer<uint32_t>();
+		std::vector<Node*> children{ hasBase ? readType(payload) : nullptr };
+		std::set<std::string_view> names;
+		for (uint32_t i = 0; i < fieldCount; ++i) {
+			const std::string_view name = payload.text();
+			require(isIdentifierShape(name) && names.insert(name).second);
+			Node* const field = create(NodeKind::Field, name);
+			field->children = { readType(payload) };
+			children.push_back(field);
+		}
+		require(hasBase || fieldCount != 0);
+		Node* const node = add(declaration, NodeKind::ReferenceStruct, std::move(children));
+		structures_.push_back(node);
+		addType(declaration, Type(ValueType::Struct, *node));
+	}
+
+	/// <summary>列挙のレコードを読む。</summary>
+	void readEnum(Reader& payload)
+	{
+		const Declaration declaration = readDeclaration(payload);
+		const uint32_t memberCount = payload.integer<uint32_t>();
+		std::vector<Node*> children;
+		std::set<std::string_view> names;
+		for (uint32_t i = 0; i < memberCount; ++i) {
+			const std::string_view name = payload.text();
+			require(isIdentifierShape(name) && names.insert(name).second);
+			Node* const member = create(NodeKind::EnumMember, name);
+			member->integerValue = payload.integer<uint32_t>();
+			member->children = { nullptr };
+			children.push_back(member);
+		}
+		require(memberCount != 0);
+		Node* const node = add(declaration, NodeKind::ReferenceEnum, std::move(children));
+		const Type type(ValueType::Enum, *node);
+		for (Node* member : node->children) member->type = type;
+		addType(declaration, type);
+	}
+
+	/// <summary>別の DLL の型のレコードを読む。</summary>
+	void readExternalType(Reader& payload)
+	{
+		ExternalType type;
+		type.library = payload.text();
+		type.package = payload.text();
+		type.name = payload.text();
+		require(!type.library.empty() && isQualifiedName(type.package) && isIdentifierShape(type.name));
+		std::string name = type.package + "." + type.name;
+		require(!types_.contains(name) && externalTypes_.emplace(std::move(name), std::move(type)).second);
+	}
+
+	/// <summary>この DLL の型を、型の名前から探せるようにする。</summary>
+	void addType(const Declaration& declaration, Type type)
+	{
+		std::string name = declaration.package->text + "." + std::string(declaration.name);
+		require(!externalTypes_.contains(name));
+		types_.emplace(std::move(name), type);
+	}
+
+	/// <summary>すべてのレコードを読んだ後で、構造体と列挙を表す型を決める。</summary>
+	void resolveTypes()
+	{
+		for (Node* node : unresolved_) {
+			if (const auto type = types_.find(node->text); type != types_.end()) {
+				node->type = type->second;
+				continue;
+			}
+			const auto external = externalTypes_.find(node->text);
+			require(external != externalTypes_.end());
+			ExternalType& use = reference_.externalTypes.emplace_back(external->second);
+			use.node = node;
+			node->type = ValueType::Unknown;
+		}
+	}
+
+	/// <summary>public な宣言が、internal な型を使っていないことを調べる。</summary>
+	void checkExposure() const
+	{
+		const auto check = [](const Node* type) { require(!type || !type->type.declaration || type->type.declaration->access == Access::Public); };
+		for (const Node* package : reference_.ast.root->children) {
+			for (const Node* node : package->children) {
+				if (node->kind == NodeKind::ReferenceFunction) {
+					for (const Node* parameter : node->children[0]->children) check(parameter->children[0]);
+					check(node->children[1]);
+				} else if (node->kind == NodeKind::ReferenceStruct) {
+					check(node->children[0]);
+					for (size_t i = 1; i < node->children.size(); ++i) check(node->children[i]->children[0]);
+				}
+			}
+		}
+	}
+
+	/// <summary>構造体の継承元と、自分自身を含まないことを調べる。</summary>
+	void checkStructures()
+	{
+		for (const Node* structure : structures_) {
+			const Node* const base = structure->children[0];
+			require(!base || base->type.kind == ValueType::Struct || base->type.kind == ValueType::Unknown);
+		}
+		orderStructures(structures_, [](const Node&, Node&) { require(false); });
+		for (const Node* structure : structures_) {
+			const Node* const base = baseOf(*structure);
+			for (size_t i = 1; base && i < structure->children.size(); ++i) {
+				require(!findField(base, structure->children[i]->text));
+			}
+		}
 	}
 
 	/// <summary>型を読み、Type のノードを作る。</summary>
 	Node* readType(Reader& payload)
 	{
 		const std::string_view name = payload.text();
-		const std::optional<ValueType> type = findType(name);
-		require(type.has_value());
+		const std::optional<Type> type = findType(name);
 		Node* const node = create(NodeKind::Type, name);
-		node->type = *type;
+		if (type) {
+			node->type = *type;
+		} else {
+			unresolved_.push_back(node);
+		}
 		node->children = { nullptr };
 		return node;
 	}
@@ -217,6 +376,10 @@ private:
 	bool allowsUnknown_ = false; // 未知の種類のレコードと、レコードの末尾の余分なデータを読み飛ばす
 	std::unordered_map<uint32_t, Package> packages_; // キーはレコードの番号
 	std::set<std::string_view> packageNames_;
+	std::unordered_map<std::string, Type> types_; // キーは「パッケージ名.型名」
+	std::unordered_map<std::string, ExternalType> externalTypes_; // キーは types_ と同じ
+	std::vector<Node*> unresolved_; // 構造体または列挙を表す Type のノード
+	std::vector<const Node*> structures_;
 };
 
 } // namespace

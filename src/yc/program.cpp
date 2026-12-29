@@ -47,11 +47,13 @@ Program::Program(std::vector<const yca::INode*> sources, const std::vector<const
 	imports_["kernel32.dll"].insert("ExitProcess");
 	for (const yca::INode* source : sources_) {
 		std::string prefix;
+		std::string_view package;
 		for (uint32_t i = 0; i < source->getChildCount(); ++i) {
 			const yca::INode& child = *source->getChild(i);
 			switch (child.getKind()) {
 			case yca::NodeKind::PackageDeclaration:
-				prefix = std::string(textOf(child)) + ".";
+				package = textOf(child);
+				prefix = std::string(package) + ".";
 				break;
 			case yca::NodeKind::ImportDeclaration:
 				addImport(child);
@@ -59,6 +61,10 @@ Program::Program(std::vector<const yca::INode*> sources, const std::vector<const
 			case yca::NodeKind::Function:
 				symbols_.emplace(&child, prefix + std::string(textOf(child)));
 				if (textOf(child) == "entrypoint") entrypoint_ = &child;
+				break;
+			case yca::NodeKind::Struct:
+			case yca::NodeKind::Enum:
+				typeOwners_.emplace(&child, TypeOwner{ {}, package });
 				break;
 			default:
 				break;
@@ -100,10 +106,14 @@ void Program::addReference(const yca::INode& reference)
 	for (uint32_t i = 0; i < reference.getChildCount(); ++i) {
 		const yca::INode& package = *reference.getChild(i);
 		for (uint32_t j = 0; j < package.getChildCount(); ++j) {
-			const yca::INode& function = *package.getChild(j);
-			const std::string name = std::string(textOf(package)) + "." + std::string(textOf(function));
-			imports_[library].insert(name);
-			symbols_.emplace(&function, importSymbol(library, name));
+			const yca::INode& definition = *package.getChild(j);
+			if (definition.getKind() == yca::NodeKind::ReferenceStruct || definition.getKind() == yca::NodeKind::ReferenceEnum) {
+				typeOwners_.emplace(&definition, TypeOwner{ textOf(reference), textOf(package) });
+			} else if (definition.getKind() == yca::NodeKind::ReferenceFunction) {
+				const std::string name = std::string(textOf(package)) + "." + std::string(textOf(definition));
+				imports_[library].insert(name);
+				symbols_.emplace(&definition, importSymbol(library, name));
+			}
 		}
 	}
 }

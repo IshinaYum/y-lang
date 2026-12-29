@@ -3,12 +3,15 @@
 #pragma once
 #include <map>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "llvm/IR/DIBuilder.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
 
 #include "code_generator.h"
+#include "layout.h"
 
 namespace yc {
 
@@ -19,7 +22,9 @@ public:
 	/// <param name="module">デバッグ情報を追加するモジュール。</param>
 	/// <param name="source">ソースのパスと内容。</param>
 	/// <param name="isOptimized">最適化する場合は true。</param>
-	DebugInfo(llvm::Module& module, const DebugSource& source, bool isOptimized);
+	/// <param name="program">コンパイル単位全体の情報。DebugInfo より長く存在すること。</param>
+	/// <param name="layouts">構造体の配置。DebugInfo より長く存在すること。</param>
+	DebugInfo(llvm::Module& module, const DebugSource& source, bool isOptimized, const Program& program, Layouts& layouts);
 
 	/// <summary>関数の情報を作り、function に付ける。</summary>
 	/// <param name="node">Function のノード。</param>
@@ -45,17 +50,36 @@ public:
 	void finish();
 
 private:
-	/// <summary>型の情報を返す。</summary>
-	llvm::DIType* typeOf(yca::ValueType type);
+	/// <summary>式や宣言のノードが表す型の情報を返す。</summary>
+	llvm::DIType* typeOf(const yca::INode& node);
 
-	/// <summary>型の情報を作る。</summary>
+	/// <summary>型の情報を返す。</summary>
+	/// <param name="declaration">構造体または列挙の宣言。それ以外の型の場合は nullptr。</param>
+	llvm::DIType* typeOf(yca::ValueType type, const yca::INode* declaration = nullptr);
+
+	/// <summary>構造体と列挙ではない型の情報を作る。</summary>
 	llvm::DIType* createType(yca::ValueType type);
+
+	/// <summary>構造体または列挙の、パッケージ名を付けた名前を返す。</summary>
+	std::string typeNameOf(const yca::INode& declaration) const;
+
+	/// <summary>構造体の情報を、フィールドの無い状態で作る。</summary>
+	llvm::DICompositeType* createStructure(const yca::INode& declaration);
+
+	/// <summary>createStructure で作った情報に、継承元とフィールドを追加する。</summary>
+	void addFields(const yca::INode& declaration, llvm::DICompositeType* structure);
+
+	/// <summary>列挙の情報を作る。</summary>
+	llvm::DIType* createEnumeration(const yca::INode& declaration);
 
 	llvm::LLVMContext& context_;
 	llvm::DIBuilder builder_;
 	bool isOptimized_;
 	llvm::DIFile* file_ = nullptr;
-	std::map<yca::ValueType, llvm::DIType*> types_;
+	const Program& program_;
+	Layouts& layouts_;
+	std::map<std::pair<yca::ValueType, const yca::INode*>, llvm::DIType*> types_;
+	std::vector<std::pair<const yca::INode*, llvm::DICompositeType*>> incompleteStructures_;
 };
 
 } // namespace yc

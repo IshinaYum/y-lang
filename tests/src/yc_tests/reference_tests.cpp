@@ -277,6 +277,57 @@ public:
 		compile(L"--check --target=dll -r math.dll main.y -o math.dll", directory);
 	}
 
+	/// <summary>DLL の構造体と列挙を、EXE と別の DLL から使えること。</summary>
+	TEST_METHOD(Types)
+	{
+		constexpr std::string_view shapes = "package shapes;\n"
+			"public enum Kind { None, Circle = 3, Square }\n"
+			"public struct Point { x: int32; y: int32; tag: int8; }\n"
+			"public struct Shape: Point { kind: Kind; center: Point; name: string16; }\n"
+			"internal struct Hidden { a: int8; }\n"
+			"internal func hide(h: Hidden): Hidden { h }\n"
+			"public func make(kind: Kind, p: Point): Shape { { x = 1, kind = kind, center = p, name = \"shape\" } }\n"
+			"public func sum(p: Point): int32 { p.x + p.y }\n";
+		constexpr std::string_view middle = "package middle; using shapes;\n"
+			"public struct Pair { left: Shape; right: Shape; small: int8; }\n"
+			"public func pair(): Pair { { left = make(Kind.Circle, { x = 10, y = 20 }), right = make(Kind.Square, { y = 5 }), small = 9i8 } }\n"
+			"public func size(): int64 { sizeof(Pair) }\n";
+		constexpr std::string_view main = "package app; using shapes; using middle;\n"
+			"public struct Big: Pair { extra: Kind; }\n"
+			"public func entrypoint(): int32 {\n"
+			"	var p: Pair = pair();\n"
+			"	if (p.left.center.x != 10 || sum(p.left.center) != 30 || p.right.center.y != 5 || p.small != 9i8) { return 1; }\n"
+			"	if (p.left.kind != Kind.Circle || p.right.kind != shapes.Kind.Square || cast<int32>(p.right.kind) != 4) { return 2; }\n"
+			"	if (p.left.name != \"shape\" || p.left.x != 1 || p.left.y != 0) { return 3; }\n"
+			"	if (sizeof(Shape) != 40i64 || sizeof(Pair) != 88i64 || size() != sizeof(Pair) || sizeof(Big) != 96i64) { return 4; }\n"
+			"	p.right.center = { x = 7, y = p.right.center.y };\n"
+			"	const b: Big = { left = p.right, extra = Kind.Circle };\n"
+			"	sum(b.left.center)\n"
+			"}\n";
+		for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"shapes.y", shapes);
+			directory.write(L"middle.y", middle);
+			directory.write(L"main.y", main);
+			compile(option + L"--target=dll shapes.y", directory);
+			compile(option + L"--target=dll -r shapes.dll middle.y", directory);
+			// 指定の順序によらない
+			compile(option + L"-r middle.dll -r shapes.dll main.y", directory);
+			Assert::AreEqual(12, run(L"main.exe", directory));
+			compile(option + L"-r shapes.dll -r middle.dll main.y", directory);
+			Assert::AreEqual(12, run(L"main.exe", directory));
+
+			// 型を持つ DLL が無い場合は、その型を使う定義だけが使えない
+			directory.write(L"missing.y", "package app;\npublic func entrypoint(): int32 { cast<int32>(middle.size()) }");
+			compile(option + L"-r middle.dll missing.y", directory);
+			Assert::AreEqual(88, run(L"missing.exe", directory));
+			directory.write(L"missing.y", "package app;\npublic func entrypoint(): int32 { middle.pair(); 0 }");
+			const ProcessResult result = runCompiler(L"-r middle.dll missing.y", directory);
+			Assert::AreEqual(1, result.exitCode);
+			Assert::IsTrue(result.error.find("Y0003005c") != std::string::npos && result.error.find("shapes.dll") != std::string::npos);
+		}
+	}
+
 	/// <summary>メタデータが壊れている、または対応していないバージョンの DLL。</summary>
 	TEST_METHOD(BrokenMetadata)
 	{
@@ -289,7 +340,7 @@ public:
 		Assert::IsTrue(position != std::string::npos);
 
 		std::string content = library;
-		content[position + 8] = 2; // majorVersion
+		content[position + 8] = 3; // majorVersion
 		directory.write(L"version.dll", content);
 		assertFailure(3, "対応していません", L"-r version.dll main.y", directory);
 		content = library;

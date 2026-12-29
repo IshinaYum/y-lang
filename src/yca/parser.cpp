@@ -67,10 +67,16 @@ bool isAccessModifier(const LexToken& token)
 	return isAny(token, { "public", "internal" }) || isMemberOnlyAccess(token);
 }
 
-/// <summary>クラスなど、まだ構文が決まっていない型の宣言の始まりかどうかを返す。</summary>
+/// <summary>構造体やクラスなど、型の宣言の始まりかどうかを返す。</summary>
 bool isTypeDeclaration(const LexToken& token)
 {
 	return isAny(token, { "class", "struct", "interface", "enum", "abstract", "override", "readonly", "static" });
+}
+
+/// <summary>構造体のフィールドに付けられない修飾子かどうかを返す。</summary>
+bool isFieldModifier(const LexToken& token)
+{
+	return isAccessModifier(token) || isAny(token, { "var", "const", "readonly", "static" });
 }
 
 /// <summary>ファイルの直下に書く宣言の始まりかどうかを返す。</summary>
@@ -172,7 +178,13 @@ private:
 	/// <summary>次のトークンを返す。</summary>
 	const LexToken& next() const
 	{
-		return tokens_[index_ + 1 < tokens_.size() ? index_ + 1 : index_];
+		return ahead(1);
+	}
+
+	/// <summary>指定した数だけ先のトークンを返す。終わりを超える場合は EndOfFile を返す。</summary>
+	const LexToken& ahead(size_t count) const
+	{
+		return tokens_[index_ + count < tokens_.size() ? index_ + count : tokens_.size() - 1];
 	}
 
 	/// <summary>ファイルの終わりに達したかどうかを返す。</summary>
@@ -398,9 +410,10 @@ private:
 	Node* parseDefinition()
 	{
 		if (current().is("import")) return parseImport();
-		if (isTypeDeclaration(isAccessModifier(current()) ? next() : current())) {
-			return parseUnsupportedType();
-		}
+		const LexToken& keyword = isAccessModifier(current()) ? next() : current();
+		if (keyword.is("struct")) return parseStruct();
+		if (keyword.is("enum")) return parseEnum();
+		if (isTypeDeclaration(keyword)) return parseUnsupportedType();
 		if (!isAccessModifier(current()) && !current().is("func")) {
 			failUnexpected();
 		}
@@ -453,22 +466,136 @@ private:
 		return node;
 	}
 
+	/// <summary>関数・構造体・列挙のアクセス修飾子を読む。無い場合と使えない場合は報告し、None を返す。</summary>
+	/// <param name="target">メッセージに書く、宣言の種類。</param>
+	Access parseAccess(const std::string& target)
+	{
+		const SourcePosition begin = current().begin;
+		if (!isAccessModifier(current())) {
+			report(ErrorCode::MissingAccessModifier, begin, target + "の宣言には public または internal が必要です");
+			return Access::None;
+		}
+		const LexToken& modifier = take();
+		if (!isMemberOnlyAccess(modifier)) return modifier.is("public") ? Access::Public : Access::Internal;
+		report(ErrorCode::InvalidAccessModifier, begin, "アクセス修飾子 '" + std::string(modifier.text) + "' は" + target + "に使えません");
+		return Access::None;
+	}
+
+	/// <summary>構造体の宣言を読む。</summary>
+	Node* parseStruct()
+	{
+		const SourcePosition begin = current().begin;
+		const Access access = parseAccess("構造体");
+		expect("struct");
+		const LexToken& name = parseDeclaredName(TokenKind::Struct);
+		Node* node = setName(ast_.create(NodeKind::Struct, begin, name.text, { nullptr }), name);
+		node->access = access;
+		if (accept(":")) {
+			node->children[0] = parseType();
+			while (current().is(",")) {
+				report(ErrorCode::MultipleStructBases, current().begin, "構造体の継承元は 1 つだけ指定できます");
+				take();
+				parseType();
+			}
+		}
+		parseMembers([&] {
+			node->children.push_back(parseField());
+		});
+		return node;
+	}
+
+	/// <summary>構造体のフィールドを読む。</summary>
+	Node* parseField()
+	{
+		if (isFieldModifier(current())) {
+			report(ErrorCode::FieldModifier, current().begin, "構造体のフィールドに '" + std::string(current().text) + "' は付けられません");
+			while (isFieldModifier(current())) take();
+		}
+		const LexToken& name = parseDeclaredName(TokenKind::Property);
+		expect(":");
+		Node* type = parseType();
+		if (accept("[")) {
+			// 配列は使えないことを、意味解析で報告する
+			expect("]");
+			type->detail = "[]";
+		}
+		Node* node = setName(ast_.create(NodeKind::Field, name.begin, name.text, { type }), name);
+		expectSemicolon();
+		return node;
+	}
+
+	/// <summary>列挙の宣言を読む。</summary>
+	Node* parseEnum()
+	{
+		const SourcePosition begin = current().begin;
+		const Access access = parseAccess("列挙");
+		expect("enum");
+		const LexToken& name = parseDeclaredName(TokenKind::Enum);
+		Node* node = setName(ast_.create(NodeKind::Enum, begin, name.text), name);
+		node->access = access;
+		if (current().is(":")) {
+			report(ErrorCode::EnumBase, current().begin, "列挙は継承できません");
+			while (!atEnd() && !current().is("{") && !isDeclarationStart(current())) take();
+		}
+		if (current().is("{") && next().is("}")) {
+			report(ErrorCode::MissingIdentifier, next().begin, "列挙にはメンバーが 1 つ以上必要です");
+		}
+		parseMembers([&] {
+			node->children.push_back(parseEnumMember());
+			if (!current().is("}")) expectAfterExpression(",");
+		});
+		return node;
+	}
+
+	/// <summary>列挙のメンバーを、コンマの前まで読む。</summary>
+	Node* parseEnumMember()
+	{
+		const LexToken& name = parseDeclaredName(TokenKind::EnumMember, TokenModifierReadonly);
+		Node* value = nullptr;
+		if (accept("=")) {
+			const LexToken& first = current();
+			// 負の値は、意味解析で報告する
+			const bool isNegative = accept("-");
+			if (current().kind != LexKind::Integer) {
+				fail(ErrorCode::MissingExpression, current().begin, "列挙の値には整数リテラルが必要です");
+			}
+			value = parsePrimary();
+			if (isNegative) value = ast_.create(NodeKind::Prefix, first.begin, first.text, { value });
+		}
+		return setName(ast_.create(NodeKind::EnumMember, name.begin, name.text, { value }), name);
+	}
+
+	/// <summary>構造体または列挙の、{ } の中を読む。誤りがあっても、次のフィールドやメンバーから解析を続ける。</summary>
+	/// <param name="parseMember">フィールドまたはメンバーを、区切りの記号まで読む処理。</param>
+	template <typename Function>
+	void parseMembers(Function&& parseMember)
+	{
+		expect("{");
+		while (!atEnd() && !current().is("}")) {
+			// 「public a: int32;」は修飾子の誤り、「public func」は次の宣言とみなす
+			size_t modifiers = 0;
+			while (isFieldModifier(ahead(modifiers))) ++modifiers;
+			if (isDeclarationStart(ahead(modifiers))) break;
+			const size_t start = index_;
+			try {
+				parseMember();
+			} catch (const SyntaxError&) {
+				if (index_ == start) take();
+				while (!atEnd() && !current().is("}") && !isDeclarationStart(current()) && !accept(";") && !accept(",")) {
+					take();
+				}
+			}
+		}
+		if (!accept("}")) {
+			report(ErrorCode::MissingToken, previousEnd(), "'}' がありません");
+		}
+	}
+
 	/// <summary>関数または外部関数の宣言を読む。</summary>
 	Node* parseFunction(NodeKind kind)
 	{
 		const SourcePosition begin = current().begin;
-		Access access = Access::None;
-		if (current().is("func")) {
-			report(ErrorCode::MissingAccessModifier, begin, "関数の宣言には public または internal が必要です");
-		} else {
-			if (isMemberOnlyAccess(current())) {
-				report(ErrorCode::InvalidAccessModifier, begin,
-					"アクセス修飾子 '" + std::string(current().text) + "' は関数に使えません");
-			} else {
-				access = current().is("public") ? Access::Public : Access::Internal;
-			}
-			take();
-		}
+		const Access access = parseAccess("関数");
 		expect("func");
 
 		const LexToken& name = parseDeclaredName(TokenKind::Function);
@@ -527,7 +654,7 @@ private:
 			argument = parseType();
 			expectTypeClose();
 		}
-		return ast_.create(NodeKind::Type, name.begin, name.text, { argument });
+		return setName(ast_.create(NodeKind::Type, name.begin, name.text, { argument }), name);
 	}
 
 	/// <summary>型引数を閉じる '>' を読む。'>>' のようなトークンは、先頭の 1 文字だけを読む。</summary>
@@ -574,6 +701,10 @@ private:
 		const LexToken& token = current();
 		if (isAny(token, { "const", "var" })) {
 			Node* node = parseVariable();
+			if (node->children[1]->kind == NodeKind::StructInitializer && !current().is(";")) {
+				report(ErrorCode::StructVariableSyntax, previousEnd(), "構造体の変数宣言の終わりに ';' がありません");
+				return node;
+			}
 			expectSemicolon();
 			return node;
 		}
@@ -595,7 +726,8 @@ private:
 			return node;
 		}
 		if (isAny(token, { "switch", "foreach", "try", "throw", "lock" })) failUnsupported();
-		if (token.is("{")) failUnexpected();
+		// 文の先頭にブロックは書けないので、構造体の初期化の形の場合だけ、式として読む
+		if (token.is("{") && !(next().kind == LexKind::Identifier && ahead(2).is("="))) failUnexpected();
 
 		Node* expression = parseExpression();
 		if (current().is("}") || (isIfBody && current().is("else"))) return expression;
@@ -612,6 +744,9 @@ private:
 		Node* type = accept(":") ? parseType() : nullptr;
 		Node* initializer = nullptr;
 		if (accept("=")) {
+			initializer = parseExpression();
+		} else if (current().is("{")) {
+			report(ErrorCode::StructVariableSyntax, previousEnd(), "構造体の初期化には '=' が必要です");
 			initializer = parseExpression();
 		} else {
 			const SourcePosition position = previousEnd();
@@ -809,6 +944,7 @@ private:
 			return parseKeywordExpression();
 		case LexKind::Symbol:
 			if (token.is("(")) return parseParenthesized();
+			if (token.is("{")) return parseStructInitializer();
 			if (token.is(".") && isNumberRightAfter(token)) {
 				report(ErrorCode::NumberStartsWithDot, token.begin, "数値は小数点から始められません");
 				take();
@@ -834,6 +970,42 @@ private:
 	[[noreturn]] void failMissingExpression()
 	{
 		fail(ErrorCode::MissingExpression, current().begin, "式が必要です");
+	}
+
+	/// <summary>構造体の中括弧による初期化を読む。</summary>
+	Node* parseStructInitializer()
+	{
+		const DepthGuard guard(depth_);
+		Node* node = ast_.create(NodeKind::StructInitializer, take().begin);
+		do {
+			// 最後のフィールドの後のコンマ
+			if (current().is("}") && !node->children.empty()) break;
+			try {
+				const LexToken& name = parseName();
+				Node* field = setName(ast_.create(NodeKind::FieldInitializer, name.begin, name.text), name);
+				expect("=");
+				field->children.push_back(parseExpression());
+				node->children.push_back(field);
+				if (!current().is("}") && !current().is(",")) expectAfterExpression("}");
+			} catch (const SyntaxError&) {
+				node->children.push_back(ast_.create(NodeKind::Error, current().begin));
+				skipToFieldEnd();
+			}
+		} while (accept(","));
+		expect("}");
+		return node;
+	}
+
+	/// <summary>中括弧による初期化の中で、次のコンマまたは閉じかっこまで読み飛ばす。閉じられていない場合は、文の単位まで戻る。</summary>
+	void skipToFieldEnd()
+	{
+		int depth = 0;
+		while (depth > 0 || (!current().is(",") && !current().is("}"))) {
+			if (atEnd() || current().is(";") || isDeclarationStart(current())) throw SyntaxError{};
+			if (current().is("{")) ++depth;
+			if (current().is("}")) --depth;
+			take();
+		}
 	}
 
 	/// <summary>かっこで囲まれた式を読む。</summary>
@@ -863,6 +1035,21 @@ private:
 			Node* operand = parseExpression();
 			expectAfterExpression(")");
 			return ast_.create(NodeKind::Cast, token.begin, {}, { type, operand });
+		}
+		if (token.is("sizeof")) {
+			take();
+			expect("(");
+			Node* type = parseType();
+			expect(")");
+			return ast_.create(NodeKind::SizeOf, token.begin, {}, { type });
+		}
+		if (token.is("addressof")) {
+			take();
+			expect("(");
+			const LexToken& name = parseName();
+			Node* target = setName(ast_.create(NodeKind::Name, name.begin, name.text), name);
+			expect(")");
+			return ast_.create(NodeKind::AddressOf, token.begin, {}, { target });
 		}
 		if (isAny(token, { "new", "this", "null" })) failUnsupported();
 		failMissingExpression();

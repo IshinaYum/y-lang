@@ -47,6 +47,16 @@ std::string_view kindName(NodeKind kind)
 	case NodeKind::Reference: return "Reference";
 	case NodeKind::ReferencePackage: return "ReferencePackage";
 	case NodeKind::ReferenceFunction: return "ReferenceFunction";
+	case NodeKind::Struct: return "Struct";
+	case NodeKind::Field: return "Field";
+	case NodeKind::Enum: return "Enum";
+	case NodeKind::EnumMember: return "EnumMember";
+	case NodeKind::StructInitializer: return "StructInitializer";
+	case NodeKind::FieldInitializer: return "FieldInitializer";
+	case NodeKind::SizeOf: return "SizeOf";
+	case NodeKind::AddressOf: return "AddressOf";
+	case NodeKind::ReferenceStruct: return "ReferenceStruct";
+	case NodeKind::ReferenceEnum: return "ReferenceEnum";
 	}
 	return "?";
 }
@@ -109,7 +119,7 @@ void appendNode(std::string& out, const Node& node)
 	if (node.type != ValueType::None) {
 		out += " : ";
 		out += typeName(node.type);
-		if (node.getConvertedType() != node.type) {
+		if (node.convertedType != ValueType::None && node.convertedType != node.type) {
 			out += " -> ";
 			out += typeName(node.convertedType);
 		}
@@ -125,12 +135,12 @@ NodeKind Node::getKind() const noexcept
 
 ValueType Node::getType() const noexcept
 {
-	return type;
+	return type.kind;
 }
 
 ValueType Node::getConvertedType() const noexcept
 {
-	return convertedType == ValueType::None ? type : convertedType;
+	return convertedType == ValueType::None ? type.kind : convertedType.kind;
 }
 
 Location Node::getLocation() const noexcept
@@ -189,6 +199,11 @@ Location Node::getEndLocation() const noexcept
 {
 	const SourcePosition& end = kind == NodeKind::Block ? namePosition : position;
 	return { end.line, end.column };
+}
+
+const INode* Node::getTypeDeclaration() const noexcept
+{
+	return type.declaration;
 }
 
 Node* Ast::create(NodeKind kind, const SourcePosition& position, std::string_view text, std::initializer_list<Node*> children)

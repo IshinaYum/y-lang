@@ -18,6 +18,9 @@
     <ClCompile Include="linker.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="layout.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="linker_process.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -69,6 +72,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="linker.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="layout.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="linker_process.h">

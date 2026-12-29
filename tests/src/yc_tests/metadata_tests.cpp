@@ -77,11 +77,13 @@ private:
 };
 
 /// <summary>メタデータを meta-data.md の「4」に従って読み、1 レコードを 1 行にした文字列にする。</summary>
-std::string describe(const std::string& metadata)
+/// <param name="metadata">メタデータの内容。</param>
+/// <param name="majorVersion">期待するメジャーバージョン。</param>
+std::string describe(const std::string& metadata, int majorVersion = 1)
 {
 	Reader reader(metadata);
 	Assert::IsTrue(reader.bytes(8) == "YLANGMD1");
-	Assert::AreEqual(1, static_cast<int>(reader.integer<uint16_t>()));
+	Assert::AreEqual(majorVersion, static_cast<int>(reader.integer<uint16_t>()));
 	Assert::AreEqual(0, static_cast<int>(reader.integer<uint16_t>()));
 	Assert::AreEqual(metadata.size(), static_cast<size_t>(reader.integer<uint32_t>()));
 	const uint32_t recordCount = reader.integer<uint32_t>();
@@ -94,6 +96,33 @@ std::string describe(const std::string& metadata)
 		Reader payload(reader.bytes(reader.integer<uint32_t>()));
 		if (kind == 1) {
 			result += "package " + payload.text() + "\n";
+		} else if (kind == 3) {
+			result += "struct " + std::to_string(payload.integer<uint32_t>());
+			const std::string name = payload.text();
+			result += " " + std::to_string(payload.integer<uint8_t>()) + " " + name;
+			const int hasBase = payload.integer<uint8_t>();
+			Assert::IsTrue(hasBase == 0 || hasBase == 1);
+			const uint32_t fieldCount = payload.integer<uint32_t>();
+			if (hasBase) result += ":" + payload.text();
+			for (uint32_t j = 0; j < fieldCount; ++j) {
+				result += " " + payload.text();
+				result += ":" + payload.text();
+			}
+			result += "\n";
+		} else if (kind == 4) {
+			result += "enum " + std::to_string(payload.integer<uint32_t>());
+			const std::string name = payload.text();
+			result += " " + std::to_string(payload.integer<uint8_t>()) + " " + name;
+			const uint32_t memberCount = payload.integer<uint32_t>();
+			for (uint32_t j = 0; j < memberCount; ++j) {
+				result += " " + payload.text();
+				result += "=" + std::to_string(payload.integer<uint32_t>());
+			}
+			result += "\n";
+		} else if (kind == 5) {
+			result += "external " + payload.text();
+			result += " " + payload.text();
+			result += " " + payload.text() + "\n";
 		} else {
 			Assert::AreEqual(2, static_cast<int>(kind));
 			const uint32_t package = payload.integer<uint32_t>();
@@ -168,6 +197,35 @@ public:
 		Assert::IsTrue(metadata == readMetadata(directory.path() / L"2.exe"));
 		Assert::IsTrue(metadata == readMetadata(directory.path() / L"3.dll"));
 		Assert::AreEqual(0, runProcess(directory.path() / L"1.exe", L"", directory).exitCode);
+	}
+
+	/// <summary>構造体と列挙を記録し、ファイルの順序や最適化によらず同じ内容になること。</summary>
+	TEST_METHOD(Types)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"lib.y", "package x.y; public struct S { a: int8; } public enum E { A } public struct Unused { a: int8; }");
+		directory.write(L"a.y", "package b; using x.y; using a;\n"
+			"public struct Z: Base { s: S; name: string; }\n"
+			"internal struct B { z: Z; b: bool; }\n"
+			"public func f(z: const Z, e: E): Color { Color.Red }\n");
+		directory.write(L"b.y", "package a; public enum Color { Red = 7, Blue, Max = 4294967295u32 } public struct Base { c: Color; h: handle; }");
+		compile(L"--target=dll lib.y", directory);
+		compile(L"--target=dll -r lib.dll a.y b.y -o 1.dll", directory);
+		compile(L"--target=dll -r lib.dll b.y a.y -O2 -o 2.dll", directory);
+		const std::string metadata = readMetadata(directory.path() / L"1.dll");
+		Assert::AreEqual(std::string("package a\npackage b\n"
+			"external lib.dll x.y E\nexternal lib.dll x.y S\n"
+			"struct 0 1 Base c:a.Color h:handle\n"
+			"struct 1 3 B z:b.Z b:bool\n"
+			"struct 1 1 Z:a.Base s:x.y.S name:string16\n"
+			"enum 0 1 Color Red=7 Blue=8 Max=4294967295\n"
+			"1 1 f(z:const b.Z,e:x.y.E):a.Color\n"), describe(metadata, 2));
+		Assert::IsTrue(metadata == readMetadata(directory.path() / L"2.dll"));
+
+		// 自分では型を宣言せず、別の DLL の型を使うだけの場合
+		directory.write(L"c.y", "package c; using x.y; public func g(s: S) { }");
+		compile(L"--target=dll -r lib.dll c.y", directory);
+		Assert::AreEqual(std::string("package c\nexternal lib.dll x.y S\n0 1 g(s:x.y.S)\n"), describe(readMetadata(directory.path() / L"c.dll"), 2));
 	}
 
 	/// <summary>エイリアスは、オプションを適用した後の実際の型で記録すること。</summary>

@@ -5,18 +5,33 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "ast.h"
 #include "yca.h"
 
 namespace yca {
 
+/// <summary>宣言の中で使われている、さらに別の DLL の構造体または列挙。</summary>
+struct ExternalType {
+	/// <summary>この型を表す Type のノード。意味解析で型を決める。</summary>
+	Node* node = nullptr;
+	/// <summary>型を定義している DLL のファイル名。</summary>
+	std::string library;
+	/// <summary>型のパッケージ名。</summary>
+	std::string package;
+	/// <summary>型の名前。</summary>
+	std::string name;
+};
+
 /// <summary>参照する DLL 1 つの宣言。</summary>
 struct Reference {
-	/// <summary>public な関数の宣言。根は NodeKind::Reference。</summary>
+	/// <summary>public な関数・構造体・列挙の宣言。根は NodeKind::Reference。</summary>
 	Ast ast;
-	/// <summary>パッケージごとの、internal な関数の名前。参照できないことを報告するために使う。</summary>
+	/// <summary>パッケージごとの、internal な定義の名前。参照できないことを報告するために使う。</summary>
 	std::map<std::string, std::set<std::string, std::less<>>, std::less<>> internals;
+	/// <summary>別の DLL の型を使っている箇所。</summary>
+	std::vector<ExternalType> externalTypes;
 };
 
 /// <summary>メタデータを検証し、宣言のノードを作る。</summary>

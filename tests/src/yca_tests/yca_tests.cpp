@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <CppUnitTest.h>
@@ -73,6 +74,40 @@ std::string functionRecord(uint32_t package, uint8_t visibility, std::string_vie
 		payload += metadataText("a" + std::to_string(i)) + little(static_cast<uint8_t>(i == 0 ? 1 : 0)) + metadataText(parameters[i]);
 	}
 	return metadataRecord(2, payload);
+}
+
+/// <summary>構造体のレコードを作る。</summary>
+/// <param name="package">パッケージのレコードの番号。</param>
+/// <param name="visibility">1 は public、3 は internal。</param>
+/// <param name="name">構造体名。</param>
+/// <param name="base">継承元の型。無い場合は空。</param>
+/// <param name="fields">フィールドの名前と型。</param>
+std::string structRecord(uint32_t package, uint8_t visibility, std::string_view name, std::string_view base,
+	const std::vector<std::pair<std::string, std::string>>& fields)
+{
+	std::string payload = little(package) + metadataText(name) + little(visibility) + little(static_cast<uint8_t>(base.empty() ? 0 : 1))
+		+ little(static_cast<uint32_t>(fields.size()));
+	if (!base.empty()) payload += metadataText(base);
+	for (const auto& [field, type] : fields) {
+		payload += metadataText(field) + metadataText(type);
+	}
+	return metadataRecord(3, payload);
+}
+
+/// <summary>列挙のレコードを作る。</summary>
+std::string enumRecord(uint32_t package, uint8_t visibility, std::string_view name, const std::vector<std::pair<std::string, uint32_t>>& members)
+{
+	std::string payload = little(package) + metadataText(name) + little(visibility) + little(static_cast<uint32_t>(members.size()));
+	for (const auto& [member, value] : members) {
+		payload += metadataText(member) + little(value);
+	}
+	return metadataRecord(4, payload);
+}
+
+/// <summary>別の DLL の型のレコードを作る。</summary>
+std::string externalRecord(std::string_view library, std::string_view package, std::string_view name)
+{
+	return metadataRecord(5, metadataText(library) + metadataText(package) + metadataText(name));
 }
 
 /// <summary>レコードにヘッダーを付けて、メタデータを作る。</summary>
@@ -222,6 +257,29 @@ void assertSemantic(std::string_view expected, std::string_view body)
 	const std::string source = "package p; public func nothing() { } public func take(a: int32) { } public func f(n: int32, k: const int32) {\n"
 		+ std::string(body) + "\n}";
 	Assert::AreEqual(std::string(expected), Analysis({ source }).codes(), std::wstring(body.begin(), body.end()).c_str());
+}
+
+/// <summary>ソース全体を解析し、診断を「コード@行」の形で比べる。</summary>
+void assertCodes(std::string_view expected, std::string_view source)
+{
+	Assert::AreEqual(std::string(expected), Analysis({ std::string(source) }).codes(), std::wstring(source.begin(), source.end()).c_str());
+}
+
+/// <summary>構造体と列挙を使う関数の本体を解析し、診断を「コード@行」の形で比べる。本体は 2 行目から始まる。</summary>
+void assertTypes(std::string_view expected, std::string_view body)
+{
+	const std::string source = "package p; public enum E { A, B = 5, C } public enum F { A } public struct P { x: int32; y: int64; } "
+		"public struct Q: P { p: P; e: E; s: string16; } public func takeP(p: P) { } public func makeP(): P { { x = 1 } } "
+		"public func f(p: const P, q: Q) {\n" + std::string(body) + "\n}";
+	Assert::AreEqual(std::string(expected), Analysis({ source }).codes(), std::wstring(body.begin(), body.end()).c_str());
+}
+
+/// <summary>INode::getText の内容を返す。</summary>
+std::string textOf(const yca::INode* node)
+{
+	uint32_t length = 0;
+	const char* const text = node->getText(&length);
+	return std::string(text, length);
 }
 
 /// <summary>構文木から位置と字下げを除き、本体の文だけを 1 行にする。</summary>
@@ -1041,6 +1099,191 @@ public:
 	}
 };
 
+/// <summary>構造体と列挙のテスト。</summary>
+TEST_CLASS(StructEnumTests)
+{
+public:
+	/// <summary>宣言と初期化の構文エラー。後ろの解析を続けること。</summary>
+	TEST_METHOD(SyntaxErrors)
+	{
+		assertCodes("20012@3 20012@4 20012@5", "package p; internal struct S {\n a: int8;\n var b: int8;\n public readonly c: int8;\n const d: int8; }\n"
+			"internal func f(s: S): bool { s.a == s.b && s.c == s.d }");
+		assertCodes("20013@2 20013@3", "package p; internal struct A { a: int8; }\ninternal struct B: A, A { }\ninternal struct C: A, A { b: int8; }");
+		assertCodes("20014@3 20014@4", "package p; internal struct S { a: int32; }\ninternal func f() {\nvar s: S { a = 1 };\nvar t: S = { a = 1 }\n}");
+		assertCodes("20015@2", "package p;\ninternal enum E: int32 { A }\ninternal func f(): E { E.A }");
+		assertCodes("2000c@2 2000c@3 2000d@4 2000d@5", "package p;\nstruct S { a: int8; }\nenum E { A }\nprivate struct T { a: int8; }\nprotected enum F { A }");
+		assertCodes("20001@2 20004@3", "package p; internal struct S {\na int8;\nb: ;\nc: int8; }\ninternal func f(s: S) { s.c;\ns.d; }");
+		assertCodes("20003@2 20005@3", "package p;\ninternal enum E { }\ninternal enum F { A = , B }\ninternal func f(): F { F.B }");
+		assertCodes("20001@1", "package p; internal enum E { A\nB, C }");
+		assertCodes("20006@1 20006@2", "package p; internal struct sizeof { a: int8; }\ninternal func f() { var addressof = 1; }");
+		assertCodes("20001@1", "package p; internal struct S { a: int8;\ninternal func f() { }");
+		assertTypes("20003@2", "takeP({ });");
+		assertTypes("20003@2 20005@3", "takeP({ = 1, y = 2, });\nq = ;");
+		assertTypes("20005@2", "takeP({ x = , y = 2 });");
+		assertTypes("20004@2 20003@3", "sizeof();\naddressof(1);");
+		// 文の先頭の { は、構造体の初期化の形だけを受け付ける
+		assertTypes("20002@2", "{ q; }");
+	}
+
+	/// <summary>宣言の検査。</summary>
+	TEST_METHOD(Declarations)
+	{
+		assertCodes("", "package p; public func f(d: D): B { d.b }\npublic struct D: C { } public struct C { b: B; e: E; } public struct B { a: int8; } public enum E { A }");
+		assertCodes("30055@2", "package p;\npublic struct S { }");
+		assertCodes("3002e@3", "package p; public struct A { a: int8; } public struct B: A { b: int8; }\npublic struct C: B { c: int8;\na: int64; }");
+		assertCodes("30057@3 30057@4", "package p; public struct A { a: int8;\nb: int8;\na: int16; }\npublic enum E { A, B, A }");
+		assertCodes("30054@2 30054@3", "package p; public struct A {\na: int8[];\nb: array<int8>;\nc: int8; }");
+		assertCodes("30006@2 30006@3 30006@4", "package p; public enum E { A }\npublic struct A: E { a: int8; }\npublic struct B: int32 { a: int8; }\npublic struct C { a: None; }");
+		assertCodes("30005@2 30005@3 30005@4", "package p; public func a() { } public struct b { x: int8; }\npublic struct a { x: int8; }\npublic enum b { A }\npublic func b() { }");
+		assertCodes("3005b@2 3005b@3 3005b@4 3005b@5 3005b@6", "package p; internal struct S { a: int8; } internal enum E { A } internal struct T: S { e: E; }\n"
+			"public struct A: S { }\npublic struct B { e: E; }\npublic func f(s: S) { }\npublic func g(): E { E.A }\nimport \"a.dll\" { public func h(s: S); }\n"
+			"internal func i(s: S): E { E.A }");
+		// 別のパッケージの同じ名前の型
+		Assert::AreEqual(std::string("0:30008(1,47)"), Analysis({ "package p; using a; using b; public func f(s: S) { }",
+			"package a; public struct S { a: int8; }", "package b; public enum S { A }" }).errors());
+		Assert::AreEqual(std::string("0:30006(1,29)"), Analysis({ "package p; public func f(s: S) { }", "package a; public struct S { a: int8; }" }).errors());
+		// 名前が同じでも、宣言が違えば別の型
+		Assert::AreEqual(std::string("0:3000d(1,38)"), Analysis({ "package p; public func f(s: S) { a.f(s); } public struct S { a: int8; }",
+			"package a; public struct S { a: int8; } public func f(s: S) { }" }).errors());
+	}
+
+	/// <summary>自分自身を含む構造体の検査。多数の構造体が連なる場合も調べられること。</summary>
+	TEST_METHOD(Recursion)
+	{
+		assertCodes("30056@2", "package p; public struct A {\na: A;\n}");
+		assertCodes("30056@2", "package p; public struct A\n: A { a: int8; }");
+		assertCodes("30056@3", "package p; public struct A { b: B; }\npublic struct B: C { }\npublic struct C { a: A; }");
+		assertCodes("30056@1 30056@2", "package p; public struct A { a: A; }\npublic struct B { x: A; y: B; } public func f(b: B) { b.x.a; b.y.x; }");
+		for (const bool isCyclic : { false, true }) {
+			constexpr int count = 20000;
+			std::string source = "package p;";
+			for (int i = 0; i < count; ++i) source += "internal struct S" + std::to_string(i) + "{a:S" + std::to_string(i + 1) + ";}";
+			source += "\ninternal struct S" + std::to_string(count) + "{a:" + (isCyclic ? "S0" : "int8") + ";}";
+			Assert::AreEqual(std::string(isCyclic ? "30056@2" : ""), Analysis({ source }).codes());
+		}
+	}
+
+	/// <summary>列挙の採番と、uint32 の範囲の検査。</summary>
+	TEST_METHOD(EnumValues)
+	{
+		const Analysis analysis({ "package p; public enum E { A, B, C = 10, D, E = 1, F = 4294967294u32, G, }" });
+		const std::string errors = analysis.errors();
+		const yca::INode* root = nullptr;
+		assertStatus(yca::Status::Ok, analysis.result().getRoot(0, &root));
+		const yca::INode* const node = root->getChild(1);
+		std::string values = errors;
+		for (uint32_t i = 0; i < node->getChildCount(); ++i) {
+			values += textOf(node->getChild(i)) + "=" + std::to_string(node->getChild(i)->getIntegerValue()) + " ";
+		}
+		Assert::AreEqual(std::string("A=0 B=1 C=10 D=11 E=1 F=4294967294 G=4294967295 "), values);
+
+		assertCodes("30030@2", "package p; public enum E { A = 4294967295u32,\nB, C }");
+		assertCodes("30030@2 30030@3 3002f@4 3002f@5", "package p; public enum E {\nA = 4294967296i64,\nB = 99999999999999999999,\nC = -1,\nD = -0, F }");
+		assertCodes("20005@2 20001@3", "package p; public enum E {\nA = B,\nC = 1 + 1 }");
+	}
+
+	/// <summary>構造体と列挙を使う式の検査。</summary>
+	TEST_METHOD(Expressions)
+	{
+		assertTypes("", "q.p = p; q.p.x = 1; q.x++; q.y += 1; (q.p).x = p.x; var a: P = { y = 2, x = 1, }; takeP({ x = 3 }); a = { x = makeP().x };\n"
+			"const z: P = if (a.x == 1) { { x = 1 } } else { p }; q.e = E.B;");
+		assertTypes("", "E.A == E.B; q.e != E.C; q.s == \"\"; cast<int8>(E.A); cast<uint64>(q.e); cast<P>(p); var n: int64 = sizeof(Q); sizeof(E); sizeof(int);");
+		assertTypes("", "var v = 1; var h: handle = addressof(v); h = addressof(takeP); cast<handle>(addressof(takeP)) == h;");
+		for (const auto& [code, bodies] : std::vector<std::pair<const char*, std::vector<const char*>>>{
+			{ "30014", { "p.x = 1;", "p.x++;", "p = q.p;", "(p).x += 1;" } },
+			{ "30013", { "const c: P = { x = 1 }; c.x = 2;", "const c: Q = q; --c.p.x;" } },
+			{ "30015", { "makeP().x = 1;", "E.A = E.B;", "takeP = p;", "(if (true) p else q.p).x = 1;" } },
+			{ "30007", { "q.none = 1;", "q.p.z;", "E.Z;", "E.A.x;", "q.x.y;", "P;", "E;", "P.x;", "p.E.Z;", "takeP({ z = 1 });", "addressof(none);", "addressof(E);", "makeP().z;" } },
+			{ "30010", { "P();", "E.A();", "q.x();" } },
+			{ "30059", { "var a = { x = 1 };", "var a: int32 = { x = 1 };", "{ x = 1 };", "const a = if (true) { { x = 1 } } else { p };", "({ x = 1 }) == p;" } },
+			{ "30058", { "takeP({ x = 1, x = 2 });" } },
+			{ "3000c", { "takeP({ x = 1.5 });", "var a: Q = p;", "var a: P = q;", "var a: P = 1;", "var i: int64 = addressof(takeP);", "var n: int32 = sizeof(P);", "q.e = 1;", "q.e = F.A;",
+				"var n: uint32 = E.A;" } },
+			{ "3000d", { "takeP(q);", "takeP(E.A);" } },
+			{ "3005a", { "p == p;", "q != q;" } },
+			{ "3001a", { "p == q;", "E.A == F.A;", "E.A == 0u32;" } },
+			{ "3002b", { "E.A < E.B;", "p < p;" } },
+			{ "30029", { "E.A + E.B;", "p + p;" } },
+			{ "3002a", { "q.e++;", "q.p++;" } },
+			{ "30028", { "cast<E>(1);", "cast<float>(E.A);", "cast<F>(E.A);", "cast<Q>(p);", "cast<handle>(E.A);", "cast<int64>(addressof(takeP));", "cast<P>(1);" } },
+			{ "30045", { "addressof(p);", "addressof(q);" } },
+			{ "30046", { "var takeP = 1; var h: handle = addressof(takeP);" } },
+			{ "30016", { "if (q.p) { }", "while (E.A) { }" } },
+			{ "30006", { "sizeof(None);", "cast<None>(1);", "sizeof(takeP);" } } }) {
+			for (const char* body : bodies) {
+				assertTypes(std::string(code) + "@2", body);
+			}
+		}
+		// { } の中の式も調べる
+		assertTypes("30059@2 30007@3", "var a = { x =\nnone };");
+		assertSource("0:3000e(1,80)", "package p; public struct P { x: int32; } public func f(): P { if (true) return 1; { x = 1 } }");
+	}
+
+	/// <summary>トークンの種類と修飾。</summary>
+	TEST_METHOD(Tokens)
+	{
+		const Analysis analysis({ "package p; public struct Data: Base { field: Kind; } public struct Base { b: int8; } public enum Kind { One }\n"
+			"public func f(d: Data) { d.field = p.Kind.One; var e: Data = { b = 1i8 }; sizeof(Kind); addressof(e); }" });
+		Assert::AreEqual(std::string(), analysis.errors());
+		const auto check = [&](std::string_view text, size_t occurrence, yca::TokenKind kind, uint32_t modifiers = 0) {
+			const yca::Token token = analysis.token(text, occurrence);
+			Assert::AreEqual(static_cast<uint32_t>(kind), static_cast<uint32_t>(token.kind), std::wstring(text.begin(), text.end()).c_str());
+			Assert::AreEqual(modifiers, token.modifiers, std::wstring(text.begin(), text.end()).c_str());
+		};
+		check("Data", 0, yca::TokenKind::Struct, yca::TokenModifierDeclaration);
+		check("Base", 0, yca::TokenKind::Struct);
+		check("field", 0, yca::TokenKind::Property, yca::TokenModifierDeclaration);
+		check("Kind", 0, yca::TokenKind::Enum);
+		check("Kind", 1, yca::TokenKind::Enum, yca::TokenModifierDeclaration);
+		check("One", 0, yca::TokenKind::EnumMember, yca::TokenModifierDeclaration | yca::TokenModifierReadonly);
+		check("Data", 1, yca::TokenKind::Struct);
+		check("field", 1, yca::TokenKind::Property);
+		check("p", 1, yca::TokenKind::Package);
+		check("Kind", 2, yca::TokenKind::Enum);
+		check("One", 1, yca::TokenKind::EnumMember, yca::TokenModifierReadonly);
+		check("b", 1, yca::TokenKind::Property);
+		check("sizeof", 0, yca::TokenKind::Keyword);
+		check("Kind", 3, yca::TokenKind::Enum);
+		check("addressof", 0, yca::TokenKind::Keyword);
+		check("e", 1, yca::TokenKind::Variable);
+	}
+
+	/// <summary>公開した構文木から、型の宣言とメンバーを読めること。</summary>
+	TEST_METHOD(Nodes)
+	{
+		const Analysis analysis({ "package p; public struct A { x: int8; } internal struct B: A { a: A; k: K; } public enum K { One, Two = 9 }\n"
+			"internal func f(): int8 { var b: B = { k = K.Two, x = 1i8 }; addressof(b); sizeof(A); b.a.x }" });
+		Assert::AreEqual(std::string(), analysis.errors());
+		const yca::INode* root = nullptr;
+		assertStatus(yca::Status::Ok, analysis.result().getRoot(0, &root));
+		const yca::INode* const a = root->getChild(1);
+		const yca::INode* const b = root->getChild(2);
+		const yca::INode* const k = root->getChild(3);
+		Assert::IsTrue(a->getKind() == yca::NodeKind::Struct && textOf(a) == "A" && a->getAccess() == yca::Access::Public && !a->getChild(0));
+		const yca::INode* const x = a->getChild(1);
+		Assert::IsTrue(x->getKind() == yca::NodeKind::Field && textOf(x) == "x" && x->getType() == yca::ValueType::Int8 && !x->getTypeDeclaration());
+		Assert::IsTrue(b->getAccess() == yca::Access::Internal && b->getChildCount() == 3 && b->getChild(0)->getTypeDeclaration() == a);
+		Assert::IsTrue(b->getChild(1)->getType() == yca::ValueType::Struct && b->getChild(1)->getTypeDeclaration() == a);
+		Assert::IsTrue(b->getChild(2)->getType() == yca::ValueType::Enum && b->getChild(2)->getTypeDeclaration() == k);
+		Assert::IsTrue(k->getKind() == yca::NodeKind::Enum && k->getChild(1)->getKind() == yca::NodeKind::EnumMember && k->getChild(1)->getIntegerValue() == 9);
+
+		const yca::INode* const block = root->getChild(4)->getChild(2);
+		const yca::INode* const variable = block->getChild(0);
+		Assert::IsTrue(variable->getTypeDeclaration() == b);
+		const yca::INode* const initializer = variable->getChild(1);
+		Assert::IsTrue(initializer->getKind() == yca::NodeKind::StructInitializer && initializer->getTypeDeclaration() == b && initializer->getChildCount() == 2);
+		Assert::IsTrue(initializer->getChild(0)->getKind() == yca::NodeKind::FieldInitializer && initializer->getChild(0)->getDeclaration() == b->getChild(2));
+		Assert::IsTrue(initializer->getChild(0)->getChild(0)->getDeclaration() == k->getChild(1));
+		Assert::IsTrue(initializer->getChild(1)->getDeclaration() == x);
+		const yca::INode* const address = block->getChild(1)->getChild(0);
+		Assert::IsTrue(address->getKind() == yca::NodeKind::AddressOf && address->getDeclaration() == variable && address->getType() == yca::ValueType::VariablePointer);
+		const yca::INode* const size = block->getChild(2)->getChild(0);
+		Assert::IsTrue(size->getKind() == yca::NodeKind::SizeOf && size->getType() == yca::ValueType::Int64 && size->getChild(0)->getTypeDeclaration() == a);
+		const yca::INode* const member = block->getChild(3);
+		Assert::IsTrue(member->getDeclaration() == x && member->getChild(0)->getDeclaration() == b->getChild(1) && member->getType() == yca::ValueType::Int8);
+	}
+};
+
 /// <summary>参照する DLL のテスト。</summary>
 TEST_CLASS(ReferenceTests)
 {
@@ -1146,6 +1389,124 @@ public:
 		assertStatus(yca::Status::InvalidState, Analysis({ "" }, {}, references).result().getReferenceRoot(0, &root));
 	}
 
+	/// <summary>DLL の構造体と列挙を使えること。</summary>
+	TEST_METHOD(Types)
+	{
+		const std::string library = metadataOf({ packageRecord("a.b"), structRecord(0, 1, "D", "a.b.S", { { "k", "a.b.K" }, { "s", "a.b.S" } }), structRecord(0, 1, "S", "", { { "x", "int8" } }),
+			structRecord(0, 3, "Hidden", "", { { "x", "int8" } }), enumRecord(0, 1, "K", { { "One", 1 }, { "Two", UINT32_MAX } }),
+			functionRecord(0, 1, "make", { "a.b.K" }, "a.b.D"), functionRecord(0, 3, "hide", { "a.b.Hidden" }) }, 2);
+		const Analysis analysis({ "package p; using a.b; public struct E: D { y: S; } public func f(d: D): S { var e: E = { x = 1i8, k = K.Two, s = make(a.b.K.One).s }; e.s }" }, {}, { library });
+		Assert::AreEqual(std::string(), analysis.errors());
+		const yca::INode* root = nullptr;
+		assertStatus(yca::Status::Ok, analysis.result().getReferenceRoot(0, &root));
+		const yca::INode* const package = root->getChild(0);
+		Assert::AreEqual(4u, package->getChildCount());
+		const yca::INode* const derived = package->getChild(0);
+		const yca::INode* const structure = package->getChild(1);
+		const yca::INode* const enumeration = package->getChild(2);
+		Assert::IsTrue(derived->getKind() == yca::NodeKind::ReferenceStruct && textOf(derived) == "D" && derived->getChild(0)->getTypeDeclaration() == structure);
+		Assert::IsTrue(derived->getChild(1)->getTypeDeclaration() == enumeration && derived->getChild(1)->getType() == yca::ValueType::Enum);
+		Assert::IsTrue(enumeration->getKind() == yca::NodeKind::ReferenceEnum && enumeration->getChild(1)->getIntegerValue() == UINT32_MAX);
+		Assert::IsTrue(package->getChild(3)->getChild(1)->getTypeDeclaration() == derived);
+
+		const auto errors = [&](const std::string& source) { return Analysis({ source }, {}, { library }).errors(); };
+		Assert::AreEqual(std::string("0:30009(1,40)"), errors("package p; using a.b; public func f(h: Hidden) { }"));
+		Assert::AreEqual(std::string("0:30005(1,26)"), errors("package a.b; public enum S { A }"));
+		Assert::AreEqual(std::string("0:30007(1,48)"), errors("package p; public func f() { cast<int32>(a.b.K.Three); }"));
+	}
+
+	/// <summary>別の DLL の型を、指定の順序によらず見つけること。無い場合は、使った場所で報告すること。</summary>
+	TEST_METHOD(ExternalTypes)
+	{
+		// DLL の名前は、指定の順に 0.dll、1.dll になる
+		const auto user = [](const std::string& library) {
+			return metadataOf({ packageRecord("u"), externalRecord(library, "t", "S"), externalRecord(library, "t", "K"), structRecord(0, 1, "D", "t.S", { { "k", "t.K" } }),
+				structRecord(0, 1, "W", "", { { "d", "u.D" } }), functionRecord(0, 1, "f", { "t.S" }), functionRecord(0, 1, "g", {}, "u.W"), functionRecord(0, 1, "h") }, 2);
+		};
+		const std::string types = metadataOf({ packageRecord("t"), structRecord(0, 1, "S", "", { { "x", "int8" } }), enumRecord(0, 1, "K", { { "A", 0 } }) }, 2);
+		const std::string source = "package p; using u; using t; public func a(s: S): int8 { f(s); h(); g().d.k == K.A; g().d.x }";
+		Assert::AreEqual(std::string(), Analysis({ source }, {}, { user("1.DLL"), types }).errors());
+		Assert::AreEqual(std::string(), Analysis({ source }, {}, { types, user("0.dll") }).errors());
+		// 別の DLL の同じ名前の型は、違う型
+		Assert::AreEqual(std::string("0:3000d(1,54)"), Analysis({ "package p; using u; using w; public func a(s: V) { f(s); u.f(s); }" }, {},
+			{ types, user("0.dll"), metadataOf({ packageRecord("w"), structRecord(0, 1, "V", "", { { "x", "int8" } }) }, 2) }).errors().substr(0, 13));
+
+		for (const std::vector<std::string>& references : { std::vector<std::string>{ user("types.dll") }, std::vector<std::string>{ user("types.dll"), types },
+			std::vector<std::string>{ user("1.dll"), metadataOf({ packageRecord("t") }) } }) {
+			Assert::AreEqual(std::string(), Analysis({ "package p; using u; public func a() { h(); }" }, {}, references).errors());
+			Assert::AreEqual(std::string("3005c@2 3005c@3 3005c@4 3005c@5"),
+				Analysis({ "package p; using u; public func a(\nd: D,\nw: W) {\nf(1);\ng(); h(); }" }, {}, references).codes());
+		}
+		// 作り直した DLL どうしで循環している場合
+		const std::string left = metadataOf({ packageRecord("l"), externalRecord("1.dll", "r", "R"), structRecord(0, 1, "L", "", { { "r", "r.R" } }) }, 2);
+		const std::string right = metadataOf({ packageRecord("r"), externalRecord("0.dll", "l", "L"), structRecord(0, 1, "R", "", { { "l", "l.L" } }) }, 2);
+		Assert::AreEqual(std::string("3005c@2 3005c@3"), Analysis({ "package p; using l; using r; public func a(\na: L,\nb: R) { }" }, {}, { left, right }).codes());
+	}
+
+	/// <summary>構造体と列挙の壊れたメタデータを拒否すること。</summary>
+	TEST_METHOD(InvalidTypes)
+	{
+		const yca::Options options;
+		yca::IAnalyzer* created = nullptr;
+		assertStatus(yca::Status::Ok, ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
+		const std::unique_ptr<yca::IAnalyzer, Releaser> analyzer(created);
+		const auto check = [&](yca::Status expected, const std::string& metadata) { assertStatus(expected, addReference(*analyzer, "a.dll", metadata)); };
+		const std::string package = packageRecord("p");
+		const std::string structure = structRecord(0, 1, "S", "", { { "x", "int8" } });
+		const std::string enumeration = enumRecord(0, 1, "E", { { "A", 0 } });
+		const auto invalid = [&](const std::vector<std::string>& records) {
+			std::vector<std::string> all{ package };
+			all.insert(all.end(), records.begin(), records.end());
+			check(yca::Status::InvalidMetadata, metadataOf(all, 2));
+		};
+
+		const std::string valid = metadataOf({ package, externalRecord("b.dll", "q", "X"), structure, structRecord(0, 1, "T", "p.S", { { "e", "p.E" }, { "x2", "q.X" } }), enumeration,
+			functionRecord(0, 1, "f", { "p.S" }, "p.E") }, 2);
+		for (size_t length = 0; length < valid.size(); ++length) {
+			std::string cut = valid.substr(0, length);
+			check(yca::Status::InvalidMetadata, cut);
+			if (length < 24) continue;
+			cut.replace(12, 4, little(static_cast<uint32_t>(length)));
+			check(yca::Status::InvalidMetadata, cut);
+		}
+		// どのバイトが変わっていても、異常終了しないこと
+		for (size_t i = 0; i < valid.size(); ++i) {
+			std::string broken = valid;
+			broken[i] ^= 0xFF;
+			addReference(*analyzer, "a.dll", broken);
+		}
+
+		check(yca::Status::InvalidMetadata, metadataOf({ package, structure }, 1)); // バージョン 1 には無いレコード
+		invalid({ structure, structure });
+		invalid({ structure, enumRecord(0, 1, "S", { { "A", 0 } }) });
+		invalid({ structure, functionRecord(0, 1, "S") });
+		invalid({ structure, externalRecord("b.dll", "p", "S") });
+		invalid({ externalRecord("b.dll", "q", "X"), externalRecord("c.dll", "q", "X") });
+		for (const std::string& external : { externalRecord("", "q", "X"), externalRecord("b.dll", "", "X"), externalRecord("b.dll", "q", ""), externalRecord("b.dll", "q", "a.b") }) invalid({ external });
+		invalid({ structRecord(1, 1, "S", "", { { "x", "int8" } }) });
+		invalid({ structRecord(0, 2, "S", "", { { "x", "int8" } }) });
+		invalid({ structRecord(0, 1, "S", "", {}) });
+		invalid({ structRecord(0, 1, "S", "", { { "x", "int8" }, { "x", "int16" } }) });
+		invalid({ structRecord(0, 1, "S", "", { { "1", "int8" } }) });
+		for (const std::string type : { "S", "p.S", "p.T", "", ".", "p.", "q.X" }) invalid({ structRecord(0, 1, "S", "", { { "x", type } }) });
+		invalid({ structRecord(0, 1, "S", "p.T", {}), structRecord(0, 1, "T", "", { { "s", "p.S" } }) }); // 循環
+		invalid({ structRecord(0, 1, "S", "p.E", {}), enumeration });
+		invalid({ structRecord(0, 1, "S", "int32", {}) });
+		invalid({ structure, structRecord(0, 1, "T", "p.S", { { "x", "int8" } }) }); // 継承元と同じ名前
+		invalid({ enumRecord(0, 1, "E", {}) });
+		invalid({ enumRecord(0, 1, "E", { { "A", 0 }, { "A", 1 } }) });
+		invalid({ enumRecord(0, 1, "E", { { "", 0 } }) });
+		invalid({ functionRecord(0, 1, "f", { "p.S" }) });
+		// public な宣言が internal な型を使う場合
+		const std::string hidden = structRecord(0, 3, "H", "", { { "x", "int8" } });
+		invalid({ hidden, structRecord(0, 1, "S", "p.H", {}) });
+		invalid({ hidden, structRecord(0, 1, "S", "", { { "h", "p.H" } }) });
+		invalid({ hidden, functionRecord(0, 1, "f", { "p.H" }) });
+		invalid({ hidden, functionRecord(0, 1, "f", {}, "p.H") });
+		check(yca::Status::Ok, metadataOf({ package, hidden, functionRecord(0, 3, "f", { "p.H" }) }, 2));
+		check(yca::Status::Ok, valid);
+	}
+
 	/// <summary>壊れたメタデータと、対応していないバージョンを拒否すること。</summary>
 	TEST_METHOD(InvalidMetadata)
 	{
@@ -1172,7 +1533,7 @@ public:
 		}
 		check(yca::Status::InvalidMetadata, valid + '\0');
 		check(yca::Status::UnsupportedMetadata, metadataOf({}, 0));
-		check(yca::Status::UnsupportedMetadata, metadataOf({}, 2));
+		check(yca::Status::UnsupportedMetadata, metadataOf({}, 3));
 		// ヘッダー：magic、totalLength、recordCount、reserved
 		for (const size_t offset : { 0, 7, 12, 15, 16, 19, 20, 23 }) {
 			std::string broken = valid;

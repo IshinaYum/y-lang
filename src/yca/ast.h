@@ -27,17 +27,17 @@ struct Node final : INode {
 	std::string text;
 	/// <summary>追加の文字列。意味は NodeKind を参照。</summary>
 	std::string detail;
-	/// <summary>関数のアクセス修飾子。</summary>
+	/// <summary>関数・構造体・列挙のアクセス修飾子。</summary>
 	Access access = Access::None;
 	/// <summary>const の変数または引数かどうか。</summary>
 	bool isConst = false;
 	/// <summary>意味解析で決めた型。型の無いノードと、意味解析をしていない場合は None。</summary>
-	ValueType type = ValueType::None;
+	Type type;
 	/// <summary>暗黙変換した後の型。変換しない場合は None。</summary>
-	ValueType convertedType = ValueType::None;
+	Type convertedType;
 	/// <summary>名前が指す宣言。</summary>
 	const Node* declaration = nullptr;
-	/// <summary>整数リテラルの値。</summary>
+	/// <summary>整数リテラルまたは列挙のメンバーの値。</summary>
 	uint64_t integerValue = 0;
 	/// <summary>浮動小数リテラルの値。</summary>
 	double floatValue = 0;
@@ -72,6 +72,8 @@ struct Node final : INode {
 	const INode* getChild(uint32_t index) const noexcept override;
 	/// <summary>INode::getEndLocation の実装。</summary>
 	Location getEndLocation() const noexcept override;
+	/// <summary>INode::getTypeDeclaration の実装。</summary>
+	const INode* getTypeDeclaration() const noexcept override;
 };
 
 /// <summary>1 つのソース、または参照する DLL 1 つの構文木。すべてのノードを所有する。</summary>

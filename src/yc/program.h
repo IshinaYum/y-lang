@@ -17,6 +17,14 @@ std::string_view textOf(const yca::INode& node);
 /// <summary>INode::getDetail の内容を返す。</summary>
 std::string_view detailOf(const yca::INode& node);
 
+/// <summary>構造体または列挙を定義している場所。</summary>
+struct TypeOwner {
+	/// <summary>DLL のファイル名。ソースで定義している場合は空。</summary>
+	std::string_view library;
+	/// <summary>パッケージ名。</summary>
+	std::string_view package;
+};
+
 /// <summary>すべてのソースの構文木と、関数のシンボル名。</summary>
 class Program {
 public:
@@ -35,6 +43,12 @@ public:
 	const std::string& symbolOf(const yca::INode& function) const
 	{
 		return symbols_.at(&function);
+	}
+
+	/// <summary>構造体または列挙の宣言から、定義している場所を返す。</summary>
+	const TypeOwner& ownerOf(const yca::INode& type) const
+	{
+		return typeOwners_.at(&type);
 	}
 
 	/// <summary>entrypoint 関数を返す。無い場合は nullptr。</summary>
@@ -56,11 +70,12 @@ private:
 	/// <summary>import 宣言 1 つの関数を登録する。</summary>
 	void addImport(const yca::INode& declaration);
 
-	/// <summary>参照する DLL 1 つの関数を登録する。</summary>
+	/// <summary>参照する DLL 1 つの定義を登録する。</summary>
 	void addReference(const yca::INode& reference);
 
 	std::vector<const yca::INode*> sources_;
 	std::unordered_map<const yca::INode*, std::string> symbols_;
+	std::unordered_map<const yca::INode*, TypeOwner> typeOwners_;
 	std::map<std::string, std::set<std::string>> imports_;
 	const yca::INode* entrypoint_ = nullptr;
 };

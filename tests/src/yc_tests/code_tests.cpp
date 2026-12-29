@@ -2,8 +2,11 @@
 #include "pch.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <type_traits>
 
 #include <CppUnitTest.h>
@@ -57,6 +60,12 @@ public:
 	{
 	}
 
+	/// <summary>検査の前に置く宣言を追加する。</summary>
+	void declare(const std::string& text)
+	{
+		declarations_ += text;
+	}
+
 	/// <summary>検査ではない文を追加する。</summary>
 	void statement(const std::string& text)
 	{
@@ -76,6 +85,14 @@ public:
 	void allowSplit()
 	{
 		isSplittable_ = true;
+	}
+
+	/// <summary>ここまでの文を 1 つの関数にする。</summary>
+	void nextFunction()
+	{
+		functions_ += "internal func part" + std::to_string(functionCount_++) + "() {\n" + body_ + "}\n";
+		body_.clear();
+		count_ = 0;
 	}
 
 	/// <summary>コンパイルして実行し、すべての検査が成り立つことを確認する。</summary>
@@ -103,14 +120,6 @@ public:
 	}
 
 private:
-	/// <summary>ここまでの文を 1 つの関数にする。</summary>
-	void nextFunction()
-	{
-		functions_ += "internal func part" + std::to_string(functionCount_++) + "() {\n" + body_ + "}\n";
-		body_.clear();
-		count_ = 0;
-	}
-
 	std::string declarations_;
 	std::string functions_;
 	std::string body_;
@@ -631,6 +640,407 @@ public:
 	TEST_METHOD(ExitCode)
 	{
 		assertExitCode(-5, "package p; public func entrypoint(): int32 { return -5; }");
+	}
+};
+
+namespace {
+
+/// <summary>C 言語側の構造体。余白、整数以外の型を含む。</summary>
+struct Mixed {
+	int8_t a;
+	double b;
+	int16_t c;
+	bool d;
+	int64_t e;
+	float f;
+	char16_t g;
+};
+
+/// <summary>整数と同じ方法で渡す、浮動小数だけの構造体。</summary>
+struct Floats {
+	float a;
+	float b;
+};
+
+/// <summary>サイズが 2 の累乗ではない小さな構造体。</summary>
+struct Three {
+	int8_t a;
+	int8_t b;
+	int8_t c;
+};
+
+/// <summary>1 バイトの構造体。</summary>
+struct One {
+	uint8_t a;
+};
+
+/// <summary>末尾に余白がある構造体。</summary>
+struct Base {
+	int64_t a;
+	int8_t b;
+};
+
+/// <summary>Base を先頭に埋め込んだ構造体。y-lang では継承で書く。</summary>
+struct Derived {
+	Base base;
+	int8_t c;
+};
+
+/// <summary>C++ の継承で書いた、Derived と同じ構造体。</summary>
+struct InheritedDerived : Base {
+	int8_t c;
+};
+static_assert(sizeof(InheritedDerived) == sizeof(Derived) && offsetof(Derived, c) == 16);
+
+/// <summary>y-lang の関数に渡す値と、期待する値。</summary>
+const Mixed mixedValue{ -5, 2.5, -300, true, -5000000000, 1.25f, u'あ' };
+
+/// <summary>Mixed の、すべてのフィールドが同じかどうかを返す。</summary>
+bool isSame(const Mixed& left, const Mixed& right)
+{
+	return left.a == right.a && left.b == right.b && left.c == right.c && left.d == right.d && left.e == right.e && left.f == right.f && left.g == right.g;
+}
+
+} // namespace
+
+/// <summary>y-lang から呼び出す。構造体を、レジスターとスタックの両方で受け取る。</summary>
+extern "C" __declspec(dllexport) Derived testTakeAll(int32_t a, Mixed b, Floats c, Three d, One e, Derived f, int64_t g)
+{
+	const bool isValid = a == 7 && isSame(b, mixedValue) && c.a == 1.5f && c.b == -2.5f && d.a == 1 && d.b == 2 && d.c == 3 && e.a == 200
+		&& f.base.a == 5000000000 && f.base.b == 4 && f.c == 5 && g == 6;
+	return { { isValid ? 100 : 0, 8 }, 9 };
+}
+
+/// <summary>y-lang から呼び出す。小さな構造体を返す。</summary>
+extern "C" __declspec(dllexport) Floats testMakeFloats(Floats value)
+{
+	return { value.b, value.a };
+}
+
+/// <summary>y-lang から呼び出す。3 バイトの構造体を返す。</summary>
+extern "C" __declspec(dllexport) Three testMakeThree(Three value)
+{
+	return { value.c, value.b, value.a };
+}
+
+/// <summary>y-lang から呼び出す。変数のアドレスを受け取り、値を読み書きする。</summary>
+extern "C" __declspec(dllexport) bool testModify(Mixed* value)
+{
+	const bool isValid = isSame(*value, mixedValue);
+	value->e = 77;
+	// C 言語では、bool の領域に 0 と 1 以外が書かれることがある
+	std::memset(&value->d, 2, sizeof(value->d));
+	return isValid;
+}
+
+/// <summary>y-lang から呼び出す。渡された関数を呼び出す。</summary>
+extern "C" __declspec(dllexport) int32_t testCallBack(int32_t (*function)(Three, int32_t), int32_t value)
+{
+	return function({ 1, 2, 3 }, value);
+}
+
+/// <summary>y-lang で addressof の対象にする。</summary>
+extern "C" __declspec(dllexport) int32_t testSum(Three value, int32_t other)
+{
+	return value.a + value.b + value.c + other;
+}
+
+/// <summary>構造体のテスト。</summary>
+TEST_CLASS(StructTests)
+{
+public:
+	/// <summary>いろいろなサイズの構造体を、引数・戻り値・代入で複製できること。</summary>
+	TEST_METHOD(Sizes)
+	{
+		CheckProgram program([] {
+			std::string text;
+			const auto add = [&](const std::string& name, int count, const std::string& type) {
+				text += "internal struct " + name + " {";
+				for (int i = 0; i < count; ++i) text += " f" + std::to_string(i) + ": " + type + ";";
+				text += " }\n";
+			};
+			for (const int size : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 129 }) add("S" + std::to_string(size), size, "int8");
+			add("S4096", 512, "int64");
+			add("Part", 125, "int64");
+			add("S100000", 100, "Part");
+			return text;
+		}());
+		const auto test = [&](const std::string& size, const std::string& first, const std::string& last) {
+			const std::string type = "S" + size;
+			const bool isWide = size == "4096" || size == "100000";
+			const auto value = [&](int number) { return std::to_string(number) + (isWide ? "i64" : "i8"); };
+			program.declare("internal func make" + size + "(): " + type + " { var s: " + type + " = { " + first.substr(0, first.find('.')) + " = " + (first == "f0" ? "0i" + std::string(size == "4096" ? "64" : "8") : "{ f1 = 0i64 }") + " }; s." + last + " = " + value(7) + "; s." + first + " = " + value(5) + "; s }\n");
+			program.declare("internal func pass" + size + "(a: int32, s: " + type + ", b: int32): " + type
+				+ " { if (a != 11 || b != 12) { return s; } s." + first + " += " + value(1) + "; s }\n");
+			const std::string x = "x" + size;
+			const std::string y = "y" + size;
+			program.statement("var " + x + ": " + type + " = make" + size + "();");
+			program.statement("var " + y + ": " + type + " = pass" + size + "(11, " + x + ", 12);");
+			program.check("sizeof(" + type + ") == " + size + "i64");
+			// フィールドが 1 つの場合は、後から書いた値だけが残る
+			program.check(x + "." + first + " == " + value(5) + " && " + x + "." + last + " == " + value(size == "1" ? 5 : 7));
+			program.check(y + "." + first + " == " + value(6));
+			program.statement(x + " = " + y + ";");
+			program.statement(y + "." + first + " = " + value(1) + ";");
+			program.check(x + "." + first + " == " + value(6) + " && pass" + size + "(11, " + x + ", 12)." + first + " == " + value(7));
+			program.nextFunction(); // 一時的な領域が 1 つの関数に集まると、スタックが足りなくなる
+		};
+		for (const int size : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 129 }) test(std::to_string(size), "f0", "f" + std::to_string(size - 1));
+		test("4096", "f0", "f511");
+		test("100000", "f0.f0", "f99.f124");
+		program.run();
+	}
+
+	/// <summary>代入・初期化・引数で、評価した時点の値を複製すること。</summary>
+	TEST_METHOD(ValueSemantics)
+	{
+		CheckProgram program(
+			"internal struct P { x: int32; y: int32; }\n"
+			"internal struct Q: P { p: P; ok: bool; big: int64; }\n"
+			"internal func change(p: P): int32 { p.x = 100; p.x }\n"
+			"internal func digits(a: P, b: P, c: int32): int32 { a.x * 1000 + b.x * 100 + a.y * 10 + c }\n"
+			"internal func fact(n: int32, q: Q): Q { if (n == 0) { return q; } fact(n - 1, { x = q.x * n, p = q.p, ok = !q.ok }) }\n"
+			"internal func pick(c: bool, p: P): P { if (c) { { x = 8, y = 9 } } else { p } }\n"
+			"internal func block(): P { { y = 3 } }\n");
+		program.statement("var s: P = { x = 1, y = 2, };");
+		program.statement("s = { x = s.y, y = s.x };");
+		program.check("s.x == 2 && s.y == 1");
+		program.statement("var t: P = s;");
+		program.statement("t.x = 9;");
+		program.check("s.x == 2 && t.x == 9 && change(s) == 100 && s.x == 2");
+		// 引数は左から順に評価し、後の引数による変更は影響しない
+		program.check("digits(s, s = { x = 5, y = 6 }, s.y) == 2516 && s.x == 5");
+		program.check("digits({ x = 1, y = 2 }, { x = 3 }, 4) == 1324");
+		program.statement("var a: P = { x = 0 };");
+		program.statement("a = t = { x = 7 };");
+		program.check("a.x == 7 && a.y == 0 && t.x == 7");
+		program.statement("a = a;");
+		program.check("a.x == 7 && (a = s).y == 6 && a.x == 5 && cast<P>(a).x == 5");
+		// 継承元と、入れ子のフィールド
+		program.statement("var q: Q = { big = 5000000000i64, x = 1, p = { x = 2, y = 3 }, ok = true };");
+		program.check("q.x == 1 && q.y == 0 && q.p.x == 2 && q.p.y == 3 && q.ok && q.big == 5000000000i64");
+		program.statement("q.p = { x = q.p.y, y = q.p.x };");
+		program.check("q.p.x == 3 && q.p.y == 2 && q.ok");
+		program.statement("(q.p).x += 4;");
+		program.check("q.p.x++ == 7 && --q.p.x == 7 && ++(q).p.x == 8 && q.p.y == 2 && q.x == 1");
+		program.statement("q.ok = q.p.x == 0;");
+		program.check("!q.ok && q.big == 5000000000i64");
+		program.check("fact(5, q).x == 120 && fact(5, q).ok && fact(5, q).p.x == 8 && fact(5, q).big == 0i64");
+		program.check("pick(true, s).x == 8 && pick(false, s).x == 5 && block().y == 3 && block().x == 0");
+		program.statement("const chosen: P = if (one() == 1) s else { { x = 0 } };");
+		program.check("chosen.x == 5 && (if (one() == 2) s else chosen).y == 6");
+		program.statement("for (var i = 0; i < 3; ++i) { var fresh: P = { y = i }; check(999u32, fresh.x == 0 && fresh.y == i); fresh.x = 1; }");
+		program.statement("s;");
+		program.statement("block();");
+		program.run();
+	}
+
+	/// <summary>指定しなかったフィールドと余白が 0 で、文字列は NULL になること。</summary>
+	TEST_METHOD(ZeroFill)
+	{
+		CheckProgram program(
+			"import \"kernel32.dll\" {\n"
+			"	internal func RtlFillMemory(target: handle, size: uint64, value: uint8);\n"
+			"	internal func RtlCompareMemory(left: handle, right: handle, size: uint64): uint64;\n"
+			"	internal func length(text: string16): int32 as \"lstrlenW\";\n"
+			"}\n"
+			"internal struct Padded { a: int8; b: int64; c: string16; d: double; e: bool; }\n"
+			"internal struct Raw { a: int64; b: int64; c: int64; d: int64; e: int64; }\n");
+		program.statement("const raw: Raw = { a = 1i64 };");
+		program.statement("for (var i = 0; i < 3; ++i) {");
+		program.statement("var s: Padded = { a = 1i8 };");
+		program.check("RtlCompareMemory(addressof(s), addressof(raw), cast<uint64>(sizeof(Raw))) == 40u64");
+		program.statement("RtlFillMemory(addressof(s), 40u64, 255u8);");
+		program.check("s.a == -1i8 && s.b == -1i64 && s.e");
+		program.statement("}");
+		program.statement("var x: Padded = { d = 1.5 };");
+		program.statement("var y: Padded = { c = \"\" };");
+		program.check("x.c == x.c && !(x.c != x.c) && x.c != y.c && y.c != x.c && y.c == \"\" && !(x.c == \"\") && x.c != \"a\" && \"a\" != x.c");
+		program.check("length(x.c) == 0 && x.d == 1.5 && y.d == 0.0 && !y.e");
+		program.statement("y.c = x.c;");
+		program.check("y.c == x.c");
+		program.statement("y.c = \"abc\";");
+		program.check("y.c == \"abc\" && length(y.c) == 3");
+		program.run();
+	}
+
+	/// <summary>構造体の配置・引数・戻り値と addressof が、C 言語の関数との間で正しいこと。</summary>
+	TEST_METHOD(CompatibleWithC)
+	{
+		const std::string source = "package t;\n"
+			"public struct Mixed { a: int8; b: double; c: int16; d: bool; e: int64; f: float; g: char16; }\n"
+			"public struct Floats { a: float; b: float; }\n"
+			"public struct Three { a: int8; b: int8; c: int8; }\n"
+			"public struct One { a: uint8; }\n"
+			"public struct Base { a: int64; b: int8; }\n"
+			"public struct Derived: Base { c: int8; }\n"
+			"import \"yc_tests.dll\" {\n"
+			"	internal func testTakeAll(a: int32, b: Mixed, c: Floats, d: Three, e: One, f: Derived, g: int64): Derived;\n"
+			"	internal func testMakeFloats(value: Floats): Floats;\n"
+			"	internal func testMakeThree(value: Three): Three;\n"
+			"	internal func testModify(value: handle): bool;\n"
+			"	internal func testCallBack(function: handle, value: int32): int32;\n"
+			"	internal func testSum(value: Three, other: int32): int32;\n"
+			"}\n"
+			"public func forward(a: int32, b: Mixed, c: Floats, d: Three, e: One, f: Derived, g: int64): Derived { testTakeAll(a, b, c, d, e, f, g) }\n"
+			"public func swap(value: Floats): Floats { testMakeFloats(value) }\n"
+			"public func reverse(value: Three): Three { testMakeThree(value) }\n"
+			"public func one(value: One): One { value.a++; value }\n"
+			"public func modify(value: Mixed): int64 { var copy: Mixed = value; if (testModify(addressof(copy)) && copy.d) copy.e else 0i64 }\n"
+			"internal func product(value: Three, other: int32): int32 { (value.a + value.b + value.c) * other }\n"
+			"public func callBack(): int32 { testCallBack(addressof(product), 10) * 100 + testCallBack(addressof(testSum), 10) }\n"
+			"public func sizes(): int64 { sizeof(Mixed) * 1000000i64 + sizeof(Derived) * 10000i64 + sizeof(Base) * 100i64 + sizeof(Three) }\n";
+		for (const std::wstring option : { L"-O0 ", L"-O2 " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"t.y", source);
+			const ProcessResult result = runCompiler(option + L"--target=dll t.y", directory);
+			Assert::AreEqual(0, result.exitCode, widen(result.error).c_str());
+			const HMODULE module = LoadLibraryW((directory.path() / L"t.dll").c_str());
+			Assert::IsNotNull(module, option.c_str());
+			{
+				// 失敗しても DLL を解放してからディレクトリを消す
+				const std::unique_ptr<HINSTANCE__, decltype(&FreeLibrary)> releaser(module, &FreeLibrary);
+				const auto call = [&]<typename Result, typename... Parameters>(Result (*)(Parameters...), const char* name, Parameters... arguments) {
+					const FARPROC function = GetProcAddress(module, name);
+					Assert::IsNotNull(reinterpret_cast<void*>(function), widen(name).c_str());
+					return reinterpret_cast<Result (*)(Parameters...)>(reinterpret_cast<void*>(function))(arguments...);
+				};
+				const Derived derived = call(static_cast<decltype(&testTakeAll)>(nullptr), "t.forward", 7, mixedValue, Floats{ 1.5f, -2.5f },
+					Three{ 1, 2, 3 }, One{ 200 }, Derived{ { 5000000000, 4 }, 5 }, int64_t{ 6 });
+				Assert::IsTrue(derived.base.a == 100 && derived.base.b == 8 && derived.c == 9, option.c_str());
+				const Floats floats = call(static_cast<Floats (*)(Floats)>(nullptr), "t.swap", Floats{ 3.0f, 4.0f });
+				Assert::IsTrue(floats.a == 4.0f && floats.b == 3.0f, option.c_str());
+				const Three three = call(static_cast<Three (*)(Three)>(nullptr), "t.reverse", Three{ 1, 2, 3 });
+				Assert::IsTrue(three.a == 3 && three.b == 2 && three.c == 1, option.c_str());
+				Assert::IsTrue(call(static_cast<One (*)(One)>(nullptr), "t.one", One{ 9 }).a == 10, option.c_str());
+				Assert::AreEqual(int64_t{ 77 }, call(static_cast<int64_t (*)(Mixed)>(nullptr), "t.modify", mixedValue));
+				Assert::AreEqual(6016, call(static_cast<int32_t (*)()>(nullptr), "t.callBack"));
+				Assert::AreEqual(static_cast<int64_t>(sizeof(Mixed) * 1000000 + sizeof(Derived) * 10000 + sizeof(Base) * 100 + sizeof(Three)),
+					call(static_cast<int64_t (*)()>(nullptr), "t.sizes"));
+			}
+		}
+	}
+
+	/// <summary>Windows の API に、関数のアドレスを含む構造体を渡せること。</summary>
+	TEST_METHOD(WindowClass)
+	{
+		assertExitCode(42, "package t;\n"
+			"import \"user32.dll\" {\n"
+			"	internal func RegisterClassExW(value: handle): uint16;\n"
+			"	internal func CreateWindowExW(exStyle: uint32, className: string16, title: string16, style: uint32, x: int32, y: int32, width: int32,\n"
+			"		height: int32, parent: handle, menu: handle, module: handle, parameter: handle): handle;\n"
+			"	internal func SendMessageW(window: handle, message: uint32, w: uint64, l: int64): int64;\n"
+			"	internal func DefWindowProcW(window: handle, message: uint32, w: uint64, l: int64): int64;\n"
+			"}\n"
+			"import \"kernel32.dll\" { internal func GetModuleHandleW(name: handle): handle; }\n"
+			"internal struct WNDCLASSEXW { cbSize: uint32; style: uint32; lpfnWndProc: handle; cbClsExtra: int32; cbWndExtra: int32; hInstance: handle;\n"
+			"	hIcon: handle; hCursor: handle; hbrBackground: handle; lpszMenuName: string16; lpszClassName: string16; hIconSm: handle; }\n"
+			"internal func WndProc(window: handle, message: uint32, w: uint64, l: int64): int64 {\n"
+			"	if (message == 1024u32) { return cast<int64>(w) + l; }\n"
+			"	DefWindowProcW(window, message, w, l)\n"
+			"}\n"
+			"public func entrypoint(): int32 {\n"
+			"	const module = GetModuleHandleW(cast<handle>(0));\n"
+			"	const wce: WNDCLASSEXW = { cbSize = cast<uint32>(sizeof(WNDCLASSEXW)), lpfnWndProc = addressof(WndProc), hInstance = module, lpszClassName = \"yTest\" };\n"
+			"	if (RegisterClassExW(addressof(wce)) == 0u16) { return 1; }\n"
+			// -3 は HWND_MESSAGE
+			"	const window = CreateWindowExW(0u32, \"yTest\", \"\", 0u32, 0, 0, 0, 0, cast<handle>(-3i64), cast<handle>(0), module, cast<handle>(0));\n"
+			"	if (window == cast<handle>(0)) { return 2; }\n"
+			"	cast<int32>(SendMessageW(window, 1024u32, 40u64, 2i64))\n"
+			"}\n");
+	}
+
+	/// <summary>多数の構造体が連なっていても、コンパイルできること。</summary>
+	TEST_METHOD(LongChain)
+	{
+		constexpr int count = 3000;
+		std::string source = "package t;\n";
+		// 使う側を先に宣言する
+		for (int i = count; i > 0; --i) {
+			const std::string next = "S" + std::to_string(i - 1);
+			source += "internal struct S" + std::to_string(i) + (i % 2 == 0 ? ": " + next + " { }\n" : " { f: " + next + "; }\n");
+		}
+		source += "internal struct S0 { x: int32; }\n"
+			"internal func last(s: S" + std::to_string(count) + "): S" + std::to_string(count) + " { s }\n"
+			"public func entrypoint(): int32 { cast<int32>(sizeof(S" + std::to_string(count) + ")) }\n";
+		const TemporaryDirectory directory;
+		directory.write(L"main.y", source);
+		const ProcessResult result = runCompiler(L"-g main.y", directory);
+		Assert::AreEqual(0, result.exitCode, widen(result.error.substr(0, 500)).c_str());
+		Assert::AreEqual(4, runProcess(directory.path() / L"main.exe", L"", directory).exitCode);
+	}
+
+	/// <summary>大きすぎる構造体は、異常終了せずに拒否すること。</summary>
+	TEST_METHOD(TooLarge)
+	{
+		std::string source = "package t;\ninternal struct S0 { a: int8; }\n";
+		for (int i = 1; i <= 70; ++i) {
+			const std::string next = "S" + std::to_string(i - 1);
+			source += "internal struct S" + std::to_string(i) + " { a: " + next + "; b: " + next + "; }\n";
+		}
+		const TemporaryDirectory directory;
+		directory.write(L"main.y", source + "public func entrypoint(): int32 { if (sizeof(S30) == 1073741824i64) 5 else 6 }\n");
+		Assert::AreEqual(0, runCompiler(L"main.y", directory).exitCode);
+		Assert::AreEqual(5, runProcess(directory.path() / L"main.exe", L"", directory).exitCode);
+		for (const std::string name : { "S31", "S70" }) {
+			directory.write(L"large.y", source + "public func entrypoint(): int32 { cast<int32>(sizeof(" + name + ")) }\n");
+			const ProcessResult result = runCompiler(L"large.y", directory);
+			Assert::AreEqual(3, result.exitCode);
+			Assert::IsTrue(result.error.starts_with("yc: error: ") && result.error.find("大きすぎます") != std::string::npos, widen(result.error).c_str());
+		}
+	}
+};
+
+/// <summary>列挙と sizeof のテスト。</summary>
+TEST_CLASS(EnumTests)
+{
+public:
+	/// <summary>値の採番、比較、変換、受け渡し。</summary>
+	TEST_METHOD(Values)
+	{
+		CheckProgram program(
+			"internal enum Color { Red, Green = 5, Blue, Max = 4294967295u32 }\n"
+			"internal enum Other { Red = 1, }\n"
+			"internal struct S { a: int8; color: Color; }\n"
+			"internal func next(c: Color): Color { if (c == Color.Red) Color.Green else Color.Blue }\n"
+			"internal func blue(c: Color): bool { c == t.Color.Blue }\n");
+		program.check("cast<int32>(Color.Red) == 0 && cast<int32>(Color.Green) == 5 && cast<uint8>(Color.Blue) == 6u8 && cast<int32>(Other.Red) == 1");
+		// uint32 なので、符号は広がらない
+		program.check("cast<int64>(Color.Max) == 4294967295i64 && cast<int32>(Color.Max) == -1");
+		program.statement("var c = Color.Red;");
+		program.check("c == Color.Red && c != Color.Green && blue(next(next(c)))");
+		program.statement("c = Color.Max;");
+		program.check("c == Color.Max && cast<uint64>(c) == 4294967295u64 && cast<Color>(c) == c");
+		program.statement("var s: S = { a = -1i8 };");
+		program.check("s.color == Color.Red && sizeof(S) == 8i64");
+		program.statement("s.color = next(s.color);");
+		program.check("s.color == Color.Green && s.a == -1i8");
+		program.run();
+	}
+
+	/// <summary>sizeof の値。</summary>
+	TEST_METHOD(SizeOf)
+	{
+		CheckProgram program("internal enum E { A }");
+		for (const auto& [type, size] : std::initializer_list<std::pair<std::string, int>>{ { "int8", 1 }, { "uint8", 1 }, { "char8", 1 }, { "bool", 1 },
+			{ "int16", 2 }, { "uint16", 2 }, { "char16", 2 }, { "int32", 4 }, { "uint32", 4 }, { "char32", 4 }, { "float", 4 }, { "E", 4 },
+			{ "int64", 8 }, { "uint64", 8 }, { "double", 8 }, { "string8", 8 }, { "string16", 8 }, { "string32", 8 }, { "handle", 8 }, { "int", 4 } }) {
+			program.check("sizeof(" + type + ") == " + std::to_string(size) + "i64");
+		}
+		program.run();
+	}
+
+	/// <summary>別のソースで宣言した型を使えること。</summary>
+	TEST_METHOD(OtherSource)
+	{
+		for (const std::wstring option : { L"-O0 ", L"-O2 " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"main.y", "package app; using lib; public func entrypoint(): int32 { const p: Pair = make(Kind.Two); p.a + cast<int32>(p.kind) }");
+			directory.write(L"lib.y", "package lib; public func make(kind: Kind): Pair { { a = 40, kind = kind } } public struct Pair { a: int32; kind: Kind; } public enum Kind { One = 1, Two }");
+			const ProcessResult result = runCompiler(option + L"main.y lib.y", directory);
+			Assert::AreEqual(0, result.exitCode, widen(result.error).c_str());
+			Assert::AreEqual(42, runProcess(directory.path() / L"main.exe", L"", directory).exitCode);
+		}
 	}
 };
 

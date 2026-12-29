@@ -206,7 +206,7 @@ void build(const CommandLine& commandLine, const std::vector<std::wstring>& sour
 		check(result.getReferenceRoot(static_cast<uint32_t>(i), &references[i]));
 	}
 	const Program program(std::move(roots), references);
-	const std::string metadata = createMetadata(program.sources());
+	const std::string metadata = createMetadata(program);
 
 	const std::filesystem::path output = absolutePath(outputPath(commandLine));
 	const std::filesystem::path outputDirectory = output.parent_path();

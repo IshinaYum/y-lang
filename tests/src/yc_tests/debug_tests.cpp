@@ -6,12 +6,14 @@
 #include <set>
 
 #include <dbghelp.h>
+#include <oleauto.h>
 
 #include <CppUnitTest.h>
 
 #include "test_support.h"
 
 #pragma comment(lib, "dbghelp.lib")
+#pragma comment(lib, "oleaut32.lib")
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -124,6 +126,43 @@ public:
 			static_cast<std::map<std::wstring, SYMBOL_INFOW>*>(context)->emplace(symbol->Name, *symbol);
 			return TRUE;
 		}, &result);
+		return result;
+	}
+
+	/// <summary>型の、フィールドまたは列挙のメンバーを「名前:位置または値」、継承元を「型名」の形で返す。</summary>
+	std::vector<std::wstring> membersOf(ULONG type) const
+	{
+		DWORD count = 0;
+		Assert::IsTrue(SymGetTypeInfo(process_, base_, type, TI_GET_CHILDRENCOUNT, &count));
+		std::vector<ULONG> buffer(sizeof(TI_FINDCHILDREN_PARAMS) / sizeof(ULONG) + count);
+		auto* const children = reinterpret_cast<TI_FINDCHILDREN_PARAMS*>(buffer.data());
+		children->Count = count;
+		Assert::IsTrue(SymGetTypeInfo(process_, base_, type, TI_FINDCHILDREN, children));
+		std::vector<std::wstring> result;
+		for (DWORD i = 0; i < count; ++i) {
+			const ULONG child = children->ChildId[i];
+			std::wstring text = nameOf(child);
+			DWORD offset = 0;
+			VARIANT value{};
+			if (SymGetTypeInfo(process_, base_, child, TI_GET_VALUE, &value)) {
+				VARIANT converted{};
+				Assert::IsTrue(SUCCEEDED(VariantChangeType(&converted, &value, 0, VT_I8)));
+				text += L":" + std::to_wstring(converted.llVal);
+			} else if (SymGetTypeInfo(process_, base_, child, TI_GET_OFFSET, &offset)) {
+				text += L":" + std::to_wstring(offset);
+			}
+			result.push_back(text);
+		}
+		return result;
+	}
+
+	/// <summary>型またはフィールドの名前を返す。</summary>
+	std::wstring nameOf(ULONG type) const
+	{
+		wchar_t* name = nullptr;
+		if (!SymGetTypeInfo(process_, base_, type, TI_GET_SYMNAME, &name) || !name) return L"";
+		const std::wstring result = name;
+		LocalFree(name);
 		return result;
 	}
 
@@ -298,6 +337,57 @@ public:
 		}
 		// 3 は SHA-256
 		Assert::IsTrue(std::pair<DWORD, DWORD>{ 3, 32 } == symbols.checksum(directory.path() / L"src" / L"b.y"));
+	}
+
+	/// <summary>構造体のフィールド、継承元、列挙のメンバーが分かること。別のパッケージの同じ名前の型と区別できること。</summary>
+	TEST_METHOD(Types)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"other.y", "package other; public struct S { z: int32; w: int32; } public func make(): S { { z = 5 } }");
+		directory.write(L"main.y", "package t;\n"
+			"internal enum Color { Red, Green = 7 }\n"
+			"internal struct Base { a: int8; b: int64; }\n"
+			"internal struct Derived: Base { color: Color; ok: bool; }\n"
+			"internal struct S { x: int32; y: int32; }\n"
+			"internal func stop(d: Derived, s: S, zero: int32): int32 {\n"
+			"	const o = other.make();\n"
+			"	const c = d.color;\n"
+			"	1 / zero\n"
+			"}\n"
+			"public func entrypoint(): int32 { stop({ a = 1i8, b = 2i64, color = Color.Green, ok = true }, { x = 3, y = 4 }, 0) }\n");
+		compile(L"-g main.y other.y", directory);
+		const std::filesystem::path executable = directory.path() / L"main.exe";
+
+		struct Derived {
+			int8_t a;
+			int64_t b;
+			int32_t color;
+			bool ok;
+		};
+		Derived d{};
+		std::pair<int32_t, int32_t> s;
+		std::map<std::wstring, std::vector<std::wstring>> types;
+		debugUntilTrap(executable, [&](HANDLE process, HANDLE thread, DWORD64 base) {
+			const Symbols symbols(process, executable, base);
+			CONTEXT context{};
+			context.ContextFlags = CONTEXT_FULL;
+			Assert::IsTrue(GetThreadContext(thread, &context));
+			const auto variables = symbols.variablesAt(context.Rip);
+			d = readVariable<Derived>(process, context, variables, L"d");
+			s = readVariable<std::pair<int32_t, int32_t>>(process, context, variables, L"s");
+			for (const auto& [name, symbol] : variables) {
+				if (name != L"zero") types.emplace(name + L" " + symbols.nameOf(symbol.TypeIndex), symbols.membersOf(symbol.TypeIndex));
+			}
+		});
+		Assert::IsTrue(d.a == 1 && d.b == 2 && d.color == 7 && d.ok);
+		Assert::IsTrue(s.first == 3 && s.second == 4);
+		std::wstring text;
+		for (const auto& [name, members] : types) {
+			text += name + L" {";
+			for (const std::wstring& member : members) text += L" " + member;
+			text += L" }\n";
+		}
+		Assert::AreEqual(std::wstring(L"c t.Color { Red:0 Green:7 }\nd t.Derived { t.Base:0 color:16 ok:20 }\no other.S { z:0 w:4 }\ns t.S { x:0 y:4 }\n"), text);
 	}
 
 	/// <summary>-O2 と同時に指定でき、動作が変わらないこと。</summary>

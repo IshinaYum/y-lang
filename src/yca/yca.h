@@ -118,6 +118,7 @@ enum class TokenKind : uint32_t {
 	Property = 16,
 	Variable = 17,
 	Parameter = 18,
+	EnumMember = 19,
 };
 
 /// <summary>トークンの修飾。ビットを組み合わせて使う。</summary>
@@ -168,6 +169,10 @@ enum class ValueType : uint32_t {
 	String16 = 17,
 	String32 = 18,
 	Handle = 19,
+	Struct = 20, // 構造体。宣言は INode::getTypeDeclaration
+	Enum = 21, // 列挙。値は uint32。宣言は INode::getTypeDeclaration
+	VariablePointer = 22, // addressof（変数）の結果
+	FunctionPointer = 23, // addressof（関数）の結果
 };
 
 /// <summary>
@@ -212,11 +217,21 @@ enum class NodeKind : uint32_t {
 	Cast = 33, // [型, 式]
 	Error = 34, // 解析できなかった部分
 	Reference = 35, // 参照する DLL のファイル名 [ReferencePackage...]
-	ReferencePackage = 36, // パッケージ名 [ReferenceFunction...]。public な関数だけを含む
+	ReferencePackage = 36, // パッケージ名 [ReferenceFunction・ReferenceStruct・ReferenceEnum...]。public な定義だけを含む
 	ReferenceFunction = 37, // 関数名 [ParameterList, 戻り値の型?]
+	Struct = 38, // 構造体名 [継承元の型?, Field...]
+	Field = 39, // フィールド名 [型]
+	Enum = 40, // 列挙名 [EnumMember...]
+	EnumMember = 41, // メンバー名 [値の式?]。getIntegerValue は、自動採番した後の値
+	StructInitializer = 42, // [FieldInitializer...]。書いた順
+	FieldInitializer = 43, // フィールド名 [値]
+	SizeOf = 44, // [型]
+	AddressOf = 45, // [Name]
+	ReferenceStruct = 46, // 構造体名 [継承元の型?, Field...]
+	ReferenceEnum = 47, // 列挙名 [EnumMember...]
 };
 
-/// <summary>関数のアクセス修飾子。</summary>
+/// <summary>関数・構造体・列挙のアクセス修飾子。</summary>
 enum class Access : uint32_t {
 	None = 0,
 	Public = 1,
@@ -246,7 +261,7 @@ public:
 	/// <summary>開始位置を返す。参照する DLL の宣言の場合は、行・列とも 0。</summary>
 	virtual Location getLocation() const noexcept = 0;
 
-	/// <summary>関数のアクセス修飾子を返す。</summary>
+	/// <summary>関数・構造体・列挙のアクセス修飾子を返す。</summary>
 	virtual Access getAccess() const noexcept = 0;
 
 	/// <summary>const の変数または引数かどうかを返す。</summary>
@@ -258,13 +273,16 @@ public:
 	/// <summary>追加の文字列を返す。意味は NodeKind を参照。</summary>
 	virtual const char* getDetail(uint32_t* length) const noexcept = 0;
 
-	/// <summary>整数リテラルの値を返す。直前の単項 - は含まない。</summary>
+	/// <summary>整数リテラルと EnumMember の値を返す。リテラルの直前の単項 - は含まない。</summary>
 	virtual uint64_t getIntegerValue() const noexcept = 0;
 
 	/// <summary>浮動小数リテラルの値を返す。float の場合は、float に丸めた値を返す。</summary>
 	virtual double getFloatValue() const noexcept = 0;
 
-	/// <summary>Name と Member が指す宣言（Variable・Parameter・Function・ExternFunction・ReferenceFunction）を返す。無い場合は nullptr。</summary>
+	/// <summary>
+	/// Name・Member・AddressOf が指す宣言（Variable・Parameter・Function・ExternFunction・ReferenceFunction・Field・EnumMember）を返す。
+	/// FieldInitializer の場合は Field を返す。無い場合は nullptr。
+	/// </summary>
 	virtual const INode* getDeclaration() const noexcept = 0;
 
 	/// <summary>子ノードの数を返す。</summary>
@@ -275,6 +293,9 @@ public:
 
 	/// <summary>Block の、閉じかっこの位置を返す。それ以外は getLocation と同じ。</summary>
 	virtual Location getEndLocation() const noexcept = 0;
+
+	/// <summary>型が Struct または Enum の場合に、その宣言（Struct・ReferenceStruct・Enum・ReferenceEnum）を返す。それ以外は nullptr。</summary>
+	virtual const INode* getTypeDeclaration() const noexcept = 0;
 
 protected:
 	~INode() = default;

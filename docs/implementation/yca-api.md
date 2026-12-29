@@ -86,6 +86,7 @@ public:
     virtual uint32_t getChildCount() const noexcept = 0;
     virtual const INode* getChild(uint32_t index) const noexcept = 0;  // 省略された場合は nullptr
     virtual Location getEndLocation() const noexcept = 0;      // Block の閉じかっこの位置
+    virtual const INode* getTypeDeclaration() const noexcept = 0;  // 型が構造体または列挙の場合の、その宣言
 protected:
     ~INode() = default;
 };
@@ -139,7 +140,8 @@ virtual Status getTokens(uint32_t sourceIndex, const Token** tokens, uint32_t* c
 | `Package` | パッケージ名 | `namespace` | 構文解析・意味解析 |
 | `Class`、`Struct`、`Interface`、`Enum` | 型の名前 | `class`、`struct`、`interface`、`enum` | 構文解析・意味解析 |
 | `Function`、`Method` | 関数、メソッドの名前 | `function`、`method` | 構文解析・意味解析 |
-| `Property` | プロパティの名前 | `property` | 構文解析・意味解析 |
+| `Property` | プロパティ、構造体のフィールドの名前 | `property` | 構文解析・意味解析 |
+| `EnumMember` | 列挙のメンバーの名前 | `enumMember` | 構文解析・意味解析 |
 | `Variable`、`Parameter` | 変数、引数の名前 | `variable`、`parameter` | 構文解析・意味解析 |
 
 | `TokenModifier` | 対象 | LSP の修飾 |

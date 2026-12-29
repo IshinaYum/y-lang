@@ -93,6 +93,7 @@
     <ClCompile Include="command_line.cpp" />
     <ClCompile Include="compiler.cpp" />
     <ClCompile Include="diagnostic_format.cpp" />
+    <ClCompile Include="layout.cpp" />
     <ClCompile Include="linker.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="metadata.cpp" />
@@ -113,6 +114,7 @@
     <ClInclude Include="errors.h" />
     <ClInclude Include="debug_info.h" />
     <ClInclude Include="handle.h" />
+    <ClInclude Include="layout.h" />
     <ClInclude Include="linker.h" />
     <ClInclude Include="linker_process.h" />
     <ClInclude Include="metadata.h" />

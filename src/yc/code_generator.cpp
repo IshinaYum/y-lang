@@ -20,6 +20,7 @@
 
 #include "debug_info.h"
 #include "errors.h"
+#include "layout.h"
 
 namespace yc {
 namespace {
@@ -120,10 +121,13 @@ public:
 		case ValueType::Int32:
 		case ValueType::UInt32:
 		case ValueType::Char32:
+		case ValueType::Enum:
 			return llvm::Type::getInt32Ty(context());
 		case ValueType::Int64:
 		case ValueType::UInt64:
 		case ValueType::Handle:
+		case ValueType::VariablePointer:
+		case ValueType::FunctionPointer:
 			return llvm::Type::getInt64Ty(context());
 		case ValueType::Float:
 			return llvm::Type::getFloatTy(context());
@@ -134,6 +138,7 @@ public:
 		case ValueType::String8:
 		case ValueType::String16:
 		case ValueType::String32:
+		case ValueType::Struct: // 値を置いた領域へのポインタ
 			return llvm::PointerType::getUnqual(context());
 		case ValueType::None:
 		case ValueType::Unknown:
@@ -142,23 +147,58 @@ public:
 		return llvm::Type::getVoidTy(context());
 	}
 
-	/// <summary>引数と戻り値に使う LLVM の型を返す。</summary>
-	llvm::Type* abiTypeOf(ValueType type) const
+	/// <summary>変数やフィールドの領域に使う LLVM の型を返す。</summary>
+	llvm::Type* memoryTypeOf(const INode& node) const
 	{
-		// C++ の bool に合わせる
-		return type == ValueType::Bool ? llvm::Type::getInt8Ty(context()) : typeOf(type);
+		if (node.getType() == ValueType::Struct) return llvm::ArrayType::get(llvm::Type::getInt8Ty(context()), layouts_.of(node).size);
+		// C++ の bool に合わせる。外部関数が 0 と 1 以外を書き込んでも、読むときに直せる
+		return node.getType() == ValueType::Bool ? llvm::Type::getInt8Ty(context()) : typeOf(node.getType());
+	}
+
+	/// <summary>引数と戻り値に使う LLVM の型を返す。ポインタを通して渡す構造体の場合は nullptr。</summary>
+	llvm::Type* abiTypeOf(const INode& node) const
+	{
+		if (node.getType() != ValueType::Struct) return memoryTypeOf(node);
+		// Windows x64 の C 言語の規則。サイズだけで決まり、フィールドの型によらない
+		const uint64_t size = layouts_.of(node).size;
+		if (size != 1 && size != 2 && size != 4 && size != 8) return nullptr;
+		return llvm::Type::getIntNTy(context(), static_cast<uint32_t>(size * 8));
+	}
+
+	/// <summary>関数の戻り値を、呼び出し側が用意した領域に書き込むかどうかを返す。</summary>
+	bool returnsIndirectly(const INode& function) const
+	{
+		const INode* const result = function.getChild(1);
+		return result && !abiTypeOf(*result);
 	}
 
 	/// <summary>Function・ExternFunction・ReferenceFunction の、LLVM の関数の型を返す。</summary>
+	/// <remarks>戻り値を領域に書き込む場合は、領域へのポインタが先頭の引数になる。</remarks>
 	llvm::FunctionType* functionTypeOf(const INode& function) const
 	{
+		llvm::Type* const pointer = llvm::PointerType::getUnqual(context());
 		const INode& list = *function.getChild(0);
+		const bool isIndirect = returnsIndirectly(function);
 		std::vector<llvm::Type*> parameters;
+		if (isIndirect) parameters.push_back(pointer);
 		for (uint32_t i = 0; i < list.getChildCount(); ++i) {
-			parameters.push_back(abiTypeOf(list.getChild(i)->getType()));
+			llvm::Type* const type = abiTypeOf(*list.getChild(i));
+			parameters.push_back(type ? type : pointer);
 		}
-		const INode* result = function.getChild(1);
-		return llvm::FunctionType::get(result ? abiTypeOf(result->getType()) : llvm::Type::getVoidTy(context()), parameters, false);
+		const INode* const result = function.getChild(1);
+		return llvm::FunctionType::get(result && !isIndirect ? abiTypeOf(*result) : llvm::Type::getVoidTy(context()), parameters, false);
+	}
+
+	/// <summary>戻り値の領域を表す先頭の引数に付ける属性を返す。</summary>
+	llvm::Attribute returnAreaAttribute(const INode& function) const
+	{
+		return llvm::Attribute::getWithStructRetType(context(), memoryTypeOf(*function.getChild(1)));
+	}
+
+	/// <summary>構造体の配置を返す。</summary>
+	Layouts& layouts() const
+	{
+		return layouts_;
 	}
 
 	/// <summary>y-lang の関数を返す。まだ無い場合は宣言する。</summary>
@@ -168,7 +208,9 @@ public:
 		// 組み込み関数と解釈されないように、LLVM の名前の変換を止める
 		if (name.starts_with("llvm.")) name.insert(0, 1, '\1');
 		if (llvm::Function* existing = module_.getFunction(name)) return existing;
-		return createFunction(name, functionTypeOf(function));
+		llvm::Function* const result = createFunction(name, functionTypeOf(function));
+		if (returnsIndirectly(function)) result->addParamAttr(0, returnAreaAttribute(function));
+		return result;
 	}
 
 	/// <summary>関数を宣言し、すべての関数に共通の属性を付ける。</summary>
@@ -239,6 +281,7 @@ private:
 	llvm::Module& module_;
 	const Program& program_;
 	const CodeOptions& options_;
+	mutable Layouts layouts_; // 計算した結果を残す
 	std::map<std::pair<uint32_t, std::string>, llvm::Constant*> strings_;
 };
 
@@ -268,9 +311,10 @@ public:
 		llvm::BasicBlock* const body = createBlock("body");
 		builder_.SetInsertPoint(body);
 		const INode& parameters = *node_.getChild(0);
+		const uint32_t firstArgument = module_.returnsIndirectly(node_) ? 1 : 0;
 		for (uint32_t i = 0; i < parameters.getChildCount(); ++i) {
 			const INode& parameter = *parameters.getChild(i);
-			declareVariable(parameter, fromAbi(function_->getArg(i), parameter.getType()), i + 1);
+			storeAbi(function_->getArg(firstArgument + i), createVariable(parameter, i + 1), parameter);
 		}
 
 		const INode& block = *node_.getChild(2);
@@ -350,20 +394,22 @@ private:
 		return llvm::BasicBlock::Create(module_.context(), name, function_);
 	}
 
-	/// <summary>関数の先頭に変数の領域を作る。</summary>
-	llvm::AllocaInst* createSlot(ValueType type)
+	/// <summary>関数の先頭に、ノードの型の値を置く領域を作る。</summary>
+	llvm::AllocaInst* createSlot(const INode& node)
 	{
-		return llvm::IRBuilder<>(entry_).CreateAlloca(module_.typeOf(type));
+		llvm::AllocaInst* const slot = llvm::IRBuilder<>(entry_).CreateAlloca(module_.memoryTypeOf(node));
+		if (node.getType() == ValueType::Struct) slot->setAlignment(alignmentOf(node));
+		return slot;
 	}
 
-	/// <summary>Variable または Parameter の領域を作り、最初の値を入れる。</summary>
+	/// <summary>Variable または Parameter の領域を作る。</summary>
 	/// <param name="argumentNumber">引数の番号（1 から）。変数の場合は 0。</param>
-	void declareVariable(const INode& declaration, llvm::Value* value, uint32_t argumentNumber = 0)
+	llvm::AllocaInst* createVariable(const INode& declaration, uint32_t argumentNumber)
 	{
-		llvm::AllocaInst* const slot = createSlot(declaration.getType());
+		llvm::AllocaInst* const slot = createSlot(declaration);
 		if (debug_) debug_->addVariable(declaration, argumentNumber, scope_, slot, builder_);
-		builder_.CreateStore(value, slot);
 		variables_.emplace(&declaration, slot);
+		return slot;
 	}
 
 	/// <summary>名前が指す変数の領域を返す。</summary>
@@ -372,22 +418,64 @@ private:
 		return variables_.at(name.getDeclaration());
 	}
 
-	/// <summary>値を、引数と戻り値に使う型に変える。</summary>
-	llvm::Value* toAbi(llvm::Value* value)
+	/// <summary>ノードの型のアラインメントを返す。</summary>
+	llvm::Align alignmentOf(const INode& node) const
 	{
-		return value->getType()->isIntegerTy(1) ? builder_.CreateZExt(value, builder_.getInt8Ty()) : value;
+		return llvm::Align(module_.layouts().of(node).alignment);
 	}
 
-	/// <summary>引数や戻り値を、式の値に使う型に変える。</summary>
-	llvm::Value* fromAbi(llvm::Value* value, ValueType type)
+	/// <summary>領域から値を読む。</summary>
+	/// <param name="node">値の型を表すノード。構造体ではないもの。</param>
+	llvm::Value* load(llvm::Value* address, const INode& node)
 	{
-		return type == ValueType::Bool ? builder_.CreateICmpNE(value, builder_.getInt8(0)) : value;
+		llvm::Value* const value = builder_.CreateLoad(module_.memoryTypeOf(node), address);
+		return node.getType() == ValueType::Bool ? builder_.CreateICmpNE(value, builder_.getInt8(0)) : value;
+	}
+
+	/// <summary>領域に値を書く。構造体の場合は複製する。</summary>
+	/// <param name="value">値。構造体の場合は、値を置いた領域。</param>
+	/// <param name="address">書き込む領域。</param>
+	/// <param name="node">値の型を表すノード。</param>
+	void store(llvm::Value* value, llvm::Value* address, const INode& node)
+	{
+		if (node.getType() == ValueType::Struct) {
+			const llvm::Align alignment = alignmentOf(node);
+			builder_.CreateMemCpy(address, alignment, value, alignment, module_.layouts().of(node).size);
+		} else {
+			builder_.CreateStore(value->getType()->isIntegerTy(1) ? builder_.CreateZExt(value, builder_.getInt8Ty()) : value, address);
+		}
+	}
+
+	/// <summary>引数や戻り値として渡された値を、領域に書く。</summary>
+	void storeAbi(llvm::Value* value, llvm::Value* address, const INode& node)
+	{
+		if (node.getType() == ValueType::Struct && module_.abiTypeOf(node)) {
+			builder_.CreateAlignedStore(value, address, alignmentOf(node));
+		} else if (node.getType() == ValueType::Struct) {
+			store(value, address, node);
+		} else {
+			builder_.CreateStore(value, address);
+		}
+	}
+
+	/// <summary>式の値を、引数と戻り値に使う形に変える。ポインタを通して渡す構造体の場合は、領域をそのまま返す。</summary>
+	llvm::Value* toAbi(llvm::Value* value, const INode& node)
+	{
+		if (node.getType() != ValueType::Struct) return value->getType()->isIntegerTy(1) ? builder_.CreateZExt(value, builder_.getInt8Ty()) : value;
+		llvm::Type* const type = module_.abiTypeOf(node);
+		return type ? builder_.CreateAlignedLoad(type, value, alignmentOf(node)) : value;
 	}
 
 	/// <summary>関数から戻る。</summary>
 	void emitReturn(llvm::Value* value)
 	{
-		builder_.CreateRet(toAbi(value));
+		const INode& type = *node_.getChild(1);
+		if (module_.returnsIndirectly(node_)) {
+			store(value, function_->getArg(0), type);
+			builder_.CreateRetVoid();
+		} else {
+			builder_.CreateRet(toAbi(value, type));
+		}
 	}
 
 	/// <summary>条件が成り立たない場合に異常終了する。</summary>
@@ -434,7 +522,13 @@ private:
 		case NodeKind::Block:
 			return emitBlock(node);
 		case NodeKind::Variable:
-			declareVariable(node, emitValue(*node.getChild(1)));
+			if (node.getType() == ValueType::Struct) {
+				// 初期値の式からは、この変数がまだ見えないので、直接書き込める
+				emitStructInto(*node.getChild(1), createVariable(node, 0));
+			} else {
+				llvm::Value* const value = emitValue(*node.getChild(1));
+				store(value, createVariable(node, 0), node);
+			}
 			return nullptr;
 		case NodeKind::ExpressionStatement:
 			emitValue(*node.getChild(0));
@@ -539,29 +633,119 @@ private:
 		llvm::BasicBlock* const elseBlock = elseBody ? createBlock("if.else") : nullptr;
 		llvm::BasicBlock* const endBlock = createBlock("if.end");
 		// 分岐の途中で抜ける場合も同じ方法で扱えるように、領域を通して値を受け渡す
-		llvm::AllocaInst* const slot = node.getType() == ValueType::None ? nullptr : createSlot(node.getType());
+		llvm::AllocaInst* const slot = node.getType() == ValueType::None ? nullptr : createSlot(node);
 
 		builder_.CreateCondBr(condition, thenBlock, elseBlock ? elseBlock : endBlock);
 		const auto emitBody = [&](llvm::BasicBlock* block, const INode& body) {
 			builder_.SetInsertPoint(block);
 			llvm::Value* const value = emitStatement(body);
-			if (slot && value) builder_.CreateStore(value, slot);
+			if (slot && value) store(value, slot, node);
 			emitBranch(endBlock);
 		};
 		emitBody(thenBlock, *node.getChild(1));
 		if (elseBody) emitBody(elseBlock, *elseBody);
 		builder_.SetInsertPoint(endBlock);
-		return slot ? builder_.CreateLoad(slot->getAllocatedType(), slot) : nullptr;
+		if (!slot) return nullptr;
+		return node.getType() == ValueType::Struct ? slot : load(slot, node);
 	}
 
 	// ---- 式 ----
 
 	/// <summary>式を生成し、必要な場合は暗黙変換する。</summary>
-	/// <returns>式の値。値を返さない関数の呼び出しなどの場合は nullptr。</returns>
+	/// <returns>
+	/// 式の値。値を返さない関数の呼び出しなどの場合は nullptr。
+	/// 構造体の場合は、評価した時点の値を持つ、他から変更されない領域。
+	/// </returns>
 	llvm::Value* emitValue(const INode& node)
 	{
+		if (node.getType() == ValueType::Struct) {
+			llvm::Value* const slot = createSlot(node);
+			emitStructInto(node, slot);
+			return slot;
+		}
 		llvm::Value* const value = emitExpression(node);
 		return value ? convert(value, node.getType(), node.getConvertedType()) : nullptr;
+	}
+
+	/// <summary>構造体の式を評価し、領域に書き込む。</summary>
+	/// <param name="node">構造体の式。</param>
+	/// <param name="destination">書き込む領域。評価中の式から見えないこと。</param>
+	void emitStructInto(const INode& node, llvm::Value* destination)
+	{
+		const LocationGuard guard(*this, node);
+		switch (node.getKind()) {
+		case NodeKind::Parenthesized:
+			emitStructInto(*node.getChild(0), destination);
+			break;
+		case NodeKind::StructInitializer:
+			emitInitializer(node, destination);
+			break;
+		case NodeKind::Call:
+			emitCall(node, destination);
+			break;
+		case NodeKind::Name:
+		case NodeKind::Member:
+			store(addressOf(node), destination, node);
+			break;
+		default:
+			store(emitExpression(node), destination, node);
+			break;
+		}
+	}
+
+	/// <summary>構造体の中括弧による初期化を生成する。指定の無いフィールドと余白は 0 にする。</summary>
+	void emitInitializer(const INode& node, llvm::Value* destination)
+	{
+		const INode& structure = *node.getTypeDeclaration();
+		builder_.CreateMemSet(destination, builder_.getInt8(0), module_.layouts().of(node).size, alignmentOf(node));
+		for (uint32_t i = 0; i < node.getChildCount(); ++i) {
+			const INode& item = *node.getChild(i);
+			const INode& value = *item.getChild(0);
+			llvm::Value* const address = fieldAddress(destination, module_.layouts().offsetOf(structure, *item.getDeclaration()));
+			if (item.getType() == ValueType::Struct) {
+				emitStructInto(value, address);
+			} else {
+				store(emitValue(value), address, item);
+			}
+		}
+	}
+
+	/// <summary>構造体の領域の中の、フィールドの領域を返す。</summary>
+	llvm::Value* fieldAddress(llvm::Value* structure, uint64_t offset)
+	{
+		return offset == 0 ? structure : builder_.CreatePtrAdd(structure, builder_.getInt64(offset), "", llvm::GEPNoWrapFlags::inBounds());
+	}
+
+	/// <summary>変数またはフィールドの領域を返す。変数から始まらない式の場合は、式の値を置いた領域の中を返す。</summary>
+	llvm::Value* addressOf(const INode& target)
+	{
+		uint64_t offset = 0;
+		const INode* node = &withoutParentheses(target);
+		while (node->getKind() == NodeKind::Member) {
+			const INode& structure = withoutParentheses(*node->getChild(0));
+			offset += module_.layouts().offsetOf(*structure.getTypeDeclaration(), *node->getDeclaration());
+			node = &structure;
+		}
+		return fieldAddress(node->getKind() == NodeKind::Name ? slotOf(*node) : emitValue(*node), offset);
+	}
+
+	/// <summary>addressof の対象のアドレスを返す。</summary>
+	llvm::Value* emitAddressOf(const INode& node)
+	{
+		const INode& declaration = *node.getDeclaration();
+		llvm::Value* address = nullptr;
+		switch (declaration.getKind()) {
+		case NodeKind::Variable:
+			address = variables_.at(&declaration);
+			break;
+		case NodeKind::Function:
+			address = module_.functionOf(declaration);
+			break;
+		default:
+			address = builder_.CreateLoad(builder_.getPtrTy(), module_.importAddressOf(declaration));
+			break;
+		}
+		return builder_.CreatePtrToInt(address, builder_.getInt64Ty());
 	}
 
 	/// <summary>式を生成する。値は暗黙変換する前のもの。</summary>
@@ -579,7 +763,16 @@ private:
 		case NodeKind::StringLiteral:
 			return module_.stringOf(textOf(node), stringUnitBits(node.getType()));
 		case NodeKind::Name:
-			return builder_.CreateLoad(type, slotOf(node));
+			return load(slotOf(node), node);
+		case NodeKind::Member:
+			if (node.getDeclaration()->getKind() == NodeKind::EnumMember) {
+				return llvm::ConstantInt::get(type, node.getDeclaration()->getIntegerValue());
+			}
+			return load(addressOf(node), node);
+		case NodeKind::SizeOf:
+			return llvm::ConstantInt::get(type, module_.layouts().of(*node.getChild(0)).size);
+		case NodeKind::AddressOf:
+			return emitAddressOf(node);
 		case NodeKind::Parenthesized:
 			return emitValue(*node.getChild(0));
 		case NodeKind::Prefix:
@@ -591,7 +784,7 @@ private:
 		case NodeKind::Assignment:
 			return emitAssignment(node);
 		case NodeKind::Call:
-			return emitCall(node);
+			return emitCall(node, nullptr);
 		case NodeKind::Cast:
 			return convert(emitValue(*node.getChild(1)), node.getChild(1)->getConvertedType(), node.getType());
 		case NodeKind::IfStatement:
@@ -655,11 +848,12 @@ private:
 	/// <returns>変更する前の値と、変更した後の値。</returns>
 	std::pair<llvm::Value*, llvm::Value*> emitIncrement(const INode& node)
 	{
-		llvm::AllocaInst* const slot = slotOf(withoutParentheses(*node.getChild(0)));
-		llvm::Value* const before = builder_.CreateLoad(slot->getAllocatedType(), slot);
-		llvm::Value* const one = llvm::ConstantInt::get(slot->getAllocatedType(), 1);
+		const INode& target = *node.getChild(0);
+		llvm::Value* const address = addressOf(target);
+		llvm::Value* const before = load(address, target);
+		llvm::Value* const one = llvm::ConstantInt::get(before->getType(), 1);
 		llvm::Value* const after = textOf(node) == "++" ? builder_.CreateAdd(before, one) : builder_.CreateSub(before, one);
-		builder_.CreateStore(after, slot);
+		store(after, address, target);
 		return { before, after };
 	}
 
@@ -774,26 +968,30 @@ private:
 	{
 		const std::string_view op = textOf(node);
 		const INode& right = *node.getChild(1);
-		llvm::AllocaInst* const slot = slotOf(withoutParentheses(*node.getChild(0)));
+		llvm::Value* const address = addressOf(*node.getChild(0));
 		llvm::Value* value = nullptr;
 		if (op == "=") {
 			value = emitValue(right);
 		} else {
 			// 左側の値を読んでから、右側を評価する
-			llvm::Value* const left = builder_.CreateLoad(slot->getAllocatedType(), slot);
-			value = emitOperation(op.substr(0, op.size() - 1), left, node.getType(), right);
+			value = emitOperation(op.substr(0, op.size() - 1), load(address, node), node.getType(), right);
 		}
-		builder_.CreateStore(value, slot);
+		store(value, address, node);
 		return value;
 	}
 
 	/// <summary>関数呼び出しを生成する。</summary>
-	llvm::Value* emitCall(const INode& node)
+	/// <param name="destination">構造体の戻り値を書き込む領域。戻り値が構造体でない場合は nullptr。</param>
+	/// <returns>戻り値。値を返さない場合と、構造体を返す場合は nullptr。</returns>
+	llvm::Value* emitCall(const INode& node, llvm::Value* destination)
 	{
 		const INode& function = *withoutParentheses(*node.getChild(0)).getDeclaration();
+		const bool isIndirect = module_.returnsIndirectly(function);
 		std::vector<llvm::Value*> arguments;
+		if (isIndirect) arguments.push_back(destination);
 		for (uint32_t i = 1; i < node.getChildCount(); ++i) {
-			arguments.push_back(toAbi(emitValue(*node.getChild(i))));
+			const INode& argument = *node.getChild(i);
+			arguments.push_back(toAbi(emitValue(argument), argument));
 		}
 
 		llvm::FunctionType* const type = module_.functionTypeOf(function);
@@ -804,7 +1002,13 @@ private:
 			callee = module_.functionOf(function);
 		}
 		llvm::CallInst* const call = builder_.CreateCall(type, callee, arguments);
-		return type->getReturnType()->isVoidTy() ? nullptr : fromAbi(call, node.getType());
+		if (isIndirect) call->addParamAttr(0, module_.returnAreaAttribute(function));
+		if (type->getReturnType()->isVoidTy()) return nullptr;
+		if (node.getType() == ValueType::Struct) {
+			storeAbi(call, destination, node);
+			return nullptr;
+		}
+		return node.getType() == ValueType::Bool ? builder_.CreateICmpNE(call, builder_.getInt8(0)) : call;
 	}
 
 	ModuleGenerator& module_;
@@ -845,6 +1049,8 @@ void generateStringEquals(const ModuleGenerator& generator)
 
 	const auto createBlock = [&](const char* name) { return llvm::BasicBlock::Create(generator.context(), name, function); };
 	llvm::BasicBlock* const entry = createBlock("entry");
+	llvm::BasicBlock* const pointers = createBlock("pointers");
+	llvm::BasicBlock* const lengths = createBlock("lengths");
 	llvm::BasicBlock* const start = createBlock("start");
 	llvm::BasicBlock* const condition = createBlock("condition");
 	llvm::BasicBlock* const body = createBlock("body");
@@ -852,6 +1058,11 @@ void generateStringEquals(const ModuleGenerator& generator)
 	llvm::BasicBlock* const different = createBlock("different");
 
 	llvm::IRBuilder<> builder(entry);
+	builder.CreateCondBr(builder.CreateICmpEQ(left, right), equal, pointers);
+	// 構造体の、初期化で指定しなかったフィールドは NULL で、NULL どうしだけが等しい
+	builder.SetInsertPoint(pointers);
+	builder.CreateCondBr(builder.CreateAnd(builder.CreateIsNotNull(left), builder.CreateIsNotNull(right)), lengths, different);
+	builder.SetInsertPoint(lengths);
 	const auto lengthOf = [&](llvm::Value* text) {
 		return builder.CreateLoad(builder.getInt64Ty(), builder.CreateGEP(builder.getInt8Ty(), text, builder.getInt64(0 - stringHeaderSize)));
 	};
@@ -907,6 +1118,55 @@ __chkstk:
 	retq
 )";
 
+// 構造体の複製などのために、LLVM が呼び出す C の実行時ライブラリの関数。rdi と rsi は呼び出し元に戻すときに元の値にする
+constexpr const char* memoryFunctions = R"(
+	.text
+	.globl memcpy
+	.p2align 4
+memcpy:
+	movq %rdi, %r9
+	movq %rsi, %r10
+	movq %rcx, %rax
+	movq %rcx, %rdi
+	movq %rdx, %rsi
+	movq %r8, %rcx
+	rep movsb
+	movq %r9, %rdi
+	movq %r10, %rsi
+	retq
+	.globl memmove
+	.p2align 4
+memmove:
+	movq %rcx, %rax
+	subq %rdx, %rax
+	cmpq %r8, %rax
+	jae memcpy
+	movq %rdi, %r9
+	movq %rsi, %r10
+	movq %rcx, %rax
+	leaq -1(%rcx,%r8), %rdi
+	leaq -1(%rdx,%r8), %rsi
+	movq %r8, %rcx
+	std
+	rep movsb
+	cld
+	movq %r9, %rdi
+	movq %r10, %rsi
+	retq
+	.globl memset
+	.p2align 4
+memset:
+	movq %rdi, %r9
+	movq %rcx, %r10
+	movq %rcx, %rdi
+	movzbl %dl, %eax
+	movq %r8, %rcx
+	rep stosb
+	movq %r9, %rdi
+	movq %r10, %rax
+	retq
+)";
+
 } // namespace
 
 void generateSource(llvm::Module& module, const Program& program, size_t sourceIndex, const CodeOptions& options, const DebugSource* debugSource)
@@ -922,7 +1182,7 @@ void generateSource(llvm::Module& module, const Program& program, size_t sourceI
 	}
 	// 関数の無いソースには、行も変数も無い
 	std::optional<DebugInfo> debug;
-	if (debugSource && !functions.empty()) debug.emplace(module, *debugSource, options.isWholeProgram);
+	if (debugSource && !functions.empty()) debug.emplace(module, *debugSource, options.isWholeProgram, program, generator.layouts());
 	for (const INode* function : functions) {
 		FunctionGenerator(generator, *function, debug ? &*debug : nullptr).run();
 	}
@@ -935,6 +1195,7 @@ void generateRuntime(llvm::Module& module, const Program& program, const CodeOpt
 	if (!options.isDll) generateStart(module, generator, *program.entrypoint());
 	generateStringEquals(generator);
 	module.appendModuleInlineAsm(llvm::StringRef(stackProbe));
+	module.appendModuleInlineAsm(llvm::StringRef(memoryFunctions));
 	// 浮動小数を使うと、LLVM が参照するシンボル
 	new llvm::GlobalVariable(module, llvm::Type::getInt32Ty(module.getContext()), true, llvm::GlobalValue::ExternalLinkage,
 		llvm::ConstantInt::get(llvm::Type::getInt32Ty(module.getContext()), 0), "_fltused");

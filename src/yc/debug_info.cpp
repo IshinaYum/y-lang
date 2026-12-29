@@ -2,8 +2,6 @@
 // LLVM のヘッダーと windows.h のマクロが衝突するので、pch.h を使わない
 #include "debug_info.h"
 
-#include <vector>
-
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/Support/SHA256.h"
@@ -11,9 +9,14 @@
 #include "command_line.h"
 
 namespace yc {
+namespace {
 
-DebugInfo::DebugInfo(llvm::Module& module, const DebugSource& source, bool isOptimized)
-	: context_(module.getContext()), builder_(module), isOptimized_(isOptimized)
+constexpr uint64_t bitsPerByte = 8;
+
+} // namespace
+
+DebugInfo::DebugInfo(llvm::Module& module, const DebugSource& source, bool isOptimized, const Program& program, Layouts& layouts)
+	: context_(module.getContext()), builder_(module), isOptimized_(isOptimized), program_(program), layouts_(layouts)
 {
 	// -O2 では 1 つのモジュールに複数のソースを入れるので、1 回だけ追加する
 	if (!module.getModuleFlag("CodeView")) {
@@ -40,9 +43,9 @@ llvm::DIScope* DebugInfo::addFunction(const yca::INode& node, llvm::Function& fu
 {
 	const yca::INode& parameters = *node.getChild(0);
 	const yca::INode* const returnType = node.getChild(1);
-	std::vector<llvm::Metadata*> types{ returnType ? typeOf(returnType->getType()) : nullptr };
+	std::vector<llvm::Metadata*> types{ returnType ? typeOf(*returnType) : nullptr };
 	for (uint32_t i = 0; i < parameters.getChildCount(); ++i) {
-		types.push_back(typeOf(parameters.getChild(i)->getType()));
+		types.push_back(typeOf(*parameters.getChild(i)));
 	}
 
 	llvm::DISubprogram::DISPFlags flags = llvm::DISubprogram::SPFlagDefinition;
@@ -64,7 +67,7 @@ llvm::DIScope* DebugInfo::addBlock(const yca::INode& node, llvm::DIScope* parent
 void DebugInfo::addVariable(const yca::INode& declaration, uint32_t argumentNumber, llvm::DIScope* scope, llvm::AllocaInst* slot, llvm::IRBuilder<>& builder)
 {
 	const uint32_t line = declaration.getLocation().line;
-	llvm::DIType* const type = typeOf(declaration.getType());
+	llvm::DIType* const type = typeOf(declaration);
 	// 使っていない変数も、デバッガーで見えるように残す
 	llvm::DILocalVariable* const variable = argumentNumber != 0
 		? builder_.createParameterVariable(scope, textOf(declaration), argumentNumber, file_, line, type, true)
@@ -80,14 +83,73 @@ llvm::DebugLoc DebugInfo::locationOf(yca::Location location, llvm::DIScope* scop
 
 void DebugInfo::finish()
 {
+	// 追加するフィールドの型によって、要素が増える
+	for (size_t i = 0; i < incompleteStructures_.size(); ++i) {
+		const auto [declaration, structure] = incompleteStructures_[i];
+		addFields(*declaration, structure);
+	}
 	builder_.finalize();
 }
 
-llvm::DIType* DebugInfo::typeOf(yca::ValueType type)
+llvm::DIType* DebugInfo::typeOf(const yca::INode& node)
 {
-	llvm::DIType*& result = types_[type];
-	if (!result) result = createType(type);
+	return typeOf(node.getType(), node.getTypeDeclaration());
+}
+
+llvm::DIType* DebugInfo::typeOf(yca::ValueType type, const yca::INode* declaration)
+{
+	const std::pair key(type, declaration);
+	if (const auto found = types_.find(key); found != types_.end()) return found->second;
+	llvm::DIType* result = nullptr;
+	if (type == yca::ValueType::Struct) {
+		llvm::DICompositeType* const structure = createStructure(*declaration);
+		// 構造体が多数連なっていても再帰が深くならないように、フィールドは finish で追加する
+		incompleteStructures_.emplace_back(declaration, structure);
+		result = structure;
+	} else {
+		result = type == yca::ValueType::Enum ? createEnumeration(*declaration) : createType(type);
+	}
+	types_.emplace(key, result);
 	return result;
+}
+
+std::string DebugInfo::typeNameOf(const yca::INode& declaration) const
+{
+	return std::string(program_.ownerOf(declaration).package) + "." + std::string(textOf(declaration));
+}
+
+llvm::DICompositeType* DebugInfo::createStructure(const yca::INode& declaration)
+{
+	const TypeLayout layout = layouts_.ofStructure(declaration);
+	const std::string name = typeNameOf(declaration);
+	// 別のソースや DLL で宣言している場合があるので、行は記録しない。識別子は、別の DLL の同じ名前の型と区別するためのもの
+	return builder_.createStructType(file_, name, file_, 0, layout.size * bitsPerByte, static_cast<uint32_t>(layout.alignment * bitsPerByte),
+		llvm::DINode::FlagZero, nullptr, {}, 0, nullptr, std::string(program_.ownerOf(declaration).library) + "!" + name);
+}
+
+void DebugInfo::addFields(const yca::INode& declaration, llvm::DICompositeType* structure)
+{
+	std::vector<llvm::Metadata*> members;
+	if (const yca::INode* const base = declaration.getChild(0)) {
+		members.push_back(builder_.createInheritance(structure, typeOf(*base), 0, 0, llvm::DINode::FlagPublic));
+	}
+	for (uint32_t i = 1; i < declaration.getChildCount(); ++i) {
+		const yca::INode& field = *declaration.getChild(i);
+		const TypeLayout member = layouts_.of(field);
+		members.push_back(builder_.createMemberType(structure, textOf(field), file_, 0, member.size * bitsPerByte,
+			static_cast<uint32_t>(member.alignment * bitsPerByte), layouts_.offsetOf(declaration, field) * bitsPerByte, llvm::DINode::FlagZero, typeOf(field)));
+	}
+	builder_.replaceArrays(structure, builder_.getOrCreateArray(members));
+}
+
+llvm::DIType* DebugInfo::createEnumeration(const yca::INode& declaration)
+{
+	std::vector<llvm::Metadata*> members;
+	for (uint32_t i = 0; i < declaration.getChildCount(); ++i) {
+		const yca::INode& member = *declaration.getChild(i);
+		members.push_back(builder_.createEnumerator(textOf(member), member.getIntegerValue(), true));
+	}
+	return builder_.createEnumerationType(file_, typeNameOf(declaration), file_, 0, 32, 32, builder_.getOrCreateArray(members), typeOf(yca::ValueType::UInt32));
 }
 
 llvm::DIType* DebugInfo::createType(yca::ValueType type)
@@ -113,7 +175,12 @@ llvm::DIType* DebugInfo::createType(yca::ValueType type)
 	case ValueType::String8: return builder_.createPointerType(typeOf(ValueType::Char8), pointerBits);
 	case ValueType::String16: return builder_.createPointerType(typeOf(ValueType::Char16), pointerBits);
 	case ValueType::String32: return builder_.createPointerType(typeOf(ValueType::Char32), pointerBits);
-	case ValueType::Handle: return builder_.createPointerType(nullptr, pointerBits); // void*
+	case ValueType::Handle:
+	case ValueType::VariablePointer:
+	case ValueType::FunctionPointer:
+		return builder_.createPointerType(nullptr, pointerBits); // void*
+	case ValueType::Struct:
+	case ValueType::Enum:
 	case ValueType::None:
 	case ValueType::Unknown:
 		break;

@@ -25,7 +25,7 @@ constexpr std::string_view keywords[] = {
 	"try", "catch", "finally", "throw",
 	"is", "as", "lock",
 	"null", "true", "false", "and", "or", "not",
-	"cast",
+	"cast", "addressof", "sizeof",
 };
 
 // 型を表すキーワード

@@ -2,6 +2,10 @@
 #include "pch.h"
 #include "types.h"
 
+#include <unordered_map>
+
+#include "ast.h"
+
 namespace yca {
 namespace {
 
@@ -35,28 +39,37 @@ constexpr TypeEntry entries[] = {
 };
 
 /// <summary>浮動小数点型かどうかを返す。</summary>
-bool isFloating(ValueType type)
+bool isFloating(Type type)
 {
 	return type == ValueType::Float || type == ValueType::Double;
 }
 
 /// <summary>文字型かどうかを返す。</summary>
-bool isCharacter(ValueType type)
+bool isCharacter(Type type)
 {
 	return type == ValueType::Char8 || type == ValueType::Char16 || type == ValueType::Char32;
 }
 
+/// <summary>addressof の結果の型かどうかを返す。</summary>
+bool isPointer(Type type)
+{
+	return type == ValueType::VariablePointer || type == ValueType::FunctionPointer;
+}
+
 } // namespace
 
-std::string_view typeName(ValueType type)
+std::string_view typeName(Type type)
 {
+	if (type.declaration) return type.declaration->text;
 	for (const TypeEntry& entry : entries) {
-		if (entry.type == type) return entry.name;
+		if (entry.type == type.kind) return entry.name;
 	}
+	if (type == ValueType::VariablePointer) return "変数ポインタ";
+	if (type == ValueType::FunctionPointer) return "関数ポインタ";
 	return type == ValueType::None ? "none" : "unknown";
 }
 
-std::optional<ValueType> findType(std::string_view name)
+std::optional<Type> findType(std::string_view name)
 {
 	for (const TypeEntry& entry : entries) {
 		if (entry.name == name) return entry.type;
@@ -64,29 +77,29 @@ std::optional<ValueType> findType(std::string_view name)
 	return std::nullopt;
 }
 
-bool isInteger(ValueType type)
+bool isInteger(Type type)
 {
 	return integerBits(type) != 0;
 }
 
-bool isSigned(ValueType type)
+bool isSigned(Type type)
 {
 	return type == ValueType::Int8 || type == ValueType::Int16 || type == ValueType::Int32 || type == ValueType::Int64;
 }
 
-bool isNumeric(ValueType type)
+bool isNumeric(Type type)
 {
 	return isInteger(type) || isFloating(type);
 }
 
-bool isString(ValueType type)
+bool isString(Type type)
 {
 	return type == ValueType::String8 || type == ValueType::String16 || type == ValueType::String32;
 }
 
-uint32_t integerBits(ValueType type)
+uint32_t integerBits(Type type)
 {
-	switch (type) {
+	switch (type.kind) {
 	case ValueType::Int8:
 	case ValueType::UInt8:
 		return 8;
@@ -104,10 +117,11 @@ uint32_t integerBits(ValueType type)
 	}
 }
 
-bool canConvert(ValueType from, ValueType to)
+bool canConvert(Type from, Type to)
 {
 	if (from == to || from == ValueType::Unknown || to == ValueType::Unknown) return true;
 	if (from == ValueType::Float) return to == ValueType::Double;
+	if (isPointer(from)) return to == ValueType::Handle;
 	if (!isInteger(from)) return false;
 
 	const uint32_t bits = integerBits(from);
@@ -118,21 +132,93 @@ bool canConvert(ValueType from, ValueType to)
 	return isSigned(to) || !isSigned(from);
 }
 
-bool canCast(ValueType from, ValueType to)
+bool canCast(Type from, Type to)
 {
 	if (from == to || from == ValueType::Unknown || to == ValueType::Unknown) return true;
 	if (isInteger(from)) return isNumeric(to) || isCharacter(to) || to == ValueType::Handle;
 	if (isFloating(from)) return isNumeric(to);
 	if (isCharacter(from)) return isInteger(to) || isCharacter(to);
+	if (isPointer(from)) return to == ValueType::Handle;
+	if (from.kind == ValueType::Enum) return isInteger(to);
 	return from == ValueType::Handle && isInteger(to);
 }
 
-std::optional<ValueType> commonType(ValueType left, ValueType right)
+std::optional<Type> commonType(Type left, Type right)
 {
 	if (left == ValueType::Unknown || right == ValueType::Unknown) return ValueType::Unknown;
 	if (canConvert(left, right)) return right;
 	if (canConvert(right, left)) return left;
 	return std::nullopt;
+}
+
+bool isStruct(const Node& declaration)
+{
+	return declaration.kind == NodeKind::Struct || declaration.kind == NodeKind::ReferenceStruct;
+}
+
+bool isEnum(const Node& declaration)
+{
+	return declaration.kind == NodeKind::Enum || declaration.kind == NodeKind::ReferenceEnum;
+}
+
+const Node* baseOf(const Node& structure)
+{
+	const Node* const base = structure.children[0];
+	return base && base->type.kind == ValueType::Struct ? base->type.declaration : nullptr;
+}
+
+const Node* findField(const Node* structure, std::string_view name)
+{
+	for (; structure; structure = baseOf(*structure)) {
+		for (size_t i = 1; i < structure->children.size(); ++i) {
+			const Node* const field = structure->children[i];
+			if (field->kind == NodeKind::Field && field->text == name) return field;
+		}
+	}
+	return nullptr;
+}
+
+const Node* findEnumMember(const Node& enumeration, std::string_view name)
+{
+	for (const Node* member : enumeration.children) {
+		if (member->kind == NodeKind::EnumMember && member->text == name) return member;
+	}
+	return nullptr;
+}
+
+std::vector<const Node*> orderStructures(const std::vector<const Node*>& structures, const std::function<void(const Node& structure, Node& type)>& onCycle)
+{
+	struct Item {
+		const Node* structure;
+		size_t next; // 次に調べる子の番号
+	};
+	std::vector<const Node*> result;
+	std::unordered_map<const Node*, bool> isFinished; // 調べている途中の構造体は false
+	std::vector<Item> stack;
+	for (const Node* start : structures) {
+		if (!isFinished.emplace(start, false).second) continue;
+		stack.push_back({ start, 0 });
+		while (!stack.empty()) {
+			Item& item = stack.back();
+			const Node& structure = *item.structure;
+			if (item.next == structure.children.size()) {
+				isFinished[&structure] = true;
+				result.push_back(&structure);
+				stack.pop_back();
+				continue;
+			}
+			Node* type = structure.children[item.next++];
+			if (type && type->kind == NodeKind::Field) type = type->children[0];
+			if (!type || type->type.kind != ValueType::Struct) continue;
+			const auto [found, inserted] = isFinished.emplace(type->type.declaration, false);
+			if (inserted) {
+				stack.push_back({ type->type.declaration, 0 });
+			} else if (!found->second) {
+				onCycle(structure, *type);
+			}
+		}
+	}
+	return result;
 }
 
 } // namespace yca

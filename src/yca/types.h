@@ -1,41 +1,87 @@
 ﻿// types.h : 型と、型の変換の規則
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 #include "yca.h"
 
 namespace yca {
 
-/// <summary>型の名前を返す。</summary>
-std::string_view typeName(ValueType type);
+struct Node;
 
-/// <summary>名前から型を探す。エイリアスは対象にしない。</summary>
-std::optional<ValueType> findType(std::string_view name);
+/// <summary>式や宣言の型。種類と宣言の両方が同じ場合に、同じ型とする。</summary>
+struct Type {
+	/// <summary>種類。</summary>
+	ValueType kind = ValueType::None;
+	/// <summary>Struct と Enum の場合の、宣言のノード。それ以外は nullptr。</summary>
+	const Node* declaration = nullptr;
+
+	/// <summary>型の無い状態で作る。</summary>
+	constexpr Type() = default;
+	/// <summary>宣言を持たない型を作る。ValueType と同じように書けるように、暗黙に変換する。</summary>
+	constexpr Type(ValueType valueKind) : kind(valueKind)
+	{
+	}
+	/// <summary>構造体または列挙の型を作る。</summary>
+	constexpr Type(ValueType valueKind, const Node& node) : kind(valueKind), declaration(&node)
+	{
+	}
+	/// <summary>同じ型かどうかを返す。</summary>
+	constexpr bool operator==(const Type&) const = default;
+};
+
+/// <summary>型の名前を返す。</summary>
+std::string_view typeName(Type type);
+
+/// <summary>名前からプリミティブ型を探す。エイリアスは対象にしない。</summary>
+std::optional<Type> findType(std::string_view name);
 
 /// <summary>整数型かどうかを返す。</summary>
-bool isInteger(ValueType type);
+bool isInteger(Type type);
 
 /// <summary>符号付き整数型かどうかを返す。</summary>
-bool isSigned(ValueType type);
+bool isSigned(Type type);
 
 /// <summary>整数型または浮動小数点型かどうかを返す。</summary>
-bool isNumeric(ValueType type);
+bool isNumeric(Type type);
 
 /// <summary>文字列型かどうかを返す。</summary>
-bool isString(ValueType type);
+bool isString(Type type);
 
 /// <summary>整数型のビット数を返す。整数型でない場合は 0。</summary>
-uint32_t integerBits(ValueType type);
+uint32_t integerBits(Type type);
 
 /// <summary>暗黙的に変換できるかどうかを返す（syntax.md の「6.1 型の暗黙変換」）。同じ型と Unknown は true。</summary>
-bool canConvert(ValueType from, ValueType to);
+bool canConvert(Type from, Type to);
 
 /// <summary>cast で変換できるかどうかを返す（syntax.md の「6.2 型の明示的変換」）。同じ型と Unknown は true。</summary>
-bool canCast(ValueType from, ValueType to);
+bool canCast(Type from, Type to);
 
 /// <summary>両側の型を揃えた型を返す（operators.md の「算術演算子」）。揃えられない場合は空。</summary>
-std::optional<ValueType> commonType(ValueType left, ValueType right);
+std::optional<Type> commonType(Type left, Type right);
+
+/// <summary>構造体の宣言かどうかを返す。</summary>
+bool isStruct(const Node& declaration);
+
+/// <summary>列挙の宣言かどうかを返す。</summary>
+bool isEnum(const Node& declaration);
+
+/// <summary>構造体の継承元の宣言を返す。無い場合は nullptr。</summary>
+const Node* baseOf(const Node& structure);
+
+/// <summary>構造体のフィールドを、継承元も含めて名前で探す。無い場合は nullptr。</summary>
+const Node* findField(const Node* structure, std::string_view name);
+
+/// <summary>列挙のメンバーを名前で探す。無い場合は nullptr。</summary>
+const Node* findEnumMember(const Node& enumeration, std::string_view name);
+
+/// <summary>構造体を、使われる側が先になる順に並べる。自分自身を含む箇所は、並べる前に処理して取り除く。</summary>
+/// <remarks>構造体が多数連なる場合があるので、再帰を使わない。</remarks>
+/// <param name="structures">対象の構造体。使われている構造体も結果に含める。</param>
+/// <param name="onCycle">循環の原因になった、継承元またはフィールドの型のノードと、それを持つ構造体を受け取る処理。</param>
+std::vector<const Node*> orderStructures(const std::vector<const Node*>& structures, const std::function<void(const Node& structure, Node& type)>& onCycle);
 
 } // namespace yca
