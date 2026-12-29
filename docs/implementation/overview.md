@@ -6,7 +6,7 @@
 
 - コンパイラ全体の処理の流れと、`yc`・`yca` の役割分担を説明します。
 - コード生成とリンクの方法は [code-generation.md](code-generation.md) に書きます。
-- 構造体と列挙の実装方法は [struct-enum.md](struct-enum.md) に書きます。
+- 構造体と列挙の実装方法は [struct-enum.md](struct-enum.md)、クラスとインタフェースの実装方法は [class.md](class.md) に書きます。
 - 言語やコマンドラインの仕様は書きません。[docs/specs](../specs/) を参照してください。
 - `yca` の公開 API は [yca-api.md](yca-api.md) に書きます。
 
