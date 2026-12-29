@@ -140,8 +140,10 @@ void DebugInfo::addFields(const yca::INode& declaration, llvm::DICompositeType* 
 {
 	std::vector<llvm::Metadata*> members;
 	const bool isObject = isClass(declaration);
-	if (const yca::INode* const base = isObject ? nullptr : declaration.getChild(0)) {
-		members.push_back(builder_.createInheritance(structure, typeOf(*base), 0, 0, llvm::DINode::FlagPublic));
+	if (const yca::INode* const base = isObject ? baseTypeOf(declaration) : declaration.getChild(0)) {
+		// クラスの型は、オブジェクトへのポインタになっている
+		llvm::DIType* const type = isObject ? llvm::cast<llvm::DIDerivedType>(typeOf(*base))->getBaseType() : typeOf(*base);
+		members.push_back(builder_.createInheritance(structure, type, 0, 0, llvm::DINode::FlagPublic));
 	}
 	for (uint32_t i = 1; i < declaration.getChildCount(); ++i) {
 		const yca::INode& field = *declaration.getChild(i);

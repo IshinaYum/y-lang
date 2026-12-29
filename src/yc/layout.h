@@ -34,7 +34,7 @@ public:
 	TypeLayout ofObject(const yca::INode& declaration);
 
 	/// <summary>値を保持するインスタンスのプロパティの、オブジェクトの先頭からの位置を返す。</summary>
-	/// <param name="declaration">プロパティを宣言したクラス。</param>
+	/// <param name="declaration">プロパティを持つクラス。プロパティを宣言したクラスの派生クラスでもよい。</param>
 	/// <param name="property">Property または ReferenceProperty のノード。</param>
 	uint64_t propertyOffset(const yca::INode& declaration, const yca::INode& property);
 

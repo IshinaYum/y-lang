@@ -172,7 +172,9 @@ public:
 	{
 		usesClasses_ = true;
 		std::string payload = begin(packageIndex, declaration);
-		append(payload, uint8_t{ 0 }); // 継承元の有無
+		const yca::INode* const base = baseTypeOf(declaration);
+		append(payload, static_cast<uint8_t>(base ? 1 : 0));
+		if (base) appendType(payload, *base);
 		append(payload, static_cast<uint32_t>(layouts_.ofObject(declaration).size));
 		append(payload, uint32_t{ 0 }); // 実装したインタフェースの数
 

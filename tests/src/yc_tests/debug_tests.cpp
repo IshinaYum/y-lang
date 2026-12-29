@@ -413,12 +413,14 @@ public:
 			"	public prop $item: Item = new(77);\n"
 			"	public static prop shared: int32 = 12;\n"
 			"	public prop twice: int32 { get { item.number * 2 } }\n"
-			"	public method stop($other: Item, remote: Remote, zero: int32): int32 {\n"
+			"	public method stop($other: Item, remote: Remote, zero: int32, special: Special, far: Far): int32 {\n"
 			"		const same = other;\n"
 			"		1 / zero\n"
 			"	}\n"
 			"}\n"
-			"public func entrypoint(): int32 { const $b: Box = new(); const $r: Remote = new(); b.stop(new(88), r, 0) }\n");
+			"public func entrypoint(): int32 { const $b: Box = new(); const $r: Remote = new(); const $s: Special = new(); const $f: Far = new(); b.stop(new(88), r, 0, s, f) }\n"
+			"internal class Special: Item { public prop more: int64 = 9i64; public Special(): base(66) { } }\n"
+			"internal class Far: Remote { public prop last: int32 = 44; }\n");
 		compile(L"-g --target=dll lib.y", directory);
 		compile(L"-g -r lib.dll main.y", directory);
 		const std::filesystem::path executable = directory.path() / L"main.exe";
@@ -441,16 +443,21 @@ public:
 			Assert::AreEqual(88, read(other + 8, int32_t{}));
 			Assert::AreEqual(other, readVariable<uint64_t>(process, context, variables, L"same"));
 			Assert::AreEqual(55, read(readVariable<uint64_t>(process, context, variables, L"remote") + 16, int32_t{}));
+			const uint64_t special = readVariable<uint64_t>(process, context, variables, L"special");
+			Assert::IsTrue(read(special + 8, int32_t{}) == 66 && read(special + 16, int64_t{}) == 9);
+			const uint64_t remoteChild = readVariable<uint64_t>(process, context, variables, L"far");
+			Assert::IsTrue(read(remoteChild + 16, int32_t{}) == 55 && read(remoteChild + 24, int32_t{}) == 44);
 
 			std::wstring text;
-			for (const wchar_t* name : { L"this", L"other", L"remote" }) {
+			for (const wchar_t* name : { L"this", L"other", L"remote", L"special", L"far" }) {
 				const ULONG type = symbols.pointeeOf(variables.at(name).TypeIndex);
 				text += symbols.nameOf(type) + L" {";
 				for (const std::wstring& member : symbols.membersOf(type)) text += L" " + member;
 				text += L" }\n";
 			}
 			// 参照する DLL の、外から見えないプロパティは表示しない
-			Assert::AreEqual(std::wstring(L"t.Box { small:8 item:16 }\nt.Item { number:8 }\nlib.Remote { seen:16 }\n"), text);
+			Assert::AreEqual(std::wstring(L"t.Box { small:8 item:16 }\nt.Item { number:8 }\nlib.Remote { seen:16 }\n"
+				L"t.Special { t.Item:0 more:16 }\nt.Far { lib.Remote:0 last:24 }\n"), text);
 		});
 	}
 

@@ -419,6 +419,75 @@ public:
 		}
 	}
 
+	/// <summary>EXE、DLL、別の DLL の 3 つにまたがる継承。</summary>
+	TEST_METHOD(Inheritance)
+	{
+		constexpr std::string_view base = "package base;\n"
+			"public class Part { public ~Part() { Trace.add(1); } }\n"
+			"public class Trace { public static prop order: int32 = 0; public func add(n: int32) { order = order * 10 + n; } }\n"
+			"public class Base {\n"
+			"	private prop $hidden: Part = new();\n"
+			"	protected prop number: int32;\n"
+			"	public readonly prop fixed: int8;\n"
+			"	protected static prop shared: int32 = 3;\n"
+			"	protected Base(n: int32, $part: Part) { number = n; fixed = 4i8; }\n"
+			"	public ~Base() { Trace.add(2); }\n"
+			"	public method read(): int32 { number }\n"
+			"	instance method twice(): int32 { number * 2 }\n"
+			"	publicted prop level: int32 { get { number } set { number = value; } }\n"
+			"}\n"
+			"public class Empty { }\n"
+			"public func readBase(b: Base): int32 { b.read() }\n"
+			"public func drop($b: Base) { }\n";
+		constexpr std::string_view middle = "package middle; using base;\n"
+			"public class Middle: Base {\n"
+			"	public prop $own: Part = new();\n"
+			"	public Middle(n: int32): base(n + 1, new()) { }\n"
+			"	public ~Middle() { Trace.add(3); }\n"
+			"	public method sum(): int32 { number + this.twice() + shared }\n"
+			"}\n"
+			"public class Bare: Empty { }\n"
+			"public func own(): int32 { 1 }\n";
+		constexpr std::string_view main = "package app; using base; using middle;\n"
+			"internal class Leaf: Middle {\n"
+			"	public prop last: int32 = 9;\n"
+			"	public Leaf(): base(10) { level += 1; }\n"
+			"	public ~Leaf() { Trace.add(4); }\n"
+			"	public method all(): int32 { sum() + level + last + read() }\n"
+			"}\n"
+			"internal class Direct: Empty { public prop x: int32 = 7; }\n"
+			"internal func $make(): Base { const $l: Leaf = new(); $l }\n"
+			"public func entrypoint(): int32 {\n"
+			"	if (true) { const $l: Leaf = new(); Trace.order = 0; if (l.all() != 12 + 24 + 3 + 12 + 9 + 12 || readBase(l) != 12 || l.fixed != 4i8) { return 1; } }\n"
+			"	if (Trace.order != 43121) { return 2; }\n"
+			"	if (true) { const $b: Base = $make(); Trace.order = 0; if (b.read() != 12) { return 3; } drop($b); if (Trace.order != 43121) { return 4; } }\n"
+			"	if (true) { const $m: Middle = new(1); Trace.order = 0; if (m.sum() != 9) { return 5; } }\n"
+			"	if (Trace.order != 3121) { return 6; }\n"
+			"	const $bare: Bare = new(); const $direct: Direct = new(); const e: Empty = direct;\n"
+			"	if (direct.x != 7) { return 7; }\n"
+			"	0\n"
+			"}\n";
+		for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"base.y", base);
+			directory.write(L"middle.y", middle);
+			directory.write(L"main.y", main);
+			compile(option + L"--target=dll base.y", directory);
+			compile(option + L"--target=dll -r base.dll middle.y", directory);
+			compile(option + L"-r middle.dll -r base.dll main.y", directory);
+			Assert::AreEqual(0, run(L"main.exe", directory), option.c_str());
+
+			// 継承元のある DLL を参照していない場合は、継承したクラスだけが使えない
+			directory.write(L"missing.y", "package app; using middle;\npublic func entrypoint(): int32 { own() }");
+			compile(option + L"-r middle.dll missing.y", directory);
+			Assert::AreEqual(1, run(L"missing.exe", directory));
+			directory.write(L"missing.y", "package app; using middle;\npublic func entrypoint(): int32 { const $b: Bare = new(); 0 }");
+			const ProcessResult result = runCompiler(L"-r middle.dll missing.y", directory);
+			Assert::AreEqual(1, result.exitCode);
+			Assert::IsTrue(result.error.find("Y0003005c") != std::string::npos && result.error.find("base.dll") != std::string::npos);
+		}
+	}
+
 	/// <summary>メタデータが壊れている、または対応していないバージョンの DLL。</summary>
 	TEST_METHOD(BrokenMetadata)
 	{

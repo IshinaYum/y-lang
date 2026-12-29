@@ -122,6 +122,7 @@ bool canConvert(Type from, Type to)
 	if (from == to || from == ValueType::Unknown || to == ValueType::Unknown) return true;
 	if (from == ValueType::Float) return to == ValueType::Double;
 	if (isPointer(from)) return to == ValueType::Handle;
+	if (from.kind == ValueType::Class && to.kind == ValueType::Class) return isSameOrDerived(*from.declaration, *to.declaration);
 	if (!isInteger(from)) return false;
 
 	const uint32_t bits = integerBits(from);
@@ -140,6 +141,7 @@ bool canCast(Type from, Type to)
 	if (isCharacter(from)) return isInteger(to) || isCharacter(to);
 	if (isPointer(from)) return to == ValueType::Handle;
 	if (from.kind == ValueType::Enum) return isInteger(to);
+	if (from.kind == ValueType::Class) return canConvert(from, to);
 	return from == ValueType::Handle && isInteger(to);
 }
 
@@ -183,6 +185,25 @@ const Node* baseOf(const Node& structure)
 {
 	const Node* const base = structure.children[0];
 	return base && base->type.kind == ValueType::Struct ? base->type.declaration : nullptr;
+}
+
+Node* baseTypeOf(const Node& declaration)
+{
+	const Node* const list = declaration.children[0];
+	return list ? list->children[0] : nullptr;
+}
+
+const Node* baseClassOf(const Node& declaration)
+{
+	const Node* const base = baseTypeOf(declaration);
+	return base && base->type.kind == ValueType::Class ? base->type.declaration : nullptr;
+}
+
+bool isSameOrDerived(const Node& declaration, const Node& base)
+{
+	const Node* current = &declaration;
+	while (current && current != &base) current = baseClassOf(*current);
+	return current != nullptr;
 }
 
 const Node* findField(const Node* structure, std::string_view name)
@@ -234,6 +255,26 @@ std::vector<const Node*> orderStructures(const std::vector<const Node*>& structu
 			} else if (!found->second) {
 				onCycle(structure, *type);
 			}
+		}
+	}
+	return result;
+}
+
+std::vector<const Node*> orderClasses(const std::vector<const Node*>& classes, const std::function<void(const Node& declaration, Node& type)>& onCycle)
+{
+	std::vector<const Node*> result;
+	std::unordered_map<const Node*, bool> isFinished; // 調べている途中のクラスは false
+	for (const Node* start : classes) {
+		std::vector<const Node*> path;
+		const Node* current = start;
+		while (current && isFinished.emplace(current, false).second) {
+			path.push_back(current);
+			current = baseClassOf(*current);
+		}
+		if (current && !isFinished.at(current)) onCycle(*path.back(), *baseTypeOf(*path.back()));
+		for (auto item = path.rbegin(); item != path.rend(); ++item) {
+			isFinished[*item] = true;
+			result.push_back(*item);
 		}
 	}
 	return result;

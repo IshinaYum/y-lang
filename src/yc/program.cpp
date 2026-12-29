@@ -60,6 +60,20 @@ bool isClass(const yca::INode& node)
 	return node.getKind() == yca::NodeKind::Class || node.getKind() == yca::NodeKind::ReferenceClass;
 }
 
+const yca::INode* baseTypeOf(const yca::INode& declaration)
+{
+	const yca::INode* const list = declaration.getChild(0);
+	const yca::INode* const type = list ? list->getChild(0) : nullptr;
+	// 参照する DLL のクラスの、使わない継承元の型は、決まっていないことがある
+	return type && type->getType() == yca::ValueType::Class ? type : nullptr;
+}
+
+const yca::INode* baseClassOf(const yca::INode& declaration)
+{
+	const yca::INode* const type = baseTypeOf(declaration);
+	return type ? type->getTypeDeclaration() : nullptr;
+}
+
 bool isProperty(const yca::INode& node)
 {
 	return node.getKind() == yca::NodeKind::Property || node.getKind() == yca::NodeKind::ReferenceProperty;
@@ -177,7 +191,15 @@ void Program::addClass(const yca::INode& declaration, const std::string& library
 			symbols_.emplace(&node, importSymbol(library, prefix + name));
 		}
 	};
-	if (library.empty()) add(declaration, "$new", false);
+	if (library.empty()) {
+		add(declaration, "$new", false);
+		if (const yca::INode* const base = baseClassOf(declaration); base && base->getKind() == yca::NodeKind::ReferenceClass) {
+			const std::string baseLibrary = toLower(ownerOf(*base).library);
+			const std::string drop = declaredNameOf(*base) + "$$drop";
+			imports_[baseLibrary].emplace(drop, false);
+			symbols_.emplace(base, importSymbol(baseLibrary, drop));
+		}
+	}
 	for (uint32_t i = 1; i < declaration.getChildCount(); ++i) {
 		const yca::INode& member = *declaration.getChild(i);
 		const std::string name(textOf(member));

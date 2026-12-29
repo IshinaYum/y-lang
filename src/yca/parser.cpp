@@ -638,7 +638,6 @@ private:
 		Node* node = setName(ast_.create(NodeKind::Class, begin, name.text, { nullptr }), name);
 		node->access = access;
 		if (current().is(":")) {
-			report(ErrorCode::UnexpectedToken, current().begin, "クラスの継承とインタフェースの実装には、まだ対応していません");
 			node->children[0] = ast_.create(NodeKind::BaseList, take().begin);
 			do {
 				node->children[0]->children.push_back(parseType());
@@ -735,15 +734,33 @@ private:
 		}
 		Node* parameters = parseParameterList(false);
 		Node* base = nullptr;
-		if (current().is(":")) {
-			report(ErrorCode::UnexpectedToken, current().begin, "基底クラスのコンストラクタの呼び出しには、まだ対応していません");
-			take();
-			const LexToken& keyword = parseName();
-			base = ast_.create(NodeKind::BaseInitializer, keyword.begin);
-			expect("(");
-			parseArguments(*base);
-		}
+		if (accept(":")) base = parseBaseInitializer();
 		node->children = { parameters, base, parseBlock() };
+		return node;
+	}
+
+	/// <summary>基底クラスのコンストラクタの呼び出しを、base から読む。</summary>
+	Node* parseBaseInitializer()
+	{
+		const LexToken& keyword = parseName();
+		if (keyword.kind == LexKind::Identifier) {
+			if (keyword.text == "base") {
+				classify(keyword, TokenKind::Keyword, TokenModifierNone);
+			} else {
+				report(ErrorCode::UnexpectedToken, keyword.begin, "'" + std::string(keyword.text) + "' はここに書けません。基底クラスのコンストラクタは base(...) で呼び出します");
+			}
+		}
+		Node* const node = ast_.create(NodeKind::BaseInitializer, keyword.begin);
+		expect("(");
+		// プロパティの初期値と同じように、引数の中の if に return を書かせない
+		isInInitializer_ = true;
+		try {
+			parseArguments(*node);
+		} catch (const SyntaxError&) {
+			isInInitializer_ = false;
+			throw;
+		}
+		isInInitializer_ = false;
 		return node;
 	}
 
@@ -1378,7 +1395,7 @@ private:
 	Ast ast_;
 	size_t index_ = 0;
 	int depth_ = 0;
-	bool isInInitializer_ = false; // プロパティの初期値を読んでいる
+	bool isInInitializer_ = false; // プロパティの初期値または base(...) の引数を読んでいる
 	bool hasReported_ = false;
 	uint32_t lastErrorOffset_ = 0;
 };

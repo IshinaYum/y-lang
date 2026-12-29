@@ -22,6 +22,12 @@ bool hasFlag(const yca::INode& node, yca::NodeFlag flag);
 /// <summary>クラスの宣言かどうかを返す。</summary>
 bool isClass(const yca::INode& node);
 
+/// <summary>クラスの継承元のクラスを書いた、型のノードを返す。無い場合は nullptr。</summary>
+const yca::INode* baseTypeOf(const yca::INode& declaration);
+
+/// <summary>クラスの継承元のクラスの宣言を返す。無い場合は nullptr。</summary>
+const yca::INode* baseClassOf(const yca::INode& declaration);
+
 /// <summary>プロパティの宣言かどうかを返す。</summary>
 bool isProperty(const yca::INode& node);
 
@@ -63,6 +69,7 @@ public:
 	/// <remarks>
 	/// アクセサ付きプロパティの場合は get、Setter の場合は set の名前を返す。
 	/// クラスの場合は、コンストラクタを省略したときに yc が作るコンストラクタの名前を返す。
+	/// 継承元として使う、参照する DLL のクラスの場合は、オブジェクトの内容を破棄する関数の名前を返す。
 	/// </remarks>
 	const std::string& symbolOf(const yca::INode& declaration) const
 	{

@@ -154,9 +154,10 @@ std::string withoutOwner(const std::string& type)
 	return type.starts_with('$') ? type.substr(1) : type;
 }
 
-/// <summary>クラスのレコードを作る。継承元とインタフェースは無い。</summary>
+/// <summary>クラスのレコードを作る。インタフェースは無い。</summary>
+/// <param name="base">継承元の型。無い場合は空。</param>
 std::string classRecord(uint32_t package, uint8_t visibility, std::string_view name, uint32_t size, const std::vector<PropertyItem>& properties,
-	const std::vector<ConstructorItem>& constructors, const std::vector<MethodItem>& methods)
+	const std::vector<ConstructorItem>& constructors, const std::vector<MethodItem>& methods, std::string_view base = {})
 {
 	const auto parametersOf = [](const std::vector<std::string>& types) {
 		std::string result;
@@ -165,7 +166,9 @@ std::string classRecord(uint32_t package, uint8_t visibility, std::string_view n
 		}
 		return result;
 	};
-	std::string payload = little(package) + metadataText(name) + little(visibility) + little(uint8_t{ 0 }) + little(size) + little(uint32_t{ 0 });
+	std::string payload = little(package) + metadataText(name) + little(visibility) + little(static_cast<uint8_t>(base.empty() ? 0 : 1));
+	if (!base.empty()) payload += metadataText(base);
+	payload += little(size) + little(uint32_t{ 0 });
 	payload += little(static_cast<uint32_t>(properties.size()));
 	for (const PropertyItem& item : properties) {
 		payload += metadataText(item.name) + little(item.visibility) + metadataText(item.type) + little(item.flags) + little(item.setterVisibility) + little(item.offset);
@@ -1767,9 +1770,14 @@ public:
 		check("20002@3", "public prop x: int32 = if (true) { return; } else 1;");
 		check("", "public static readonly prop x: int32 = 1; public readonly static prop y: int32 = 2;");
 		check("20001@2 20001@4", "public class D { }\npublic var x: int32 = 0;");
-		// 段階 1 では対応していないもの
-		assertCodes("20002@2 20002@3 20002@4", "package p; public class A { }\npublic class B: A { }\npublic interface I { }\npublic class D { public override method f() { } }");
-		assertCodes("20002@2", "package p; public class A { public A()\n: base() { } }");
+		// 段階 2 では対応していないもの
+		assertCodes("20002@2 20002@3", "package p;\npublic interface I { }\npublic class D { public override method f() { } }");
+		// 基底クラスのコンストラクタの呼び出し
+		constexpr const char* derived = "package p; public class B { public B(x: int32) { } } public class D: B { public D()\n";
+		const auto checkBase = [&](std::string_view expected, const std::string& initializer) { assertCodes(expected, derived + initializer + " { }\n}"); };
+		checkBase("", ": base(1)");
+		checkBase("20002@2", ": foo(1)");
+		checkBase("20002@2", ": base(if (true) { return; } else 1)");
 		// get・set・value は、プロパティ以外の名前に使える
 		assertCodes("", "package p; public class get { public method set() { var value = 1; } public func value(get: int32) { } }");
 		assertCodes("2001b@1", "package p; import \"a.dll\" { public func f($h: handle); }");
@@ -2022,8 +2030,157 @@ public:
 			const std::string constructor = "package p; public class C { " + modifier + " C() { }\npublic func t() { const $o: C = new(); }\n} public func t() { const $o: C = new(); }";
 			Assert::AreEqual(std::string(table[i][1] == 'o' ? "" : "30009@2 ") + (table[i][2] == 'o' ? "" : "30009@3"), Analysis({ constructor }).codes(), name.c_str());
 		}
+		// 派生・同一単位 直接、派生・同一単位 x.、派生・別単位 直接、派生・別単位 x.
+		const std::vector<std::string> derivedTable = { "oooo", "oooo", "ooxx", "oooo", "ooxx", "oxox", "oxxx", "xxxx", "xxxx" };
+		for (size_t i = 0; i < modifiers.size(); ++i) {
+			const std::string& modifier = modifiers[i];
+			const std::wstring name(modifier.begin(), modifier.end());
+			const uint8_t visibility = static_cast<uint8_t>(i + 1);
+			const std::string library = metadataOf({ packageRecord("q"), classRecord(0, 1, "C", 16,
+				{ { "x", visibility, "int32", 0, visibility, 8 }, { "a", visibility, "int32", 24, visibility, 0 }, { "s", visibility, "int32", 2, visibility, 0 } },
+				{ { visibility, {} } }, { { "m", visibility, 0, {}, "" } }) }, 3);
+			const std::string base = "package q; public class C { " + modifier + " C() { } " + modifier + " prop x: int32 = 0; " + modifier + " method m() { } "
+				+ modifier + " prop a: int32 { get { 1 } set { } } " + modifier + " static prop s: int32 = 0; }";
+			for (const bool isSameUnit : { true, false }) {
+				const auto codes = [&](const std::string& members) {
+					const std::string source = "package p; using q; public class E { } public class D: C {" + members + "} public class F: D { }";
+					return isSameUnit ? Analysis({ source, base }).codes() : Analysis({ source }, {}, { library }).codes();
+				};
+				const auto expected = [&](bool isAllowed) { return std::string(isAllowed ? "" : "30009@3 30009@4 30009@5 30009@6"); };
+				const bool isDirect = derivedTable[i][isSameUnit ? 0 : 2] == 'o';
+				const bool isThrough = derivedTable[i][isSameUnit ? 1 : 3] == 'o';
+				const bool isUnrelated = table[i][isSameUnit ? 2 : 3] == 'o';
+				// コンストラクタを使えない場合は、それも報告する。省略した base() も、自己アクセスとして調べる
+				const std::string constructor = isDirect ? "" : "30009@2 ";
+				const auto both = [&](const std::string& rest) { return rest.empty() ? constructor.substr(0, constructor.empty() ? 0 : 7) : constructor + rest; };
+				const std::string implicit = "\npublic D() { } ";
+				Assert::AreEqual(both(expected(isDirect)), codes(implicit + "public method t() {\nx = 1;\nm();\nthis.a = 1;\ns = 1; }"), name.c_str());
+				Assert::AreEqual(both(expected(isThrough)), codes(implicit + "public method t(o: D) {\no.x = 1;\no.m();\no.a = 1;\nD.s = 1; }"), name.c_str());
+				Assert::AreEqual(both(expected(isThrough)), codes(implicit + "public method t(o: F) {\no.x = 1;\no.m();\no.a = 1;\nF.s = 1; }"), name.c_str());
+				Assert::AreEqual(both(expected(isUnrelated)), codes(implicit + "public method t(o: C) {\no.x = 1;\no.m();\no.a = 1;\nC.s = 1; }"), name.c_str());
+				Assert::AreEqual(both(""), codes(" public D()\n: base() { }"), name.c_str());
+				// 参照できる場合だけ、同じ名前のメンバーを宣言できない
+				Assert::AreEqual(both(isDirect ? "30051@3 30051@4" : ""), codes(implicit + "\npublic func x() { }\nprivate prop m: int8 = 0i8;"), name.c_str());
+			}
+		}
 		// set だけが使えない場合
 		assertCodes("30009@3", "package p; public class C { public prop a: int32 { get { 1 } private set { } } } public func f(o: C) {\no.a;\no.a = 1; }");
+	}
+
+	/// <summary>継承元の指定と、メンバーの名前の検査。</summary>
+	TEST_METHOD(Inheritance)
+	{
+		assertCodes("", "package p; public class C: B { } public class B: A { } public class A { }");
+		// 継承元の指定
+		assertCodes("30006@2 30006@3 30006@4 3004e@5", "package p; public struct S { x: int8; } public enum E { X } public class A { } public class B { }\n"
+			"public class C1: S { }\npublic class C2: int32 { }\npublic class C3: Unknown { }\npublic class C4: A, B { }");
+		assertCodes("3005b@2", "package p; internal class A { } internal class I: A { }\npublic class B: A { }");
+		// 循環は 1 回だけ報告する
+		assertCodes("30056@1", "package p; public class A: A { public prop x: int8 = 0i8; public method f() { x; } }");
+		assertCodes("30056@3", "package p;\npublic class A: B { }\npublic class B: A { }\npublic class D: A { }");
+		// 同じ名前のメンバー。何段離れていても、種類や引数が違っても使えない
+		assertCodes("30051@3 30051@4 30051@5", "package p; public class A { public prop x: int8 = 0i8; public method m() { } public static prop s: int8 = 0i8; private prop h: int8 = 0i8; }\n"
+			"public class B: A { public prop h: int32 = 0; } public class C: B {\npublic method x() { }\npublic func m(n: int32) { }\npublic prop s: int8 = 0i8;\npublic prop y: int8 = 0i8; }");
+		// 修飾なしの名前は、基底クラスのメンバー、パッケージの定義の順に探す
+		assertCodes("3000d@3", "package p; public func g(n: int32) { } public func h() { } public class A { public method g() { } public static prop s: int32 = 0; }\n"
+			"public class B: A { public method t(x: B) { g(); h(); s = 1; B.s = 2; this.g(); x.g(); take(this); take(x); } } public func take(a: A) { }\n"
+			"public func u(a: A) { v(a); } public func v(b: B) { }");
+		// 参照できないメンバーも、パッケージの定義より先に見つかる
+		assertCodes("30009@2", "package p; public func g() { } public class A { private method g() { } } public class B: A { public method t() {\ng(); } }");
+
+		// 多数のクラスが連なっていても、再帰が深くならないこと
+		std::string source = "package p; public class C0 { public prop first: int32 = 1; }\n";
+		for (int i = 1; i < 3000; ++i) source += "public class C" + std::to_string(i) + ": C" + std::to_string(i - 1) + " { }\n";
+		assertCodes("", source + "public func f(c: C2999): C0 { c.first; c }");
+	}
+
+	/// <summary>派生クラスから基底クラスへの変換。</summary>
+	TEST_METHOD(BaseConversion)
+	{
+		const auto check = [](std::string_view expected, const std::string& body) {
+			assertCodes(expected, "package p; public class A { public prop $next: A; public A($a: A) { next = $a; } }\n"
+				"public class B: A { public B($a: A): base($a) { } } public class C: A { public C($a: A): base($a) { } }\n"
+				"public func take($a: A) { } public func borrow(a: A) { } public func $make(): B { loop { } } public func pick(): bool { true }\n"
+				"public func f(a: A, b: B, c: C, $x: B, $y: C) {\n" + body + "\n}");
+		};
+		check("", "var v: A = b; v = c; borrow(b); take($x); a.next = $y; const $m: A = $make(); const w = cast<A>(b);");
+		check("40001@5", "const v: A = if (pick()) a else b;"); // 型を揃えたことの警告
+		check("3000c@5 3000d@6 30028@7", "var v: B = a;\nborrowB(a);\ncast<B>(a); } public func borrowB(b: B) {");
+		check("3005a@5 3001a@6", "a == b;\nb == c;");
+		// 所有権の誤りは、変換しても同じように報告する
+		check("30041@5 30042@6 3003e@7", "const $m: A = x;\ntake(y);\ntake(b);");
+		check("3003d@5", "const m = cast<A>(make());");
+		assertCodes("3005f@2", "package p; public class A { } public class B: A { } public func f(): A { const $b: B = new();\ncast<A>(b) }");
+	}
+
+	/// <summary>基底クラスのコンストラクタの呼び出しと、派生クラスの初期化の検査。</summary>
+	TEST_METHOD(BaseConstructors)
+	{
+		const std::string bases = "package p; public class N { } public class Z { public Z() { } } public class I { public I(n: int32) { } public I(a: N, b: N) { } }\n";
+		assertCodes("", bases + "public class A: N { } public class B: N { public B(): base() { } } public class C: Z { } public class D: I { public D(n: int32): base(n) { } }");
+		// 省略した base() と、受け付けない引数
+		assertCodes("30053@2 30053@3 30053@4 30053@5", bases + "public class A: I { }\npublic class B: I { public B() { } }\n"
+			"public class C: I { public C(): base(true) { } }\npublic class D: N { public D(): base(1) { } }");
+		assertCodes("30053@2", bases + "public class A { public A(): base() { } }");
+		assertCodes("30006@2", bases + "public class A: Unknown { public A(): base(1) { } }");
+		// 選び方は new() と同じ
+		assertCodes("30061@3", "package p; public class A { public A(x: int64) { } public A(x: double) { } public A(x: int8) { } }\n"
+			"public class B: A { public B(): base(1i8) { } }\npublic class C: A { public C(): base(1i16) { } }");
+		// 引数の式で使えるもの
+		const std::string owner = "package p; public class A { public prop q: int32 = 0; public A(n: int32) { } public method m(): int32 { 1 } }\n"
+			"public class B: A { public prop x: int32 = 0; public static prop s: int32 = 0; public func f(): int32 { 1 } public method g(): int32 { 1 }\npublic B(n: int32)";
+		assertCodes("", owner + ": base(n + s + f() + B.s + (if (n == 1) { const k = n; k } else 2)) { const k = 1; } }");
+		for (const char* argument : { "x", "g()", "this.x", "q", "m()" }) assertCodes("3005e@3", owner + ": base(" + argument + ") { } }");
+		// 引数で移した所有権
+		assertCodes("30040@3", "package p; public class A { public A($a: N) { } } public class N { }\npublic class B: A { public B($n: N): base($n) {\nn; } }");
+		assertCodes("30042@2", "package p; public class A { public A($a: N) { } } public class N { }\npublic class B: A { public B($n: N): base(n) { } }");
+
+		// 基底クラスのプロパティは初期化済み。readonly の代入と所有権の移動は、宣言したクラスだけ
+		const std::string base = "package p; public class T { } public class A { public prop x: int32; public readonly prop r: int32; public prop $t: T = new(); public A() { x = 1; r = 1; } public method m() { } }\n";
+		assertCodes("", base + "public class B: A { public prop y: int32; public B() { y = x + r; x = 2; t = new(); m(); } }");
+		assertCodes("30036@2 30035@3 3005d@4", base + "public class B: A { public prop y: int32; public B() {\nr = 2;\nm(); } }");
+		assertCodes("3003c@3", base + "public class B: A { public ~B() {\ntake($t); } } public func take($t: T) { }");
+	}
+
+	/// <summary>継承したクラスのノード。</summary>
+	TEST_METHOD(InheritanceNodes)
+	{
+		const Analysis analysis({ "package p; public class A { public A(n: int32) { } } public class B: A { public B(): base(1) { } } public class C { } public class D: C { public D(): base() { } } public func f(b: B): A { b }" });
+		Assert::AreEqual(std::string(), analysis.errors());
+		const yca::INode* root = nullptr;
+		assertStatus(yca::Status::Ok, analysis.result().getRoot(0, &root));
+		const yca::INode* const base = root->getChild(1);
+		const yca::INode* const derived = root->getChild(2);
+		Assert::IsTrue(derived->getChild(0)->getKind() == yca::NodeKind::BaseList && derived->getChild(0)->getChildCount() == 1);
+		Assert::IsTrue(derived->getChild(0)->getChild(0)->getType() == yca::ValueType::Class && derived->getChild(0)->getChild(0)->getTypeDeclaration() == base);
+		const yca::INode* const initializer = derived->getChild(1)->getChild(1);
+		Assert::IsTrue(initializer->getKind() == yca::NodeKind::BaseInitializer && initializer->getDeclaration() == base->getChild(1));
+		Assert::IsTrue(!root->getChild(4)->getChild(1)->getChild(1)->getDeclaration()); // 省略したコンストラクタ
+		const yca::INode* const value = root->getChild(5)->getChild(2)->getChild(0);
+		Assert::IsTrue(value->getTypeDeclaration() == derived && value->getConvertedType() == yca::ValueType::Class && value->getConvertedTypeDeclaration() == base);
+		Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::Keyword), static_cast<uint32_t>(analysis.token("base", 0).kind));
+		Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::Class), static_cast<uint32_t>(analysis.token("A", 2).kind));
+	}
+
+	/// <summary>参照する DLL のクラスの継承と、別々に作り直した DLL の組み合わせ。</summary>
+	TEST_METHOD(InheritanceReferences)
+	{
+		const std::vector<ConstructorItem> constructors = { { 1, {} } };
+		const auto baseOf = [&](uint32_t size, std::string_view base = {}) {
+			return metadataOf({ packageRecord("a"), externalRecord("1.dll", "b", "B"), classRecord(0, 1, "A", size, { { "x", 1, "int32", 0, 1, 8 } }, constructors, { { "m", 1, 0, {}, "" } }, base) }, 3);
+		};
+		const std::string derived = metadataOf({ packageRecord("b"), externalRecord("0.dll", "a", "A"),
+			classRecord(0, 1, "B", 24, { { "y", 1, "int32", 0, 1, 16 } }, constructors, {}, "a.A"), functionRecord(0, 1, "own", {}, "") }, 3);
+		const std::string source = "package p; using a; using b; public class C: B { public C() { x = y; m(); } }\npublic func f(b: B): A { b.m(); b }";
+		Assert::AreEqual(std::string(), Analysis({ source }, {}, { baseOf(16), derived }).codes());
+		// 継承元のある DLL を参照していない場合は、継承したクラスを使えない
+		const std::string user = "package p; using b; public func g() { own(); }\npublic func f(\nb: B) { }";
+		Assert::AreEqual(std::string("3005c@3"), Analysis({ user }, {}, { metadataOf({ packageRecord("c") }, 3), derived }).codes());
+		// 継承元の大きさが変わった場合、循環している場合、クラスではなくなった場合
+		Assert::AreEqual(std::string("3005c@3"), Analysis({ user }, {}, { baseOf(24), derived }).codes());
+		Assert::AreEqual(std::string("3005c@3"), Analysis({ user }, {}, { baseOf(32), derived }).codes());
+		Assert::AreEqual(std::string("3005c@3"), Analysis({ user }, {}, { baseOf(16, "b.B"), derived }).codes());
+		Assert::AreEqual(std::string("3005c@3"), Analysis({ user }, {}, { metadataOf({ packageRecord("a"), structRecord(0, 1, "A", "", { { "x", "int8" } }) }, 2), derived }).codes());
 	}
 
 	/// <summary>メンバーのトークンの種類。</summary>
@@ -2114,6 +2271,7 @@ public:
 		const std::string valid = metadataOf({ package, externalRecord("b.dll", "q", "X"), structure,
 			classRecord(0, 1, "C", 48, { { "a", 1, "int8", 0, 1, 8 }, { "b", 9, "p.C", 1, 9, 16 }, { "s", 2, "p.S", 2, 2, 0 }, { "r", 1, "int32", 4, 1, 24 }, { "acc", 1, "p.C", 24, 8, 0 }, { "x", 1, "q.X", 0, 1, 28 }, { "e", 1, "p.S", 0, 1, 29 }, { "l", 1, "double", 0, 1, 40 } },
 				{ { 1, { "int8", "$p.C" } }, { 8, {} } }, { { "m", 1, 0, { "$p.C", "p.C" }, "$p.C" }, { "f", 3, 1, {}, "p.C" } }),
+			classRecord(0, 1, "E", 56, { { "z", 1, "int8", 0, 1, 48 } }, constructors, {}, "p.C"),
 			functionRecord(0, 1, "f", { "p.C" }, "p.C") }, 3);
 		check(yca::Status::Ok, valid);
 		for (size_t length = 0; length < valid.size(); ++length) {
@@ -2168,11 +2326,24 @@ public:
 		// 構造体のフィールドと、名前の重複
 		check(yca::Status::InvalidMetadata, metadataOf({ package, classRecord(0, 1, "C", 8, {}, constructors, {}), structRecord(0, 1, "S", "", { { "c", "p.C" } }) }, 3));
 		check(yca::Status::InvalidMetadata, metadataOf({ package, structure, classRecord(0, 1, "S", 8, {}, constructors, {}) }, 3));
-		// 継承とインタフェースは、対応していないものとして扱う
+		// 継承
+		const auto derived = [&](std::string_view name, uint32_t size, const std::vector<PropertyItem>& items = {}, uint8_t visibility = 1) {
+			return metadataOf({ package, structure, externalRecord("b.dll", "q", "X"), classRecord(0, visibility, "C", size, items, constructors, { { "m", 1, 0, {}, "" } }, name),
+				classRecord(0, 1, "B", 24, { { "x", 1, "int8", 0, 1, 16 }, { "y", 8, "int8", 0, 1, 17 } }, constructors, { { "n", 9, 0, {}, "" } }), classRecord(0, 3, "H", 8, {}, constructors, {}) }, 3);
+		};
+		check(yca::Status::Ok, derived("p.B", 24));
+		check(yca::Status::Ok, derived("p.B", 32, { { "z", 1, "int8", 0, 1, 24 }, { "s", 1, "int8", 2, 1, 0 } }));
+		check(yca::Status::Ok, derived("p.B", 32, { { "y", 1, "int8", 0, 1, 24 }, { "n", 1, "int8", 0, 1, 25 } })); // 参照できないメンバーと同じ名前
+		check(yca::Status::Ok, derived("q.X", 8));
+		check(yca::Status::Ok, derived("p.H", 8, {}, 3));
+		check(yca::Status::InvalidMetadata, derived("p.H", 8)); // public なクラスが internal なクラスを継承している
+		check(yca::Status::InvalidMetadata, derived("p.B", 16));
+		check(yca::Status::InvalidMetadata, derived("p.B", 32, { { "z", 1, "int8", 0, 1, 18 } }));
+		check(yca::Status::InvalidMetadata, derived("p.B", 32, { { "x", 1, "int8", 0, 1, 24 } }));
+		for (const char* name : { "p.S", "p.C", "p.Z", "int32" }) check(yca::Status::InvalidMetadata, derived(name, 32));
+		check(yca::Status::InvalidMetadata, metadataOf({ package, classRecord(0, 1, "C", 8, {}, constructors, {}, "p.D"), classRecord(0, 1, "D", 8, {}, constructors, {}, "p.C") }, 3));
+		// インタフェースは、対応していないものとして扱う
 		std::string base = classRecord(0, 1, "C", 8, {}, constructors, {});
-		base[8 + 4 + 5 + 1] = 1;
-		check(yca::Status::UnsupportedMetadata, metadataOf({ package, base }, 3));
-		base = classRecord(0, 1, "C", 8, {}, constructors, {});
 		base[8 + 4 + 5 + 1 + 1 + 4] = 1;
 		check(yca::Status::UnsupportedMetadata, metadataOf({ package, base }, 3));
 	}

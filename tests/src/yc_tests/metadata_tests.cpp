@@ -151,7 +151,7 @@ std::string describe(const std::string& metadata, int majorVersion = 1)
 			result += "class " + std::to_string(payload.integer<uint32_t>());
 			const std::string name = payload.text();
 			result += " " + std::to_string(payload.integer<uint8_t>()) + " " + name;
-			Assert::AreEqual(0, static_cast<int>(payload.integer<uint8_t>())); // 継承元
+			if (payload.integer<uint8_t>()) result += ":" + payload.text();
 			result += " size=" + std::to_string(payload.integer<uint32_t>()) + "\n";
 			Assert::AreEqual(0u, payload.integer<uint32_t>()); // インタフェース
 			const uint32_t propertyCount = payload.integer<uint32_t>();
@@ -291,6 +291,7 @@ public:
 			"	private func f($a: const Item, b: Item): Item { b }\n"
 			"}\n"
 			"public class Item { }\n"
+			"public class Sub: C { public prop z: int8 = 1i8; public Sub(): base(1i64, new()) { } }\n"
 			"public struct S { x: int32; y: int8; }\n"
 			"public func g(c: C) { }\n");
 		compile(L"--target=dll a.y", directory);
@@ -312,12 +313,20 @@ public:
 			"  func 8 f($a:const p.Item,b:p.Item):p.Item\n"
 			"class 0 1 Item size=8\n"
 			"  new 1 ()\n"
+			"class 0 1 Sub:p.C size=56\n"
+			"  prop z 1 int8 flags=0 set=1 at=48\n"
+			"  new 1 ()\n"
 			"0 1 g(c:p.C)\n"), describe(readMetadata(directory.path() / L"a.dll"), 3));
 
 		// 自分ではクラスを宣言せず、別の DLL のクラスを使うだけの場合
 		directory.write(L"c.y", "package c; using p; public func $h($i: Item): Item { $i }");
 		compile(L"--target=dll -r a.dll c.y", directory);
 		Assert::AreEqual(std::string("package c\nexternal a.dll p Item\n0 1 h($i:p.Item):$p.Item\n"), describe(readMetadata(directory.path() / L"c.dll"), 3));
+
+		// 別の DLL のクラスの継承
+		directory.write(L"d.y", "package d; using p; public class E: Sub { public prop w: int8 = 1i8; }");
+		compile(L"--target=dll -r a.dll d.y", directory);
+		Assert::AreEqual(std::string("package d\nexternal a.dll p Sub\nclass 0 1 E:p.Sub size=64\n  prop w 1 int8 flags=0 set=1 at=56\n  new 1 ()\n"), describe(readMetadata(directory.path() / L"d.dll"), 3));
 	}
 
 	/// <summary>エイリアスは、オプションを適用した後の実際の型で記録すること。</summary>

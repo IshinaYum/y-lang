@@ -232,11 +232,11 @@ enum class NodeKind : uint32_t {
 	ReferenceStruct = 46, // 構造体名 [継承元の型?, Field...]
 	ReferenceEnum = 47, // 列挙名 [EnumMember...]
 	Class = 48, // クラス名 [BaseList?, メンバー...]。メンバーは Property・Constructor・Destructor・Method・ClassFunction
-	BaseList = 49, // [型...]
+	BaseList = 49, // [型...]。継承元のクラスは先頭
 	Property = 50, // プロパティ名 [型, 初期値?, get の Block?, Setter?]。get がある場合は NodeFlagAccessor
 	Setter = 51, // [Parameter（value）, Block?]。参照する DLL の宣言には Block が無い
 	Constructor = 52, // クラス名 [ParameterList, BaseInitializer?, Block]
-	BaseInitializer = 53, // [引数...]
+	BaseInitializer = 53, // [引数...]。getDeclaration は、呼び出す基底クラスのコンストラクタ。基底クラスがコンストラクタを省略している場合は nullptr
 	Destructor = 54, // クラス名 [Block]
 	Method = 55, // メソッド名 [ParameterList, 戻り値の型?, Block]
 	ClassFunction = 56, // 関数名 [ParameterList, 戻り値の型?, Block]
@@ -323,7 +323,7 @@ public:
 
 	/// <summary>
 	/// Name・Member・AddressOf が指す宣言（変数、引数、関数、フィールド、列挙のメンバー、プロパティ、メソッド）を返す。
-	/// FieldInitializer の場合は Field、New の場合はコンストラクタを返す。無い場合は nullptr。
+	/// FieldInitializer の場合は Field、New と BaseInitializer の場合はコンストラクタを返す。無い場合は nullptr。
 	/// </summary>
 	virtual const INode* getDeclaration() const noexcept = 0;
 

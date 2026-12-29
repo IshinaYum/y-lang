@@ -186,6 +186,17 @@ bool isImported(const INode& function)
 	}
 }
 
+/// <summary>引数の無いコンストラクタを表す宣言を返す。コンストラクタを省略している場合は、クラスの宣言を返す。</summary>
+const INode& defaultConstructorOf(const INode& declaration)
+{
+	for (uint32_t i = 1; i < declaration.getChildCount(); ++i) {
+		const INode& member = *declaration.getChild(i);
+		const bool isConstructor = member.getKind() == NodeKind::Constructor || member.getKind() == NodeKind::ReferenceConstructor;
+		if (isConstructor && member.getChild(0)->getChildCount() == 0) return member;
+	}
+	return declaration;
+}
+
 /// <summary>モジュールへの、型・関数・文字列の追加。</summary>
 class ModuleGenerator {
 public:
@@ -472,6 +483,9 @@ public:
 	{
 		llvm::BasicBlock* const body = begin(node, name);
 		setLocation(node.getLocation());
+		if (const INode* const base = baseClassOf(*owner_)) {
+			emitBaseConstructor(*base, node.getKind() == NodeKind::Constructor ? node.getChild(1) : nullptr);
+		}
 		emitTypeStore();
 		for (uint32_t i = 1; i < owner_->getChildCount(); ++i) {
 			const INode& property = *owner_->getChild(i);
@@ -515,6 +529,7 @@ public:
 			if (!isStoredProperty(property) || !hasFlag(property, yca::NodeFlagOwner)) continue;
 			emitDestroy(load(fieldAddress(this_, module_.layouts().propertyOffset(*owner_, property)), property));
 		}
+		if (const INode* const base = baseClassOf(*owner_)) emitBaseDrop(*base);
 		builder_.CreateRetVoid();
 		llvm::IRBuilder<>(entry_).CreateBr(body);
 	}
@@ -755,6 +770,34 @@ private:
 	void emitTypeStore()
 	{
 		builder_.CreateStore(module_.module().getNamedGlobal(module_.classSymbolOf(*owner_, "$$type")), this_);
+	}
+
+	/// <summary>this の基底クラスの部分を、基底クラスのコンストラクタで初期化する。</summary>
+	/// <param name="base">基底クラス。</param>
+	/// <param name="initializer">BaseInitializer。省略されている場合は nullptr。</param>
+	void emitBaseConstructor(const INode& base, const INode* initializer)
+	{
+		const INode* const selected = initializer ? initializer->getDeclaration() : nullptr;
+		const INode& constructor = selected ? *selected : defaultConstructorOf(base);
+		const size_t first = cleanups_.size();
+		std::vector<llvm::Value*> arguments;
+		if (initializer) {
+			setLocation(initializer->getLocation());
+			emitArguments(*initializer, 0, signatureOf(constructor), arguments);
+		}
+		emitCallTo(constructor, this_, arguments, nullptr);
+		endCleanups(first);
+	}
+
+	/// <summary>this の基底クラスの部分を破棄する。メモリは解放しない。</summary>
+	void emitBaseDrop(const INode& base)
+	{
+		if (base.getKind() == NodeKind::ReferenceClass) {
+			llvm::FunctionType* const type = llvm::FunctionType::get(builder_.getVoidTy(), { builder_.getPtrTy() }, false);
+			builder_.CreateCall(type, builder_.CreateLoad(builder_.getPtrTy(), module_.importAddressOf(base)), { this_ });
+		} else {
+			builder_.CreateCall(module_.pointerFunction(module_.classSymbolOf(base, "$$drop")), { this_ });
+		}
 	}
 
 	/// <summary>オブジェクトを破棄する。ポインタが 0 の場合は何もしない。</summary>

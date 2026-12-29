@@ -128,16 +128,31 @@ TypeLayout Layouts::calculate(const yca::INode& structure)
 
 TypeLayout Layouts::ofObject(const yca::INode& declaration)
 {
-	if (declaration.getKind() == yca::NodeKind::ReferenceClass) return { declaration.getIntegerValue(), objectHeader.alignment };
-	if (const auto found = structures_.find(&declaration); found != structures_.end()) return found->second;
+	// 派生クラスのオブジェクトは、基底クラスのオブジェクトの全体を先頭に置く。クラスが多数連なる場合があるので、再帰を使わない
+	std::vector<const yca::INode*> classes;
 	TypeLayout result = objectHeader;
-	for (uint32_t i = 1; i < declaration.getChildCount(); ++i) {
-		const yca::INode& member = *declaration.getChild(i);
-		if (!isStoredProperty(member)) continue;
-		offsets_.emplace(&member, append(result, of(member), "クラス '" + std::string(textOf(declaration)) + "' のオブジェクト"));
+	for (const yca::INode* current = &declaration; current; current = baseClassOf(*current)) {
+		if (current->getKind() == yca::NodeKind::ReferenceClass) {
+			result.size = current->getIntegerValue();
+			break;
+		}
+		if (const auto found = structures_.find(current); found != structures_.end()) {
+			result = found->second;
+			break;
+		}
+		classes.push_back(current);
 	}
-	result.size = alignTo(result.size, result.alignment);
-	return structures_.emplace(&declaration, result).first->second;
+	for (auto item = classes.rbegin(); item != classes.rend(); ++item) {
+		const yca::INode& current = **item;
+		for (uint32_t i = 1; i < current.getChildCount(); ++i) {
+			const yca::INode& member = *current.getChild(i);
+			if (!isStoredProperty(member)) continue;
+			offsets_.emplace(&member, append(result, of(member), "クラス '" + std::string(textOf(current)) + "' のオブジェクト"));
+		}
+		result.size = alignTo(result.size, result.alignment);
+		structures_.emplace(&current, result);
+	}
+	return result;
 }
 
 uint64_t Layouts::propertyOffset(const yca::INode& declaration, const yca::INode& property)

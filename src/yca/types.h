@@ -81,6 +81,15 @@ Type declaredType(const Node& declaration);
 /// <summary>構造体の継承元の宣言を返す。無い場合は nullptr。</summary>
 const Node* baseOf(const Node& structure);
 
+/// <summary>クラスの継承元のクラスを書いた、型のノードを返す。無い場合は nullptr。</summary>
+Node* baseTypeOf(const Node& declaration);
+
+/// <summary>クラスの継承元のクラスの宣言を返す。無い場合と、継承元に誤りがある場合は nullptr。</summary>
+const Node* baseClassOf(const Node& declaration);
+
+/// <summary>クラスが、指定したクラスと同じか、その派生クラスかどうかを返す。</summary>
+bool isSameOrDerived(const Node& declaration, const Node& base);
+
 /// <summary>構造体のフィールドを、継承元も含めて名前で探す。無い場合は nullptr。</summary>
 const Node* findField(const Node* structure, std::string_view name);
 
@@ -92,5 +101,11 @@ const Node* findEnumMember(const Node& enumeration, std::string_view name);
 /// <param name="structures">対象の構造体。使われている構造体も結果に含める。</param>
 /// <param name="onCycle">循環の原因になった、継承元またはフィールドの型のノードと、それを持つ構造体を受け取る処理。</param>
 std::vector<const Node*> orderStructures(const std::vector<const Node*>& structures, const std::function<void(const Node& structure, Node& type)>& onCycle);
+
+/// <summary>クラスを、継承元が先になる順に並べる。自分自身を継承する箇所は、並べる前に処理して取り除く。</summary>
+/// <remarks>クラスが多数連なる場合があるので、再帰を使わない。</remarks>
+/// <param name="classes">対象のクラス。継承元のクラスも結果に含める。</param>
+/// <param name="onCycle">循環の原因になった継承元の型のノードと、それを持つクラスを受け取る処理。</param>
+std::vector<const Node*> orderClasses(const std::vector<const Node*>& classes, const std::function<void(const Node& declaration, Node& type)>& onCycle);
 
 } // namespace yca

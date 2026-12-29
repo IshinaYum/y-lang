@@ -388,13 +388,17 @@ private:
 	void readClass(Reader& payload)
 	{
 		const Declaration declaration = readDeclaration(payload);
-		// 継承とインタフェースの実装は、まだ扱えない
-		if (payload.boolean()) throw MetadataError{ Status::UnsupportedMetadata };
+		Node* bases = nullptr;
+		if (payload.boolean()) {
+			bases = create(NodeKind::BaseList, {});
+			bases->children = { readType(payload, true) };
+		}
 		const uint32_t size = payload.integer<uint32_t>();
 		require(size >= objectHeaderSize && size <= INT32_MAX && size % objectHeaderSize == 0);
+		// インタフェースの実装は、まだ扱えない
 		if (payload.integer<uint32_t>() != 0) throw MetadataError{ Status::UnsupportedMetadata };
 
-		std::vector<Node*> children{ nullptr };
+		std::vector<Node*> children{ bases };
 		std::set<std::string_view> names;
 		const uint32_t propertyCount = payload.integer<uint32_t>();
 		for (uint32_t i = 0; i < propertyCount; ++i) {
@@ -531,6 +535,7 @@ private:
 					check(node->children[0]);
 					for (size_t i = 1; i < node->children.size(); ++i) check(node->children[i]->children[0]);
 				} else if (node->kind == NodeKind::ReferenceClass) {
+					check(baseTypeOf(*node));
 					for (size_t i = 1; i < node->children.size(); ++i) {
 						const Node& member = *node->children[i];
 						if (!isVisibleOutside(member.access)) continue;
@@ -563,11 +568,16 @@ private:
 		}
 	}
 
-	/// <summary>クラスのプロパティが、宣言した順に重ならずに並び、オブジェクトに収まることを調べる。</summary>
+	/// <summary>クラスが自分自身を継承しないことと、プロパティが基底クラスの後ろに、宣言した順に重ならずに並び、オブジェクトに収まることを調べる。</summary>
 	void checkClasses() const
 	{
+		orderClasses(classes_, [](const Node&, Node&) { require(false); });
 		for (const Node* declaration : classes_) {
-			uint64_t end = objectHeaderSize;
+			// 別の DLL の基底クラスのサイズは、参照する DLL をすべて読んだ後で調べる
+			const Node* const base = baseClassOf(*declaration);
+			uint64_t end = base ? base->integerValue : objectHeaderSize;
+			require(end <= declaration->integerValue);
+			checkInheritedNames(*declaration);
 			for (size_t i = 1; i < declaration->children.size(); ++i) {
 				const Node& property = *declaration->children[i];
 				if (property.kind != NodeKind::ReferenceProperty) continue;
@@ -583,8 +593,26 @@ private:
 		}
 	}
 
+	/// <summary>クラスのメンバーが、参照できる基底クラスのメンバーと同じ名前ではないことを調べる。</summary>
+	static void checkInheritedNames(const Node& declaration)
+	{
+		const Node* base = baseClassOf(declaration);
+		if (!base) return;
+		std::set<std::string_view> names;
+		for (size_t i = 1; i < declaration.children.size(); ++i) {
+			if (declaration.children[i]->kind != NodeKind::ReferenceConstructor) names.insert(declaration.children[i]->text);
+		}
+		for (; base; base = baseClassOf(*base)) {
+			for (size_t i = 1; i < base->children.size(); ++i) {
+				const Node& member = *base->children[i];
+				if (member.kind == NodeKind::ReferenceConstructor || member.access == Access::Private || member.access == Access::Owner) continue;
+				require(!names.contains(member.text));
+			}
+		}
+	}
+
 	/// <summary>型を読み、Type のノードを作る。</summary>
-	/// <param name="isOwner">所有者を表す箇所の型かどうか。その場合は、クラスでなければならない。</param>
+	/// <param name="isOwner">所有者を表す箇所の型、またはクラスの継承元かどうか。その場合は、クラスでなければならない。</param>
 	Node* readType(Reader& payload, bool isOwner = false)
 	{
 		const std::string_view name = payload.text();
@@ -609,7 +637,7 @@ private:
 	std::vector<Node*> unresolved_; // 構造体・列挙・クラスを表す Type のノード
 	std::vector<const Node*> structures_;
 	std::vector<const Node*> classes_;
-	std::set<const Node*> ownerTypes_; // 所有者を表す箇所の、Type のノード
+	std::set<const Node*> ownerTypes_; // クラスでなければならない箇所の、Type のノード
 	bool allowsOwner_ = false; // クラスを含むバージョンかどうか
 };
 

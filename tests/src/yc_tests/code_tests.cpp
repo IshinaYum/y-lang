@@ -1141,6 +1141,94 @@ public:
 		program.run();
 	}
 
+	/// <summary>継承したクラスの生成と破棄の順、基底クラスへの変換、継承したメンバー。</summary>
+	TEST_METHOD(Inheritance)
+	{
+		CheckProgram program(std::string(traceDeclarations) +
+			"internal class Leaf: Derived { }\n"
+			"internal class Derived: Base {\n"
+			"	public prop $own: T = new(4u32);\n"
+			"	public prop wide: int64 = 6i64;\n"
+			"	public Derived() { log(5u32); }\n"
+			"	public Derived(n: int32): base(n + one(), make(6u32)) { log(7u32); }\n"
+			"	public Derived($t: T): base($t) { }\n"
+			"	public Derived(n: int32, $t: T): base(if (n == 1) { const $u: T = new(9u32); $t } else new(2u32)) { part = new(8u32); }\n"
+			"	public ~Derived() { log(8u32); }\n"
+			"	public method sum(): int32 { extra + this.extra + read() }\n"
+			"	public method asBase(): Base { this }\n"
+			"	public method bump() { doubled += 2; ++extra; ++made; }\n"
+			"}\n"
+			"internal class Base {\n"
+			"	public prop $part: T = new(1u32);\n"
+			"	public prop small: int8 = 5i8;\n"
+			"	protected prop extra: int32;\n"
+			"	public static prop made: int32 = 0;\n"
+			"	public Base() { extra = 10; log(2u32); }\n"
+			"	public Base(n: int32, t: T) { extra = n; log(t.id); }\n"
+			"	public Base($t: T) { part = $t; extra = 7; }\n"
+			"	public ~Base() { log(3u32); }\n"
+			"	public method read(): int32 { extra }\n"
+			"	public prop doubled: int32 { get { extra * 2 } set { extra = value / 2; } }\n"
+			"}\n"
+			"internal class Keeper { public prop $base: Base; public Keeper($d: Derived) { this.base = $d; } }\n"
+			"internal class NoMembers { }\n"
+			"internal class Tail: NoMembers { public prop $a: T = new(1u32); }\n"
+			"internal func $create(): Derived { new() }\n"
+			"internal func $upcast($d: Derived): Base { $d }\n"
+			"internal func takeBase($b: Base) { }\n"
+			"internal func readBase(b: Base): int32 { b.read() }\n");
+		int index = 0;
+		const auto check = [&](const std::string& order, const std::string& body, int n = 0) {
+			const std::string name = "f" + std::to_string(index++);
+			program.declare("internal func " + name + "(n: int32) { " + body + " }\n");
+			program.statement("Log.order = 0u64; " + name + "(" + std::to_string(n) + ");");
+			program.check("Log.order == " + order + "u64 && Log.live == 0");
+		};
+		check("2508431", "const $d: Derived = new(); log(0u32);");
+		check("2508431", "const $d: Leaf = new(); log(0u32);");
+		check("901", "log(9u32); const $t: Tail = new(); log(0u32);");
+		// base(...) の引数の一時オブジェクトは、基底クラスのコンストラクタの後で破棄する
+		check("66708431", "const $d: Derived = new(3); log(0u32);");
+		check("108439", "const $d: Derived = new(new(9u32)); log(0u32);");
+		check("91508438", "const $d: Derived = new(1, new(5u32)); log(0u32);");
+		check("12508438", "const $d: Derived = new(2, new(5u32)); log(0u32);");
+		// 基底クラスの変数・引数・プロパティ・戻り値が所有していても、実際のクラスのデストラクタを実行する
+		check("2508431", "const $b: Base = $create(); log(0u32);");
+		check("2253108431", "var $b: Base = new(); b = $create(); log(0u32);");
+		check("2584310", "const $d: Derived = new(); takeBase($d); log(0u32);");
+		check("2508431", "const $b: Base = $upcast(new()); log(0u32);");
+		check("2508431", "const $k: Keeper = new(new()); log(0u32);");
+		constexpr const char* choice = "const $b: Base = if (n == 1) $create() else new(); log(0u32);";
+		check("2508431", choice, 1);
+		check("2031", choice, 2);
+
+		program.statement("const $d: Derived = new(); const b: Base = d; const $e: Derived = new(20);");
+		program.check("d.small == 5i8 && d.wide == 6i64 && d.part.id == 1u32 && d.own.id == 4u32 && b.part.id == 1u32");
+		program.check("d.sum() == 30 && d.read() == 10 && b.read() == 10 && readBase(d) == 10 && readBase(e) == 21 && d.asBase().read() == 10 && cast<Base>(e).read() == 21");
+		program.statement("d.bump(); d.small = 9i8; Derived.made += 5;");
+		program.check("b.read() == 12 && b.doubled == 24 && b.small == 9i8 && d.wide == 6i64 && Base.made == 6 && Leaf.made == 6");
+		program.statement("b.doubled = 50; b.part = new(3u32);");
+		program.check("d.doubled == 50 && d.part.id == 3u32 && d.own.id == 4u32");
+		program.run();
+	}
+
+	/// <summary>別のソースのクラスの継承。</summary>
+	TEST_METHOD(InheritanceSources)
+	{
+		for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g ", L"-g -O2 " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"main.y", "package app; using lib; internal class Last: Middle { public Last(): base(5) { } }\n"
+				"internal func test(): int32 { const $b: Base = $make(); const $l: Last = new(); b.value() + l.value() + l.step }\n"
+				"internal func $make(): Base { const $l: Last = new(); $l }\n"
+				"public func entrypoint(): int32 { const result = test(); result + Base.dropped }");
+			directory.write(L"middle.y", "package lib;\npublic class Middle: Base { public prop step: int32; public Middle(n: int32) { step = n; } public ~Middle() { ++dropped; } }\n");
+			directory.write(L"base.y", "package lib;\npublic class Base { public prop item: int32 = 8; public static prop dropped: int32 = 0; public method value(): int32 { item } public ~Base() { dropped += 10; } }\n");
+			const ProcessResult result = runCompiler(option + L"main.y middle.y base.y", directory);
+			Assert::AreEqual(0, result.exitCode, widen(result.error).c_str());
+			Assert::AreEqual(43, runProcess(directory.path() / L"main.exe", L"", directory).exitCode, option.c_str());
+		}
+	}
+
 	/// <summary>プロパティの読み書き、アクセサ、メソッド、関数、this。</summary>
 	TEST_METHOD(Members)
 	{
