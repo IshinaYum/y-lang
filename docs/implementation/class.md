@@ -457,4 +457,5 @@ virtual const INode* getConvertedTypeDeclaration() const noexcept = 0;
 - 所有者をたどる破棄は、再帰的に行います。所有の連なりが非常に長いと、スタックが足りなくなります。
 - オブジェクトが互いに所有し合った場合は、破棄されません。
 - 静的プロパティの初期値に使える式を広げること。DLL の初期化の順序と、プログラムの終了時に破棄するかどうかも合わせて決めます。
-- `null`、基底クラスから派生クラスへの `cast`、`is`・`as`、`abstract`。
+- `null`。仕様は [class.md](../specs/class.md) の「4.7」で確定しましたが、まだ実装していません。
+- 基底クラスから派生クラスへの `cast`、`is`・`as`、`abstract`。
