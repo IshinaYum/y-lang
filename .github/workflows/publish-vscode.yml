@@ -1,0 +1,23 @@
+name: Publish VS Code extension
+
+on:
+  workflow_dispatch:
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: marketplace
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Publish to Marketplace
+        working-directory: ext/vscode
+        run: npx --yes @vscode/vsce@4 publish --oidc --no-dependencies
