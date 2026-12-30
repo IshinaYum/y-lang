@@ -2516,7 +2516,8 @@ private:
 	Type checkValue(Node& node, Type expected = {})
 	{
 		if (checkExpression(node, expected) == ValueType::None) {
-			report(ErrorCode::NoValue, node.position, "値を返さない関数の呼び出しを、値として使っています");
+			report(ErrorCode::NoValue, node.position, withoutParentheses(node).kind == NodeKind::Swap ? "'$$' による交換は値を返さないので、値として使えません"
+				: "値を返さない関数の呼び出しを、値として使っています");
 			node.type = ValueType::Unknown;
 		}
 		return node.type;
@@ -2559,6 +2560,8 @@ private:
 			return binaryChainType(node);
 		case NodeKind::Assignment:
 			return assignmentType(node);
+		case NodeKind::Swap:
+			return swapType(node);
 		case NodeKind::Call:
 			return callType(node);
 		case NodeKind::Cast:
@@ -2783,8 +2786,7 @@ private:
 			}
 			return false;
 		}
-		const bool isInitializing = isSelf && isOwnMember(property) && (body_ == BodyKind::Constructor || body_ == BodyKind::Destructor);
-		if (isField && !property.has(NodeFlagStatic) && !isInitializing && isImplementation(property, *memberClasses_.at(&property))) {
+		if (isField && isReplaceable(storage, property)) {
 			// 派生クラスで置き換えられることがあるので、アクセサ付きプロパティと同じように、値の複製を読む
 			reportNotAssignable(node);
 			return false;
@@ -2797,6 +2799,15 @@ private:
 		if (isSelf && body_ == BodyKind::Constructor && isOwnMember(property)) return true;
 		report(ErrorCode::ReadonlyInitialization, node.position, "readonly のプロパティ '" + property.text + "' に代入できるのは、自分のクラスのコンストラクタの本体だけです");
 		return false;
+	}
+
+	/// <summary>値を保持するプロパティが、派生クラスで置き換えられている可能性があるかどうかを返す。</summary>
+	/// <param name="storage">プロパティを指す Name または Member。</param>
+	/// <param name="property">プロパティの宣言。</param>
+	bool isReplaceable(const Node& storage, const Node& property) const
+	{
+		const bool isInitializing = isSelfAccess(storage) && isOwnMember(property) && (body_ == BodyKind::Constructor || body_ == BodyKind::Destructor);
+		return !property.has(NodeFlagStatic) && !isInitializing && isImplementation(property, *memberClasses_.at(&property));
 	}
 
 	/// <summary>読み取り専用のプロパティを変更していることを報告する。</summary>
@@ -2980,6 +2991,102 @@ private:
 				"演算した結果の型 " + quoted(result) + " を、左側の型 " + quoted(left) + " へ暗黙的に変換できません");
 		}
 		return left;
+	}
+
+	/// <summary>所有者どうしのオブジェクトの交換を調べる。値が無いので、必ず None を返す。</summary>
+	Type swapType(Node& node)
+	{
+		Node& right = *node.children[1];
+		const Target first = checkSwapTarget(*node.children[0]);
+		const bool wasUsable = first.root && !state_.items.contains(first.root);
+		const Target second = checkSwapTarget(right);
+		if (wasUsable && state_.items.erase(first.root) != 0) {
+			report(ErrorCode::MoveToSelf, right.position, "左側の '" + first.root->text + "' の所有権を、右側の式で移しています");
+			return ValueType::None;
+		}
+		if (first.type == ValueType::Unknown || second.type == ValueType::Unknown) return ValueType::None;
+		if (first.type != second.type) {
+			report(ErrorCode::AssignmentTypeMismatch, node.namePosition,
+				"交換する両側の型 " + quoted(first.type) + " と " + quoted(second.type) + " が異なります");
+		} else if (containsPlace(*node.children[0], right) || containsPlace(right, *node.children[0])) {
+			report(ErrorCode::MoveToSelf, node.namePosition, "同じ所有者どうしや、所有者とその中にある所有者は交換できません");
+		}
+		return ValueType::None;
+	}
+
+	/// <summary>交換の対象が、変更できる所有者であることを調べる。</summary>
+	/// <returns>交換の対象。交換できない場合は、型が Unknown。</returns>
+	Target checkSwapTarget(Node& target)
+	{
+		const Target result = checkTarget(target, false);
+		if (result.type == ValueType::Unknown) return {};
+		const Node& node = withoutParentheses(target);
+		if (!isObject(result.type)) {
+			report(ErrorCode::OwnerOfNonClass, node.position, "型 " + quoted(result.type) + " の値はオブジェクトではないので、'$$' で交換できません");
+			return {};
+		}
+		if (node.kind == NodeKind::Index) return result; // 配列の要素は、必ず所有者
+		const Node& declaration = *result.declaration;
+		if (isProperty(declaration) && (declaration.has(NodeFlagAccessor) || isReplaceable(node, declaration))) {
+			report(ErrorCode::NotAssignable, node.position, "プロパティ '" + declaration.text + "' は、get・set を通して読み書きするので、'$$' で交換できません");
+			return {};
+		}
+		if (!declaration.has(NodeFlagOwner)) {
+			report(ErrorCode::MoveFromBorrower, node.position, "'" + declaration.text + "' は所有権を持っていないので、'$$' で交換できません");
+			return {};
+		}
+		return result;
+	}
+
+	/// <summary>所有者を指す式が、別の所有者と同じか、その中を指すことが明らかかどうかを返す。</summary>
+	/// <param name="outer">外側の所有者を指す式。</param>
+	/// <param name="inner">調べる式。</param>
+	static bool containsPlace(Node& outer, Node& inner)
+	{
+		Node* current = &withoutParentheses(inner);
+		for (;;) {
+			if (isSamePlace(&outer, current)) return true;
+			if (current->kind != NodeKind::Member && current->kind != NodeKind::Index) return false;
+			current = &withoutParentheses(*current->children[0]);
+		}
+	}
+
+	/// <summary>2 つの式が、同じ変数・プロパティ・配列の要素を指すことが明らかかどうかを返す。</summary>
+	/// <param name="first">式。省略した this の場合は nullptr。</param>
+	/// <param name="second">比べる式。省略した this の場合は nullptr。</param>
+	static bool isSamePlace(Node* first, Node* second)
+	{
+		for (;;) {
+			first = placeNode(first);
+			second = placeNode(second);
+			if (!first || !second) return first == second;
+			if (first->kind == NodeKind::Index && second->kind == NodeKind::Index) {
+				Node& index = withoutParentheses(*first->children[1]);
+				Node& other = withoutParentheses(*second->children[1]);
+				const bool isSameLiteral = index.kind == NodeKind::IntegerLiteral && other.kind == NodeKind::IntegerLiteral && index.integerValue == other.integerValue;
+				const bool isSameVariable = index.kind == NodeKind::Name && other.kind == NodeKind::Name && index.declaration && index.declaration == other.declaration
+					&& !index.declaration->has(NodeFlagAccessor);
+				if (!isSameLiteral && !isSameVariable) return false;
+			} else {
+				const auto isNamed = [](const Node& node) { return node.kind == NodeKind::Name || node.kind == NodeKind::Member; };
+				if (!isNamed(*first) || !isNamed(*second) || !first->declaration || first->declaration != second->declaration) return false;
+				const Node& declaration = *first->declaration;
+				if (declaration.has(NodeFlagAccessor)) return false;
+				if (declaration.kind != NodeKind::Field && (!isProperty(declaration) || declaration.has(NodeFlagStatic))) return true;
+				first = first->kind == NodeKind::Name ? nullptr : first->children[0];
+				second = second->kind == NodeKind::Name ? nullptr : second->children[0];
+				continue;
+			}
+			first = first->children[0];
+			second = second->children[0];
+		}
+	}
+
+	/// <summary>かっこを除いた式を返す。this の場合は、省略した場合と同じ nullptr を返す。</summary>
+	static Node* placeNode(Node* node)
+	{
+		Node* const result = node ? &withoutParentheses(*node) : nullptr;
+		return result && result->kind == NodeKind::This ? nullptr : result;
 	}
 
 	/// <summary>関数呼び出しの型を返す。</summary>

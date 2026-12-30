@@ -739,6 +739,19 @@ public:
 		}
 	}
 
+	/// <summary>所有者の交換。優先順位は代入と同じで、右結合。</summary>
+	TEST_METHOD(SwapSyntax)
+	{
+		assertExpression("Swap[Index[Name a, Integer 2], Name b]", "a[2] $$ b");
+		assertExpression("Swap[Member x[Name a], Swap[Name b, Name c]]", "a.x $$ b $$c");
+		assertExpression("Assignment =[Name a, Swap[Name b, Name c]]", "a = b$$c");
+		assertExpression("Swap[Binary ||[Name a, Name b], Assignment =[Name c, Name d]]", "a || b $$ c = d");
+		assertExpression("IfStatement[Name c, ExpressionStatement[Swap[Name a, Name b]], (none)]", "if (c) a $$ b;");
+		for (const char* body : { "a $$;", "$$ a;", "$$a;", "a $ $ b;", "var $$a: C = b;" }) {
+			Assert::IsFalse(Analysis({ inFunction(body) }).syntaxErrors().empty(), std::wstring(body, body + strlen(body)).c_str());
+		}
+	}
+
 	/// <summary>if 式の値の範囲。</summary>
 	TEST_METHOD(IfExpression)
 	{
@@ -2903,6 +2916,46 @@ public:
 		check("3003f@3", "x.item[0] = $x;");
 		check("30043@3", "loop { a[0] = $x; }");
 		check("30068@3 3003b@4", "[new()];\nconst l: array<$C> = [new()];");
+	}
+
+	/// <summary>所有者どうしのオブジェクトの交換。</summary>
+	TEST_METHOD(Swap)
+	{
+		const std::string declarations = "package p; public interface I { prop item: C; } public class C { } public class D: C { } public struct S { x: int32; }\n"
+			"public class N: I { public prop $item: C = new(); public prop $c: C = new(); public prop $next: N; public prop $kids: array<$N> = []; public static prop view: N { get { view } }\n"
+			"public prop acc: C { get { c } set { } } public N($n: N) { next = $n; } public method $m(): C { new() } public method exchange($o: C) { c $$ o; this.c $$ o; next.c $$ c; next $$ next.next;\nnext $$ this.next;\nitem $$ o; } }\n"
+			"public func take($c: C) { } public func own($c: C): int32 { 0 } public func borrow(): C { borrow() }\n";
+		const std::string known = "3003f@3 3003f@4 30015@5";
+		const auto check = [&](std::string_view expected, std::string_view body) {
+			const std::string codes = known + (expected.empty() ? "" : " ") + std::string(expected);
+			assertCodes(codes, declarations + "public func f($p: C, a: array<$C>, b: array<$C>, k: array<const $C>, w: C, $n: N, $u: N, i: int32, j: int32, t: bool) { var $x: C = new(); var $y: C = new(); var $d: D = new(); var $s: S[] = []; var $q: I = $n; var $z: I = $u;\n"
+				+ std::string(body) + "\n}");
+		};
+		const auto nodes = [&](std::string_view expected, std::string_view body) {
+			const std::string codes = known + (expected.empty() ? "" : " ") + std::string(expected);
+			assertCodes(codes, declarations + "public func f($n: N, $u: N, a: array<$N>, i: int32, j: int32) { var $x: C = new();\n" + std::string(body) + "\n}");
+		};
+		check("", "x $$ y; (x) $$ (y); x $$ p; a[0] $$ x; x $$ a[i]; a[i] $$ a[j]; a[0] $$ a[1]; a[0] $$ b[0]; a[i + 1] $$ a[i]; q $$ z; x = $y; if (t) x $$ p; if (t) { x $$ p } else { p $$ x }");
+		check("", "var $l: array<$C> = []; var $m: array<$C> = [new()]; l $$ m; loop { x $$ y; if (t) { break; } } take($x);");
+		nodes("", "n.c $$ x; n.next $$ u; n.next.c $$ n.c; n.kids $$ n.next.kids; n.kids[0] $$ u; n.kids[0].c $$ n.kids[1].c; a[i].next $$ a[j].next; n $$ u.next; N.view.c $$ x;");
+		// 自分自身か、自分の中にあるもの
+		nodes("3003f@8 3003f@9 3003f@10 3003f@11 3003f@12 3003f@13 3003f@14", "n $$ n;\nn.next $$ n;\nn $$ n.next.next;\nn.kids[0] $$ n;\na[0].next $$ a[0];\na[i] $$ (a[(i)]).kids[2];\nn.next $$ (n).next.kids[0].next;");
+		// 所有者ではないもの、変更できないもの
+		check("3003e@8 3003e@9 30015@10 30015@11 30015@12", "x $$ w;\nw $$ x;\nx $$ borrow();\nx $$ $y;\nN.view.acc $$ x;");
+		check("30015@8 3003b@9 30060@10 30060@10 30060@11 30060@11 30060@12 30060@12", "N.view.item $$ x;\nx $$ new();\ni $$ j;\ns[0] $$ s[1];\ns[0].x $$ i;");
+		check("30067@8 30049@9 30049@9 3003e@10", "k[0] $$ x;\nN.view $$ N.view;\nq.item $$ x;");
+		check("30013@8", "const $o: C = new(); o $$ x;");
+		// 型は同じでなければならない
+		check("3000c@8 3000c@9 3000c@10", "x $$ d;\nd $$ x;\nx $$ q;");
+		// 値は無い
+		check("30012@8 30012@9 30012@10", "const v = x $$ y;\ntake(x $$ y);\nx $$ y $$ p;");
+		// 所有権を失った変数
+		check("30040@9 30040@10", "take($x);\nx $$ y;\ny $$ x;");
+		check("3003f@8", "x $$ a[own($x)];");
+		check("30040@8", "a[own($x)] $$ x;");
+		// コンストラクタとデストラクタ
+		assertCodes("3005d@2", "package p; public class C { } public class H { public prop $a: C; public H($c: C) {\na $$ c; a = $c; } }");
+		assertCodes("", "package p; public class C { } public interface I { prop a: C; } public class H: I { public prop $a: C; public prop $b: C = new(); public H($c: C) { a = new(); a $$ c; b $$ a; } public ~H() { var $c: C = new(); a $$ c; } }");
 	}
 
 	/// <summary>配列を使うインタフェースの実装。</summary>

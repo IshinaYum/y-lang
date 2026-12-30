@@ -1787,10 +1787,43 @@ public:
 		program.run();
 	}
 
+	/// <summary>所有者どうしのオブジェクトの交換。オブジェクトを生成も破棄もしないこと。</summary>
+	TEST_METHOD(Swap)
+	{
+		CheckProgram program(std::string(traceDeclarations)
+			+ "internal interface Item { prop t: T; method number(): uint32; }\n"
+			"internal class N: Item { public prop pad: int8 = 1i8; public prop $t: T; public N(n: uint32) { t = new(n); var $o: T = new(n + 1u32); t $$ o; } public method number(): uint32 { t.id } }\n"
+			"internal func $item(n: uint32): Item { const $o: N = new(n); $o }\n"
+			"internal func at(a: array<$T>, n: uint32): array<$T> { log(n); a }\ninternal func index(i: int32, n: uint32): int32 { log(n); i }\n"
+			"internal func exchange($x: T, a: array<$T>) { a[0] $$ x; }\ninternal func both(p: Pair) { p.first $$ p.second }\n");
+		int number = 0;
+		const auto check = [&](const std::string& order, const std::string& body, int n = 0) {
+			const std::string name = "f" + std::to_string(number++);
+			program.declare("internal func " + name + "(n: int32) { " + body + " }\n");
+			program.statement("Log.order = 0u64; " + name + "(" + std::to_string(n) + ");");
+			program.check("Log.order == " + order + "u64 && Log.live == 0");
+		};
+		check("212", "var $a: T = new(1u32); var $b: T = new(2u32); a $$ b; log(a.id);");
+		check("121", "var $a: T = new(1u32); var $b: T = new(2u32); a $$ b; b $$ a; log(a.id);");
+		check("123", "const $a: array<$T> = [new(1u32), new(2u32), new(3u32)]; a[0] $$ a[n];", 2);
+		check("321", "const $a: array<$T> = [new(1u32), new(2u32), new(3u32)]; a[0] $$ a[n];");
+		check("12345", "const $a: array<$T> = [new(1u32), new(2u32), new(3u32), new(4u32), new(5u32)]; for (var i: int64 = 0; i < a.length / 2i64; ++i) { a[i] $$ a[a.length - 1i64 - i]; }");
+		check("1325", "const $p: Pair = new(); var $t: T = new(5u32); p.first $$ t;");
+		check("312", "const $p: Pair = new(); both(p);");
+		check("122", "const $a: array<$T> = [new(1u32)]; exchange(new(2u32), a); log(a[0].id);");
+		check("2132", "var $a: array<$T> = [new(1u32)]; var $b: array<$T> = [new(2u32), new(3u32)]; a $$ b; log(cast<uint32>(a.length));");
+		check("123456", "const $a: array<$T> = [new(5u32)]; const $b: array<$T> = [new(6u32)]; at(a, 1u32)[index(0, 2u32)] $$ at(b, 3u32)[index(0, 4u32)];");
+		// 交換した後の所有権の移動と、分岐
+		check("192", "var $a: T = new(1u32); var $b: T = new(2u32); if (n == 1) a $$ b; if (n == 0) { a $$ b } const $c: T = $b; const $d: array<$T> = [$c]; d[0] = new(9u32);");
+		// インタフェース。コンストラクタでは、実装するプロパティも交換できる
+		check("14525", "var $a: Item = $item(1u32); var $b: Item = $item(4u32); a $$ b; log(a.number());");
+		program.run();
+	}
+
 	/// <summary>範囲外の添え字と要素数で、異常終了すること。</summary>
 	TEST_METHOD(Traps)
 	{
-		const std::vector<std::string> cases = { "z[0];", "z[n] = 1;", "a[n + 2];", "a[-n];", "a[n + 2] = 1;", "a[-n] += 1;", "a[n + 2]++;", "a[9223372036854775807i64];", "a[-9223372036854775808i64] = 1;", "s[n + 2].y;", "s[n + 2].y = 1i8;",
+		const std::vector<std::string> cases = { "o[n + 2] $$ v;", "v $$ o[-n];", "z[0];", "z[n] = 1;", "a[n + 2];", "a[-n];", "a[n + 2] = 1;", "a[-n] += 1;", "a[n + 2]++;", "a[9223372036854775807i64];", "a[-9223372036854775808i64] = 1;", "s[n + 2].y;", "s[n + 2].y = 1i8;",
 			"s[-n] = { x = 1 };", "a[3];", "e[0];", "e[n - 1] = 1;", "make(0i64)[0];",
 			// 範囲の検査は、右側の式より先
 			"a[n + 2] = quit();",
@@ -1798,7 +1831,7 @@ public:
 		std::string source = "package t;\n"
 			"import \"kernel32.dll\" { internal func GetEnvironmentVariableW(name: string16, buffer: handle, size: uint32): uint32; internal func ExitProcess(code: uint32); internal func MulDiv(a: int32, b: int32, c: int32): int32; }\n"
 			"internal struct S { x: int32; y: int8; }\ninternal func quit(): int32 { ExitProcess(9u32); 0 }\ninternal func $make(n: int64): int64[] { new(n) }\ninternal class O { public prop x: int32 = 1; }\ninternal func objects(n: int64) { const $a: array<$O> = new(n); }\n"
-			"public func entrypoint(): int32 {\n	const n = MulDiv(1, 1, 1); const $a: int32[] = new(3); const $s: S[] = new(3); const $e: int32[] = new(0); const $z: int32[] = []; const $o: array<$O> = new(3); o[n + 1].x = 1; a[n + 1] = 1; s[n - 1].y = 1i8;\n"
+			"public func entrypoint(): int32 {\n	const n = MulDiv(1, 1, 1); const $a: int32[] = new(3); const $s: S[] = new(3); const $e: int32[] = new(0); const $z: int32[] = []; var $v: O = new(); const $o: array<$O> = new(3); o[n + 1].x = 1; a[n + 1] = 1; s[n - 1].y = 1i8;\n"
 			"	const number = GetEnvironmentVariableW(\"YC_TEST_CASE\"u16, cast<handle>(0), 0u32);\n";
 		for (size_t i = 0; i < cases.size(); ++i) source += "\tif (number == " + std::to_string(i + 2) + "u32) { " + cases[i] + " }\n";
 		source += "\t0\n}\n";

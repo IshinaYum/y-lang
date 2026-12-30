@@ -140,6 +140,7 @@ const cases = [
     ["iffy", "iffy", "variable.other"],
     // 演算子
     ["a ^^= b", "^^=", "keyword.operator.assignment"],
+    ["a[2] $$ b", "$$", "keyword.operator.assignment"],
     ["a << 3u8", "<<", "keyword.operator.shift"],
     ["a == b", "==", "keyword.operator.comparison"],
     ["a && b", "&&", "keyword.operator.logical"],

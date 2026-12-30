@@ -1576,6 +1576,9 @@ private:
 			return emitBinaryChain(node);
 		case NodeKind::Assignment:
 			return emitAssignment(node);
+		case NodeKind::Swap:
+			emitSwap(node);
+			return nullptr;
 		case NodeKind::Call: {
 			llvm::Value* const value = emitCall(node, nullptr);
 			// $ の無い呼び出しで返されたオブジェクトは、式全体の評価が終わった後に破棄する
@@ -1779,6 +1782,16 @@ private:
 		}
 		writePlace(place, value, *node.getChild(0));
 		return value;
+	}
+
+	/// <summary>所有者どうしのオブジェクトの交換を生成する。</summary>
+	void emitSwap(const INode& node)
+	{
+		llvm::Value* const left = placeOf(*node.getChild(0)).address;
+		llvm::Value* const right = placeOf(*node.getChild(1)).address;
+		llvm::Value* const object = builder_.CreateLoad(builder_.getPtrTy(), left);
+		builder_.CreateStore(builder_.CreateLoad(builder_.getPtrTy(), right), left);
+		builder_.CreateStore(object, right);
 	}
 
 	/// <summary>関数呼び出しを生成する。</summary>

@@ -253,6 +253,7 @@ enum class NodeKind : uint32_t {
 	ReferenceConstructor = 66, // クラス名 [ParameterList]
 	ReferenceMethod = 67, // メソッド名または関数名 [ParameterList, 戻り値の型?]。クラスの関数の場合は NodeFlagStatic
 	ArrayLiteral = 68, // [要素...]。要素が無いこともある
+	Swap = 69, // [左, 右]。所有者どうしのオブジェクトを交換する「a $$ b」。値は無い
 };
 
 /// <summary>アクセス修飾子。Publicted 以降は、クラスのメンバーだけに使う。</summary>

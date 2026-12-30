@@ -1262,9 +1262,11 @@ private:
 	{
 		const DepthGuard guard(depth_);
 		Node* left = parseBinary(1);
-		if (!isAssignment(current())) return left;
+		const bool isSwap = current().is("$$");
+		if (!isSwap && !isAssignment(current())) return left;
 		const LexToken& op = take();
 		Node* right = parseExpression();
+		if (isSwap) return setName(ast_.create(NodeKind::Swap, left->position, {}, { left, right }), op);
 		return setName(ast_.create(NodeKind::Assignment, left->position, op.text, { left, right }), op);
 	}
 
