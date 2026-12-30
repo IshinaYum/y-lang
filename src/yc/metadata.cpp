@@ -13,13 +13,10 @@ namespace yc {
 namespace {
 
 constexpr std::string_view magic = "YLANGMD1";
-// 新しい種類の宣言を使っていない場合は、古い yc でも読めるように、前のバージョンのままにする
-constexpr uint16_t functionMajorVersion = 1;
-constexpr uint16_t typeMajorVersion = 2;
-constexpr uint16_t classMajorVersion = 3;
-constexpr uint16_t arrayMajorVersion = 4;
-constexpr uint16_t nullableMajorVersion = 5;
+// 例外処理に対応したコンパイラが作ったことを表す。例外が伝わったときに所有者を破棄しない、前の DLL と区別するため、宣言の内容によらずに同じ値にする
+constexpr uint16_t majorVersion = 6;
 constexpr uint16_t minorVersion = 0;
+constexpr uint16_t comMinorVersion = 1; // COM インタフェースのレコードがある場合
 constexpr size_t headerSize = 24;
 
 constexpr uint16_t packageKind = 1;
@@ -29,6 +26,7 @@ constexpr uint16_t enumKind = 4;
 constexpr uint16_t externalTypeKind = 5;
 constexpr uint16_t classKind = 6;
 constexpr uint16_t interfaceKind = 7;
+constexpr uint16_t comInterfaceKind = 8;
 
 // 引数のレコードの isConst
 constexpr uint8_t constParameter = 1;
@@ -64,6 +62,8 @@ struct Package {
 	Declarations classes;
 	/// <summary>インタフェース。</summary>
 	Declarations interfaces;
+	/// <summary>COM インタフェース。</summary>
+	Declarations comInterfaces;
 	/// <summary>関数。</summary>
 	Declarations functions;
 };
@@ -177,7 +177,6 @@ public:
 	/// <param name="declaration">Class のノード。</param>
 	std::string classRecord(uint32_t packageIndex, const yca::INode& declaration)
 	{
-		usesClasses_ = true;
 		std::string payload = begin(packageIndex, declaration);
 		const yca::INode* const base = baseTypeOf(declaration);
 		append(payload, static_cast<uint8_t>(base ? 1 : 0));
@@ -238,7 +237,6 @@ public:
 	/// <param name="declaration">Interface のノード。</param>
 	std::string interfaceRecord(uint32_t packageIndex, const yca::INode& declaration)
 	{
-		usesClasses_ = true;
 		std::string payload = begin(packageIndex, declaration);
 		const yca::INode* const bases = declaration.getChild(0);
 		append(payload, bases ? bases->getChildCount() : 0);
@@ -262,22 +260,16 @@ public:
 		return payload + methods;
 	}
 
-	/// <summary>ここまでに、クラスまたはインタフェースを宣言または使用したかどうかを返す。</summary>
-	bool usesClasses() const
+	/// <summary>COM インタフェースのレコードの payload を作る。</summary>
+	/// <param name="packageIndex">所属パッケージのレコード番号。</param>
+	/// <param name="declaration">ComInterface のノード。</param>
+	std::string comInterfaceRecord(uint32_t packageIndex, const yca::INode& declaration)
 	{
-		return usesClasses_;
-	}
-
-	/// <summary>ここまでに、宣言の中で配列を使用したかどうかを返す。</summary>
-	bool usesArrays() const
-	{
-		return usesArrays_;
-	}
-
-	/// <summary>ここまでに、宣言の中で null を許す型を使用したかどうかを返す。</summary>
-	bool usesNullable() const
-	{
-		return usesNullable_;
+		std::string payload = begin(packageIndex, declaration);
+		payload += iidOf(declaration);
+		append(payload, declaration.getChildCount() - 1);
+		for (uint32_t i = 1; i < declaration.getChildCount(); ++i) appendMethod(payload, *declaration.getChild(i));
+		return payload;
 	}
 
 	/// <summary>ここまでに使われた、別の DLL の型を返す。</summary>
@@ -359,8 +351,7 @@ private:
 	/// <summary>式や宣言のノードが表す型の名前を追加する。</summary>
 	void appendType(std::string& payload, const yca::INode& node)
 	{
-		if (node.getType() == yca::ValueType::Array) usesArrays_ = true;
-		if (hasFlag(node, yca::NodeFlagNullable) || (node.getType() == yca::ValueType::Array && hasFlag(elementOf(node), yca::NodeFlagNullable))) usesNullable_ = true;
+
 		const yca::INode* const declaration = (node.getType() == yca::ValueType::Array ? elementOf(node) : node).getTypeDeclaration();
 		if (declaration) addDeclaration(*declaration);
 		appendString(payload, program_.typeNameOf(node));
@@ -373,10 +364,9 @@ private:
 		appendString(payload, program_.declaredNameOf(declaration));
 	}
 
-	/// <summary>使った型の宣言から、メタデータのバージョンと、別の DLL の型を記録する。</summary>
+	/// <summary>使った型が別の DLL の型の場合に、記録する。</summary>
 	void addDeclaration(const yca::INode& declaration)
 	{
-		if (isClass(declaration) || isInterface(declaration)) usesClasses_ = true;
 		const TypeOwner& owner = program_.ownerOf(declaration);
 		if (!owner.library.empty()) externalTypes_.emplace(owner.package, textOf(declaration), owner.library);
 	}
@@ -384,9 +374,6 @@ private:
 	const Program& program_;
 	Layouts layouts_;
 	ExternalTypes externalTypes_;
-	bool usesClasses_ = false;
-	bool usesArrays_ = false;
-	bool usesNullable_ = false;
 };
 
 /// <summary>すべてのソースのパッケージと宣言を、名前の UTF-8 のバイト順に集める。</summary>
@@ -414,6 +401,9 @@ std::map<std::string_view, Package> collectPackages(const std::vector<const yca:
 			case yca::NodeKind::Interface:
 				package->interfaces.emplace(textOf(child), &child);
 				break;
+			case yca::NodeKind::ComInterface:
+				package->comInterfaces.emplace(textOf(child), &child);
+				break;
 			case yca::NodeKind::Function:
 				package->functions.emplace(textOf(child), &child);
 				break;
@@ -440,6 +430,7 @@ std::string createMetadata(const Program& program)
 	std::string structureRecords;
 	std::string enumerationRecords;
 	std::string interfaceRecords;
+	std::string comInterfaceRecords;
 	std::string classRecords;
 	std::string functionRecords;
 	PayloadWriter writer(program);
@@ -451,6 +442,7 @@ std::string createMetadata(const Program& program)
 		for (const auto& [structureName, structure] : package.structures) add(structureRecords, structKind, writer.structure(packageIndex, *structure));
 		for (const auto& [enumerationName, enumeration] : package.enumerations) add(enumerationRecords, enumKind, writer.enumeration(packageIndex, *enumeration));
 		for (const auto& [interfaceName, declaration] : package.interfaces) add(interfaceRecords, interfaceKind, writer.interfaceRecord(packageIndex, *declaration));
+		for (const auto& [interfaceName, declaration] : package.comInterfaces) add(comInterfaceRecords, comInterfaceKind, writer.comInterfaceRecord(packageIndex, *declaration));
 		for (const auto& [className, declaration] : package.classes) add(classRecords, classKind, writer.classRecord(packageIndex, *declaration));
 		for (const auto& [functionName, function] : package.functions) add(functionRecords, functionKind, writer.function(packageIndex, *function));
 		++packageIndex;
@@ -464,11 +456,11 @@ std::string createMetadata(const Program& program)
 		add(externalRecords, externalTypeKind, payload);
 	}
 
-	const bool hasTypes = !structureRecords.empty() || !enumerationRecords.empty() || !externalRecords.empty();
-	const std::string records = packageRecords + externalRecords + structureRecords + enumerationRecords + interfaceRecords + classRecords + functionRecords;
+	const std::string records = packageRecords + externalRecords + structureRecords + enumerationRecords + interfaceRecords + comInterfaceRecords + classRecords + functionRecords;
 	std::string result(magic);
-	append(result, writer.usesNullable() ? nullableMajorVersion : writer.usesArrays() ? arrayMajorVersion : writer.usesClasses() ? classMajorVersion : hasTypes ? typeMajorVersion : functionMajorVersion);
-	append(result, minorVersion);
+	append(result, majorVersion);
+	// 追加した種類のレコードが無い場合は、以前のコンパイラでも読める
+	append(result, comInterfaceRecords.empty() ? minorVersion : comMinorVersion);
 	append(result, checkedLength(headerSize + records.size()));
 	append(result, recordCount);
 	append(result, uint32_t{ 0 }); // reserved

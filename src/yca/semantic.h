@@ -17,9 +17,14 @@ struct SemanticSource {
 	std::vector<Token>& tokens;
 	/// <summary>エラーと警告の記録先。</summary>
 	SourceErrors& errors;
+	/// <summary>組み込みの例外クラスのソースかどうか。最後に 1 つだけ置く。</summary>
+	bool isBuiltin = false;
 };
 
 /// <summary>コンパイル単位全体の意味解析を行う。入れ子が深すぎる場合は NestingTooDeepError を投げる。</summary>
+/// <param name="sources">対象のソース。最後は、組み込みの例外クラスのソース。</param>
+/// <param name="references">参照する DLL の宣言。</param>
+/// <param name="options">解析の指定。</param>
 void analyzeSemantics(std::vector<SemanticSource>& sources, const std::vector<Reference>& references, const Options& options);
 
 } // namespace yca

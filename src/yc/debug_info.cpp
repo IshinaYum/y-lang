@@ -88,6 +88,15 @@ void DebugInfo::addVariable(const yca::INode& declaration, uint32_t argumentNumb
 	builder_.insertDeclare(slot, variable, builder_.createExpression(), locationOf(declaration.getLocation(), scope).get(), builder.GetInsertBlock());
 }
 
+void DebugInfo::addVariableReference(const yca::INode& declaration, uint32_t argumentNumber, llvm::DIScope* scope, llvm::AllocaInst* slot, llvm::IRBuilder<>& builder)
+{
+	const yca::Location location = declaration.getLocation();
+	// 位置の式（DW_OP_deref）で表すと、DbgHelp が読めない形式の記号になるので、参照型の変数にする
+	llvm::DIType* const type = builder_.createReferenceType(llvm::dwarf::DW_TAG_reference_type, typeOf(declaration), 64);
+	llvm::DILocalVariable* const variable = builder_.createParameterVariable(scope, textOf(declaration), argumentNumber, file_, location.line, type, true);
+	builder_.insertDeclare(slot, variable, builder_.createExpression(), locationOf(location, scope).get(), builder.GetInsertBlock());
+}
+
 llvm::DebugLoc DebugInfo::locationOf(yca::Location location, llvm::DIScope* scope) const
 {
 	// 列を記録すると、Visual Studio が文の一部だけを強調表示するので、行だけにする
@@ -142,7 +151,7 @@ llvm::DIType* DebugInfo::typeOf(yca::ValueType type, const yca::INode* declarati
 		incompleteStructures_.emplace_back(declaration, structure);
 		result = structure;
 		if (type == yca::ValueType::Class) result = builder_.createPointerType(structure, 64);
-	} else if (type == yca::ValueType::Interface) {
+	} else if (type == yca::ValueType::Interface || type == yca::ValueType::ComInterface) {
 		// 指しているのは、オブジェクトの中にある、表へのポインタ
 		result = builder_.createPointerType(createStructure(*declaration), 64);
 	} else {
@@ -154,7 +163,7 @@ llvm::DIType* DebugInfo::typeOf(yca::ValueType type, const yca::INode* declarati
 
 llvm::DICompositeType* DebugInfo::createStructure(const yca::INode& declaration)
 {
-	const TypeLayout layout = isInterface(declaration) ? TypeLayout{ 8, 8 } : isClass(declaration) ? layouts_.ofObject(declaration) : layouts_.ofStructure(declaration);
+	const TypeLayout layout = isInterface(declaration) || isComInterface(declaration) ? TypeLayout{ 8, 8 } : isClass(declaration) ? layouts_.ofObject(declaration) : layouts_.ofStructure(declaration);
 	const std::string name = program_.declaredNameOf(declaration);
 	// 別のソースや DLL で宣言している場合があるので、行は記録しない。識別子は、別の DLL の同じ名前の型と区別するためのもの
 	return builder_.createStructType(file_, name, file_, 0, layout.size * bitsPerByte, static_cast<uint32_t>(layout.alignment * bitsPerByte),
@@ -225,6 +234,7 @@ llvm::DIType* DebugInfo::createType(yca::ValueType type)
 	case ValueType::Enum:
 	case ValueType::Class:
 	case ValueType::Interface:
+	case ValueType::ComInterface:
 	case ValueType::Array:
 	case ValueType::None:
 	case ValueType::Unknown:

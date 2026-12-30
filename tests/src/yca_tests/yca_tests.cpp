@@ -215,8 +215,15 @@ std::string interfaceRecord(uint32_t package, uint8_t visibility, std::string_vi
 	return metadataRecord(7, payload + propertyItems(properties) + methodItems(methods));
 }
 
+/// <summary>COM インタフェースのレコードを作る。</summary>
+/// <param name="iid">Windows の GUID の配置の 16 バイト。</param>
+std::string comInterfaceRecord(uint32_t package, uint8_t visibility, std::string_view name, std::string_view iid, const std::vector<MethodItem>& methods)
+{
+	return metadataRecord(8, little(package) + metadataText(name) + little(visibility) + std::string(iid) + methodItems(methods));
+}
+
 /// <summary>レコードにヘッダーを付けて、メタデータを作る。</summary>
-std::string metadataOf(const std::vector<std::string>& records, uint16_t majorVersion = 1, uint16_t minorVersion = 0)
+std::string metadataOf(const std::vector<std::string>& records, uint16_t majorVersion = 6, uint16_t minorVersion = 0)
 {
 	std::string body;
 	for (const std::string& record : records) {
@@ -883,7 +890,7 @@ public:
 	{
 		assertSource("0:20002(1,19) 0:2000c(1,60)", "package p; public abstract class C { method x(): int32; }  func f() {}");
 		assertBody("0:20002(2,1) 0:20005(3,5)", "switch (a) { case 1: b; }\na = ;");
-		assertBody("0:20002(2,1)", "try { a; } catch (e) { b; } finally { }");
+
 		assertBody("0:20002(2,3)", "a is b;");
 	}
 
@@ -1569,7 +1576,7 @@ public:
 	{
 		const std::string library = metadataOf({ packageRecord("a.b"), structRecord(0, 1, "D", "a.b.S", { { "k", "a.b.K" }, { "s", "a.b.S" } }), structRecord(0, 1, "S", "", { { "x", "int8" } }),
 			structRecord(0, 3, "Hidden", "", { { "x", "int8" } }), enumRecord(0, 1, "K", { { "One", 1 }, { "Two", UINT32_MAX } }),
-			functionRecord(0, 1, "make", { "a.b.K" }, "a.b.D"), functionRecord(0, 3, "hide", { "a.b.Hidden" }) }, 2);
+			functionRecord(0, 1, "make", { "a.b.K" }, "a.b.D"), functionRecord(0, 3, "hide", { "a.b.Hidden" }) });
 		const Analysis analysis({ "package p; using a.b; public struct E: D { y: S; } public func f(d: D): S { var e: E = { x = 1i8, k = K.Two, s = make(a.b.K.One).s }; e.s }" }, {}, { library });
 		Assert::AreEqual(std::string(), analysis.errors());
 		const yca::INode* root = nullptr;
@@ -1596,15 +1603,15 @@ public:
 		// DLL の名前は、指定の順に 0.dll、1.dll になる
 		const auto user = [](const std::string& library) {
 			return metadataOf({ packageRecord("u"), externalRecord(library, "t", "S"), externalRecord(library, "t", "K"), structRecord(0, 1, "D", "t.S", { { "k", "t.K" } }),
-				structRecord(0, 1, "W", "", { { "d", "u.D" } }), functionRecord(0, 1, "f", { "t.S" }), functionRecord(0, 1, "g", {}, "u.W"), functionRecord(0, 1, "h") }, 2);
+				structRecord(0, 1, "W", "", { { "d", "u.D" } }), functionRecord(0, 1, "f", { "t.S" }), functionRecord(0, 1, "g", {}, "u.W"), functionRecord(0, 1, "h") });
 		};
-		const std::string types = metadataOf({ packageRecord("t"), structRecord(0, 1, "S", "", { { "x", "int8" } }), enumRecord(0, 1, "K", { { "A", 0 } }) }, 2);
+		const std::string types = metadataOf({ packageRecord("t"), structRecord(0, 1, "S", "", { { "x", "int8" } }), enumRecord(0, 1, "K", { { "A", 0 } }) });
 		const std::string source = "package p; using u; using t; public func a(s: S): int8 { f(s); h(); g().d.k == K.A; g().d.x }";
 		Assert::AreEqual(std::string(), Analysis({ source }, {}, { user("1.DLL"), types }).errors());
 		Assert::AreEqual(std::string(), Analysis({ source }, {}, { types, user("0.dll") }).errors());
 		// 別の DLL の同じ名前の型は、違う型
 		Assert::AreEqual(std::string("0:3000d(1,54)"), Analysis({ "package p; using u; using w; public func a(s: V) { f(s); u.f(s); }" }, {},
-			{ types, user("0.dll"), metadataOf({ packageRecord("w"), structRecord(0, 1, "V", "", { { "x", "int8" } }) }, 2) }).errors().substr(0, 13));
+			{ types, user("0.dll"), metadataOf({ packageRecord("w"), structRecord(0, 1, "V", "", { { "x", "int8" } }) }) }).errors().substr(0, 13));
 
 		for (const std::vector<std::string>& references : { std::vector<std::string>{ user("types.dll") }, std::vector<std::string>{ user("types.dll"), types },
 			std::vector<std::string>{ user("1.dll"), metadataOf({ packageRecord("t") }) } }) {
@@ -1613,8 +1620,8 @@ public:
 				Analysis({ "package p; using u; public func a(\nd: D,\nw: W) {\nf(1);\ng(); h(); }" }, {}, references).codes());
 		}
 		// 作り直した DLL どうしで循環している場合
-		const std::string left = metadataOf({ packageRecord("l"), externalRecord("1.dll", "r", "R"), structRecord(0, 1, "L", "", { { "r", "r.R" } }) }, 2);
-		const std::string right = metadataOf({ packageRecord("r"), externalRecord("0.dll", "l", "L"), structRecord(0, 1, "R", "", { { "l", "l.L" } }) }, 2);
+		const std::string left = metadataOf({ packageRecord("l"), externalRecord("1.dll", "r", "R"), structRecord(0, 1, "L", "", { { "r", "r.R" } }) });
+		const std::string right = metadataOf({ packageRecord("r"), externalRecord("0.dll", "l", "L"), structRecord(0, 1, "R", "", { { "l", "l.L" } }) });
 		Assert::AreEqual(std::string("3005c@2 3005c@3"), Analysis({ "package p; using l; using r; public func a(\na: L,\nb: R) { }" }, {}, { left, right }).codes());
 	}
 
@@ -1632,11 +1639,11 @@ public:
 		const auto invalid = [&](const std::vector<std::string>& records) {
 			std::vector<std::string> all{ package };
 			all.insert(all.end(), records.begin(), records.end());
-			check(yca::Status::InvalidMetadata, metadataOf(all, 2));
+			check(yca::Status::InvalidMetadata, metadataOf(all));
 		};
 
 		const std::string valid = metadataOf({ package, externalRecord("b.dll", "q", "X"), structure, structRecord(0, 1, "T", "p.S", { { "e", "p.E" }, { "x2", "q.X" } }), enumeration,
-			functionRecord(0, 1, "f", { "p.S" }, "p.E") }, 2);
+			functionRecord(0, 1, "f", { "p.S" }, "p.E") });
 		for (size_t length = 0; length < valid.size(); ++length) {
 			std::string cut = valid.substr(0, length);
 			check(yca::Status::InvalidMetadata, cut);
@@ -1651,7 +1658,6 @@ public:
 			addReference(*analyzer, "a.dll", broken);
 		}
 
-		check(yca::Status::InvalidMetadata, metadataOf({ package, structure }, 1)); // バージョン 1 には無いレコード
 		invalid({ structure, structure });
 		invalid({ structure, enumRecord(0, 1, "S", { { "A", 0 } }) });
 		invalid({ structure, functionRecord(0, 1, "S") });
@@ -1678,7 +1684,7 @@ public:
 		invalid({ hidden, structRecord(0, 1, "S", "", { { "h", "p.H" } }) });
 		invalid({ hidden, functionRecord(0, 1, "f", { "p.H" }) });
 		invalid({ hidden, functionRecord(0, 1, "f", {}, "p.H") });
-		check(yca::Status::Ok, metadataOf({ package, hidden, functionRecord(0, 3, "f", { "p.H" }) }, 2));
+		check(yca::Status::Ok, metadataOf({ package, hidden, functionRecord(0, 3, "f", { "p.H" }) }));
 		check(yca::Status::Ok, valid);
 	}
 
@@ -1707,8 +1713,8 @@ public:
 			check(yca::Status::InvalidMetadata, cut);
 		}
 		check(yca::Status::InvalidMetadata, valid + '\0');
-		check(yca::Status::UnsupportedMetadata, metadataOf({}, 0));
-		check(yca::Status::UnsupportedMetadata, metadataOf({}, 6));
+		// 5 以下は、例外処理に対応していないコンパイラが作ったもの
+		for (const uint16_t version : { 0, 1, 2, 3, 4, 5, 7 }) check(yca::Status::UnsupportedMetadata, metadataOf({}, version));
 		// ヘッダー：magic、totalLength、recordCount、reserved
 		for (const size_t offset : { 0, 7, 12, 15, 16, 19, 20, 23 }) {
 			std::string broken = valid;
@@ -1761,7 +1767,7 @@ public:
 	/// <summary>新しいマイナーバージョンでは、未知のレコードと、レコードの末尾のデータを読み飛ばすこと。</summary>
 	TEST_METHOD(NewerMinorVersion)
 	{
-		const std::string metadata = metadataOf({ metadataRecord(99, "unknown", 1), metadataRecord(1, metadataText("p") + "extra"), functionRecord(1, 1, "f") }, 1, 1);
+		const std::string metadata = metadataOf({ metadataRecord(99, "unknown", 1), metadataRecord(1, metadataText("p") + "extra"), functionRecord(1, 1, "f") }, 6, 1);
 		Assert::AreEqual(std::string(), Analysis({ "package p; public func t() { f(); }" }, {}, { metadata }).errors());
 	}
 };
@@ -2123,7 +2129,7 @@ public:
 
 			const uint8_t visibility = static_cast<uint8_t>(std::vector<int>{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }[i]);
 			const std::string library = metadataOf({ packageRecord("q"), classRecord(0, 1, "C", 16,
-				{ { "x", visibility, "int32", 0, visibility, 8 }, { "a", visibility, "int32", 24, visibility, 0 } }, { { 1, {} } }, { { "m", visibility, 0, {}, "" } }) }, 3);
+				{ { "x", visibility, "int32", 0, visibility, 8 }, { "a", visibility, "int32", 24, visibility, 0 } }, { { 1, {} } }, { { "m", visibility, 0, {}, "" } }) });
 			Assert::AreEqual(expected(3), Analysis({ "package p; using q; public func t(o: C) {\no.x = 1;\no.m();\no.a = 1; }" }, {}, { library }).codes(), name.c_str());
 			// コンストラクタは、x. によるアクセスとして調べる
 			const std::string constructor = "package p; public class C { " + modifier + " C() { }\npublic func t() { const $o: C = new(); }\n} public func t() { const $o: C = new(); }";
@@ -2137,7 +2143,7 @@ public:
 			const uint8_t visibility = static_cast<uint8_t>(i + 1);
 			const std::string library = metadataOf({ packageRecord("q"), classRecord(0, 1, "C", 16,
 				{ { "x", visibility, "int32", 0, visibility, 8 }, { "a", visibility, "int32", 24, visibility, 0 }, { "s", visibility, "int32", 2, visibility, 0 } },
-				{ { visibility, {} } }, { { "m", visibility, 0, {}, "" } }) }, 3);
+				{ { visibility, {} } }, { { "m", visibility, 0, {}, "" } }) });
 			const std::string base = "package q; public class C { " + modifier + " C() { } " + modifier + " prop x: int32 = 0; " + modifier + " method m() { } "
 				+ modifier + " prop a: int32 { get { 1 } set { } } " + modifier + " static prop s: int32 = 0; }";
 			for (const bool isSameUnit : { true, false }) {
@@ -2266,20 +2272,20 @@ public:
 	{
 		const std::vector<ConstructorItem> constructors = { { 1, {} } };
 		const auto baseOf = [&](uint32_t size, std::string_view base = {}) {
-			return metadataOf({ packageRecord("a"), externalRecord("1.dll", "b", "B"), classRecord(0, 1, "A", size, { { "x", 1, "int32", 0, 1, 8 } }, constructors, { { "m", 1, 0, {}, "" } }, base) }, 3);
+			return metadataOf({ packageRecord("a"), externalRecord("1.dll", "b", "B"), classRecord(0, 1, "A", size, { { "x", 1, "int32", 0, 1, 8 } }, constructors, { { "m", 1, 0, {}, "" } }, base) });
 		};
 		const std::string derived = metadataOf({ packageRecord("b"), externalRecord("0.dll", "a", "A"),
-			classRecord(0, 1, "B", 24, { { "y", 1, "int32", 0, 1, 16 } }, constructors, {}, "a.A"), functionRecord(0, 1, "own", {}, "") }, 3);
+			classRecord(0, 1, "B", 24, { { "y", 1, "int32", 0, 1, 16 } }, constructors, {}, "a.A"), functionRecord(0, 1, "own", {}, "") });
 		const std::string source = "package p; using a; using b; public class C: B { public C() { x = y; m(); } }\npublic func f(b: B): A { b.m(); b }";
 		Assert::AreEqual(std::string(), Analysis({ source }, {}, { baseOf(16), derived }).codes());
 		// 継承元のある DLL を参照していない場合は、継承したクラスを使えない
 		const std::string user = "package p; using b; public func g() { own(); }\npublic func f(\nb: B) { }";
-		Assert::AreEqual(std::string("3005c@3"), Analysis({ user }, {}, { metadataOf({ packageRecord("c") }, 3), derived }).codes());
+		Assert::AreEqual(std::string("3005c@3"), Analysis({ user }, {}, { metadataOf({ packageRecord("c") }), derived }).codes());
 		// 継承元の大きさが変わった場合、循環している場合、クラスではなくなった場合
 		Assert::AreEqual(std::string("3005c@3"), Analysis({ user }, {}, { baseOf(24), derived }).codes());
 		Assert::AreEqual(std::string("3005c@3"), Analysis({ user }, {}, { baseOf(32), derived }).codes());
 		Assert::AreEqual(std::string("3005c@3"), Analysis({ user }, {}, { baseOf(16, "b.B"), derived }).codes());
-		Assert::AreEqual(std::string("3005c@3"), Analysis({ user }, {}, { metadataOf({ packageRecord("a"), structRecord(0, 1, "A", "", { { "x", "int8" } }) }, 2), derived }).codes());
+		Assert::AreEqual(std::string("3005c@3"), Analysis({ user }, {}, { metadataOf({ packageRecord("a"), structRecord(0, 1, "A", "", { { "x", "int8" } }) }), derived }).codes());
 	}
 
 	/// <summary>メンバーのトークンの種類。</summary>
@@ -2334,7 +2340,7 @@ public:
 		const std::string library = metadataOf({ packageRecord("q"), externalRecord("other.dll", "o", "X"),
 			classRecord(0, 1, "C", 32, { { "x", 1, "q.C", 1, 1, 8 }, { "s", 1, "int32", 2, 1, 0 }, { "e", 1, "o.X", 0, 1, 16 }, { "last", 8, "q.H", 1, 8, 24 } },
 				{ { 1, {} }, { 1, { "o.X" } } }, { { "make", 1, 1, { "$q.C" }, "$q.C" }, { "use", 1, 0, { "o.X" }, "" } }),
-			classRecord(0, 3, "H", 8, {}, { { 1, {} } }, {}) }, 3);
+			classRecord(0, 3, "H", 8, {}, { { 1, {} } }, {}) });
 		const auto codes = [&](const std::string& body) { return Analysis({ "package p; using q; public func f(c: C) {\n" + body + "\n}" }, {}, { library }).codes(); };
 		Assert::AreEqual(std::string(), codes("const $a: C = new(); c.x.x = C.$make($a); C.s += 1; C.make(new());"));
 		Assert::AreEqual(std::string("3005c@2 3005c@3"), codes("c.e;\nc.use(1);"));
@@ -2343,9 +2349,9 @@ public:
 		Assert::AreEqual(std::string("30009@2"), Analysis({ "package p; using q; public func f(\nh: H) { }" }, {}, { library }).codes());
 
 		// 参照する DLL の「所有者の型」が、クラスではなくなっている場合
-		const std::string other = metadataOf({ packageRecord("o"), structRecord(0, 1, "X", "", { { "x", "int8" } }) }, 2);
+		const std::string other = metadataOf({ packageRecord("o"), structRecord(0, 1, "X", "", { { "x", "int8" } }) });
 		const std::string owner = metadataOf({ packageRecord("q"), externalRecord("0.dll", "o", "X"),
-			classRecord(0, 1, "C", 8, {}, { { 1, {} } }, { { "make", 1, 1, {}, "$o.X" } }) }, 3);
+			classRecord(0, 1, "C", 8, {}, { { 1, {} } }, { { "make", 1, 1, {}, "$o.X" } }) });
 		Assert::AreEqual(std::string("3005c@2"), Analysis({ "package p; using q; public func f() {\nC.make(); }" }, {}, { other, owner }).codes());
 	}
 
@@ -2361,17 +2367,17 @@ public:
 		const std::string structure = structRecord(0, 1, "S", "", { { "x", "int8" } });
 		const std::vector<ConstructorItem> constructors = { { 1, {} } };
 		const auto properties = [&](const std::vector<PropertyItem>& items, uint32_t size = 32) {
-			return metadataOf({ package, structure, classRecord(0, 1, "D", 8, {}, constructors, {}), classRecord(0, 3, "H", 8, {}, constructors, {}), classRecord(0, 1, "C", size, items, constructors, {}) }, 3);
+			return metadataOf({ package, structure, classRecord(0, 1, "D", 8, {}, constructors, {}), classRecord(0, 3, "H", 8, {}, constructors, {}), classRecord(0, 1, "C", size, items, constructors, {}) });
 		};
 		const auto methods = [&](const std::vector<ConstructorItem>& items, const std::vector<MethodItem>& methodItems) {
-			return metadataOf({ package, classRecord(0, 3, "H", 8, {}, constructors, {}), classRecord(0, 1, "C", 16, { { "x", 1, "int8", 0, 1, 8 } }, items, methodItems) }, 3);
+			return metadataOf({ package, classRecord(0, 3, "H", 8, {}, constructors, {}), classRecord(0, 1, "C", 16, { { "x", 1, "int8", 0, 1, 8 } }, items, methodItems) });
 		};
 
 		const std::string valid = metadataOf({ package, externalRecord("b.dll", "q", "X"), structure,
 			classRecord(0, 1, "C", 48, { { "a", 1, "int8", 0, 1, 8 }, { "b", 9, "p.C", 1, 9, 16 }, { "s", 2, "p.S", 2, 2, 0 }, { "r", 1, "int32", 4, 1, 24 }, { "acc", 1, "p.C", 24, 8, 0 }, { "x", 1, "q.X", 0, 1, 28 }, { "e", 1, "p.S", 0, 1, 29 }, { "l", 1, "double", 0, 1, 40 } },
 				{ { 1, { "int8", "$p.C" } }, { 8, {} } }, { { "m", 1, 0, { "$p.C", "p.C" }, "$p.C" }, { "f", 3, 1, {}, "p.C" } }),
 			classRecord(0, 1, "E", 56, { { "z", 1, "int8", 0, 1, 48 } }, constructors, {}, "p.C"),
-			functionRecord(0, 1, "f", { "p.C" }, "p.C") }, 3);
+			functionRecord(0, 1, "f", { "p.C" }, "p.C") });
 		check(yca::Status::Ok, valid);
 		for (size_t length = 0; length < valid.size(); ++length) {
 			std::string cut = valid.substr(0, length);
@@ -2389,7 +2395,6 @@ public:
 			}
 		}
 
-		check(yca::Status::InvalidMetadata, metadataOf({ package, classRecord(0, 1, "C", 8, {}, constructors, {}) }, 2)); // バージョン 2 には無いレコード
 		check(yca::Status::Ok, properties({}, 8));
 		for (const uint32_t size : { 0u, 4u, 9u, 0x80000000u }) check(yca::Status::InvalidMetadata, properties({}, size));
 		// 位置
@@ -2423,12 +2428,12 @@ public:
 		check(yca::Status::InvalidMetadata, methods(constructors, { { "m", 1, 0, { "$int32" }, "" } }));
 		check(yca::Status::InvalidMetadata, methods(constructors, { { "m", 1, 0, {}, "$int32" } }));
 		// 構造体のフィールドと、名前の重複
-		check(yca::Status::InvalidMetadata, metadataOf({ package, classRecord(0, 1, "C", 8, {}, constructors, {}), structRecord(0, 1, "S", "", { { "c", "p.C" } }) }, 3));
-		check(yca::Status::InvalidMetadata, metadataOf({ package, structure, classRecord(0, 1, "S", 8, {}, constructors, {}) }, 3));
+		check(yca::Status::InvalidMetadata, metadataOf({ package, classRecord(0, 1, "C", 8, {}, constructors, {}), structRecord(0, 1, "S", "", { { "c", "p.C" } }) }));
+		check(yca::Status::InvalidMetadata, metadataOf({ package, structure, classRecord(0, 1, "S", 8, {}, constructors, {}) }));
 		// 継承
 		const auto derived = [&](std::string_view name, uint32_t size, const std::vector<PropertyItem>& items = {}, uint8_t visibility = 1) {
 			return metadataOf({ package, structure, externalRecord("b.dll", "q", "X"), classRecord(0, visibility, "C", size, items, constructors, { { "m", 1, 0, {}, "" } }, name),
-				classRecord(0, 1, "B", 24, { { "x", 1, "int8", 0, 1, 16 }, { "y", 8, "int8", 0, 1, 17 } }, constructors, { { "n", 9, 0, {}, "" } }), classRecord(0, 3, "H", 8, {}, constructors, {}) }, 3);
+				classRecord(0, 1, "B", 24, { { "x", 1, "int8", 0, 1, 16 }, { "y", 8, "int8", 0, 1, 17 } }, constructors, { { "n", 9, 0, {}, "" } }), classRecord(0, 3, "H", 8, {}, constructors, {}) });
 		};
 		check(yca::Status::Ok, derived("p.B", 24));
 		check(yca::Status::Ok, derived("p.B", 32, { { "z", 1, "int8", 0, 1, 24 }, { "s", 1, "int8", 2, 1, 0 } }));
@@ -2440,7 +2445,7 @@ public:
 		check(yca::Status::InvalidMetadata, derived("p.B", 32, { { "z", 1, "int8", 0, 1, 18 } }));
 		check(yca::Status::InvalidMetadata, derived("p.B", 32, { { "x", 1, "int8", 0, 1, 24 } }));
 		for (const char* name : { "p.S", "p.C", "p.Z", "int32" }) check(yca::Status::InvalidMetadata, derived(name, 32));
-		check(yca::Status::InvalidMetadata, metadataOf({ package, classRecord(0, 1, "C", 8, {}, constructors, {}, "p.D"), classRecord(0, 1, "D", 8, {}, constructors, {}, "p.C") }, 3));
+		check(yca::Status::InvalidMetadata, metadataOf({ package, classRecord(0, 1, "C", 8, {}, constructors, {}, "p.D"), classRecord(0, 1, "D", 8, {}, constructors, {}, "p.C") }));
 	}
 
 	/// <summary>インタフェースの宣言の構文。</summary>
@@ -2633,10 +2638,10 @@ public:
 		const PropertyItem required = { "x", 1, "int32", 24, 1, 0 };
 		const PropertyItem stored = { "x", 1, "int32", 0, 1, 24 };
 		const std::string standard = metadataOf({ packageRecord("a"), interfaceRecord(0, 1, "J", {}, {}, { { "j", 1, 0, { "int32" }, "" } }),
-			interfaceRecord(0, 1, "I", { "a.J" }, { required }, { { "f", 1, 0, {}, "" }, { "secret", 3, 0, {}, "" } }) }, 3);
+			interfaceRecord(0, 1, "I", { "a.J" }, { required }, { { "f", 1, 0, {}, "" }, { "secret", 3, 0, {}, "" } }) });
 		const auto implementation = [&](const std::vector<PropertyItem>& properties, const std::vector<MethodItem>& methods, const std::vector<std::pair<std::string, uint32_t>>& interfaces = { { "a.I", 8 }, { "a.J", 16 } }) {
 			return metadataOf({ packageRecord("b"), externalRecord("0.dll", "a", "I"), externalRecord("0.dll", "a", "J"),
-				classRecord(0, 1, "B", 32, properties, constructors, methods, "", interfaces), functionRecord(0, 1, "own", {}, "") }, 3);
+				classRecord(0, 1, "B", 32, properties, constructors, methods, "", interfaces), functionRecord(0, 1, "own", {}, "") });
 		};
 		const std::vector<MethodItem> methods = { { "j", 1, 0, { "int32" }, "" }, { "f", 1, 0, {}, "" }, { "secret", 3, 0, {}, "" } };
 		const std::string library = implementation({ stored }, methods);
@@ -2652,7 +2657,7 @@ public:
 			Assert::AreEqual(std::string("3005c@3"), Analysis({ user }, {}, { first, second }).codes());
 		};
 		Assert::AreEqual(std::string(), Analysis({ user }, {}, { standard, library }).codes());
-		isRejected(metadataOf({ packageRecord("c") }, 3), library); // インタフェースのある DLL を参照していない
+		isRejected(metadataOf({ packageRecord("c") }), library); // インタフェースのある DLL を参照していない
 		// 実装が無いか、合わなくなった場合
 		isRejected(standard, implementation({}, methods));
 		isRejected(standard, implementation({ { "x", 1, "int64", 0, 1, 24 } }, methods));
@@ -2667,15 +2672,15 @@ public:
 		// 置き換える実装が無い override
 		isRejected(standard, implementation({ stored }, { methods[0], methods[1], methods[2], { "z", 1, 2, {}, "" } }));
 		// インタフェースではなくなった場合と、循環している場合
-		isRejected(metadataOf({ packageRecord("a"), classRecord(0, 1, "I", 8, {}, constructors, {}), interfaceRecord(0, 1, "J", {}, {}, { { "j", 1, 0, { "int32" }, "" } }) }, 3), library);
-		isRejected(metadataOf({ packageRecord("a"), externalRecord("1.dll", "b", "B"), interfaceRecord(0, 1, "J", { "b.B" }, {}, {}), interfaceRecord(0, 1, "I", { "a.J" }, { required }, {}) }, 3), library);
+		isRejected(metadataOf({ packageRecord("a"), classRecord(0, 1, "I", 8, {}, constructors, {}), interfaceRecord(0, 1, "J", {}, {}, { { "j", 1, 0, { "int32" }, "" } }) }), library);
+		isRejected(metadataOf({ packageRecord("a"), externalRecord("1.dll", "b", "B"), interfaceRecord(0, 1, "J", { "b.B" }, {}, {}), interfaceRecord(0, 1, "I", { "a.J" }, { required }, {}) }), library);
 		const auto cyclic = [](std::string_view package, std::string_view name, std::string_view otherLibrary, std::string_view otherPackage, std::string_view other) {
-			return metadataOf({ packageRecord(package), externalRecord(otherLibrary, otherPackage, other), interfaceRecord(0, 1, name, { std::string(otherPackage) + "." + std::string(other) }, {}, {}) }, 3);
+			return metadataOf({ packageRecord(package), externalRecord(otherLibrary, otherPackage, other), interfaceRecord(0, 1, name, { std::string(otherPackage) + "." + std::string(other) }, {}, {}) });
 		};
 		Assert::AreEqual(std::string("3005c@2"), Analysis({ "package p; using a; public func f(\ni: X) { }" }, {}, { cyclic("a", "X", "1.dll", "b", "Y"), cyclic("b", "Y", "0.dll", "a", "X") }).codes());
 		// メンバーの型のある DLL を参照していないインタフェース
 		Assert::AreEqual(std::string("3005c@2"), Analysis({ "package p; using a; public func f(\ni: X) { }" }, {},
-			{ metadataOf({ packageRecord("a"), externalRecord("z.dll", "z", "Z"), interfaceRecord(0, 1, "X", {}, {}, { { "m", 1, 0, { "z.Z" }, "" } }) }, 3) }).codes());
+			{ metadataOf({ packageRecord("a"), externalRecord("z.dll", "z", "Z"), interfaceRecord(0, 1, "X", {}, {}, { { "m", 1, 0, { "z.Z" }, "" } }) }) }).codes());
 	}
 
 	/// <summary>インタフェースの壊れたメタデータを拒否すること。</summary>
@@ -2689,7 +2694,7 @@ public:
 		const std::vector<ConstructorItem> constructors = { { 1, {} } };
 		const auto library = [&](const std::string& declaration) {
 			return metadataOf({ packageRecord("p"), externalRecord("b.dll", "q", "X"), interfaceRecord(0, 1, "J", {}, {}, {}), interfaceRecord(0, 3, "H", {}, {}, {}),
-				classRecord(0, 1, "A", 8, {}, constructors, {}), structRecord(0, 1, "S", "", { { "x", "int8" } }), declaration }, 3);
+				classRecord(0, 1, "A", 8, {}, constructors, {}), structRecord(0, 1, "S", "", { { "x", "int8" } }), declaration });
 		};
 		const auto interfaceOf = [&](const std::vector<std::string>& bases, const std::vector<PropertyItem>& properties = {}, const std::vector<MethodItem>& methods = {}, uint8_t visibility = 1) {
 			return library(interfaceRecord(0, visibility, "I", bases, properties, methods));
@@ -2701,7 +2706,7 @@ public:
 		const std::string valid = metadataOf({ packageRecord("p"), externalRecord("b.dll", "q", "X"),
 			interfaceRecord(0, 1, "I", { "p.J", "q.X" }, { { "x", 1, "p.J", 24, 3, 0 }, { "y", 4, "int8", 8, 4, 0 } }, { { "m", 2, 0, { "$p.I", "int32" }, "p.I" } }),
 			interfaceRecord(0, 1, "J", {}, {}, {}),
-			classRecord(0, 1, "C", 40, { { "x", 1, "p.J", 1, 1, 24 }, { "y", 4, "int8", 40, 4, 0 }, { "z", 1, "int8", 32, 1, 32 } }, constructors, { { "m", 1, 2, {}, "" }, { "n", 1, 1, {}, "$p.I" } }, "", { { "p.J", 8 }, { "q.X", 16 } }) }, 3);
+			classRecord(0, 1, "C", 40, { { "x", 1, "p.J", 1, 1, 24 }, { "y", 4, "int8", 40, 4, 0 }, { "z", 1, "int8", 32, 1, 32 } }, constructors, { { "m", 1, 2, {}, "" }, { "n", 1, 1, {}, "$p.I" } }, "", { { "p.J", 8 }, { "q.X", 16 } }) });
 		check(yca::Status::Ok, valid);
 		for (size_t length = 24; length < valid.size(); ++length) {
 			std::string cut = valid.substr(0, length);
@@ -2717,7 +2722,6 @@ public:
 			}
 		}
 
-		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), interfaceRecord(0, 1, "I", {}, {}, {}) }, 2)); // バージョン 2 には無いレコード
 		// 継承元
 		check(yca::Status::Ok, interfaceOf({ "p.J", "q.X" }));
 		check(yca::Status::Ok, interfaceOf({ "p.H" }, {}, {}, 3));
@@ -3033,29 +3037,29 @@ public:
 	/// <summary>参照する DLL の配列。</summary>
 	TEST_METHOD(References)
 	{
-		const std::string base = metadataOf({ packageRecord("a"), structRecord(0, 1, "S", "", { { "x", "int32" } }), classRecord(0, 1, "K", 8, {}, { { 1, {} } }, {}) }, 3);
+		const std::string base = metadataOf({ packageRecord("a"), structRecord(0, 1, "S", "", { { "x", "int32" } }), classRecord(0, 1, "K", 8, {}, { { 1, {} } }, {}) });
 		const auto libraryOf = [](std::string_view type) {
 			return metadataOf({ packageRecord("b"), externalRecord("0.dll", "a", "S"),
 				classRecord(0, 1, "B", 24, { { "items", 1, "array<int32>", 1, 1, 8 }, { "s", 1, "array<const a.S>", 1, 1, 16 } }, { { 1, { "$array<int32>" } } },
 					{ { "make", 1, 0, {}, "$" + std::string(type) } }),
 				interfaceRecord(0, 1, "I", {}, {}, { { "m", 1, 0, { "array<int8>" }, "" } }),
-				functionRecord(0, 1, "use", { std::string(type) }, "array<const int8>") }, 4);
+				functionRecord(0, 1, "use", { std::string(type) }, "array<const int8>") });
 		};
 		const std::string source = "package p; using a; using b; public func f(v: S[]) { const $b: B = new([1, 2]); b.items[0] = b.s[0].x; const $m: S[] = b.$make(); use(m); use(v);\n"
 			"use(v)[0] = 1i8;\nb.s[0].x = 1;\nuse(b.s);\nconst $n: int8[] = b.$make(); }\npublic class C: I { public method m(a: int8[]) { } }\npublic class D: I { public method m(a: int16[]) { } }";
 		Assert::AreEqual(std::string("30067@2 30067@3 3000d@4 3000c@5 30044@7"), Analysis({ source }, {}, { base, libraryOf("array<a.S>") }).codes());
 		// クラスの配列
-		const std::string objects = metadataOf({ packageRecord("b"), externalRecord("0.dll", "a", "K"), functionRecord(0, 1, "make", {}, "array<$a.K>"), functionRecord(0, 1, "read", { "array<const $a.K>" }) }, 4);
+		const std::string objects = metadataOf({ packageRecord("b"), externalRecord("0.dll", "a", "K"), functionRecord(0, 1, "make", {}, "array<$a.K>"), functionRecord(0, 1, "read", { "array<const $a.K>" }) });
 		const std::string objectUser = "package p; using a; using b; public func f(k: array<$K>) { read(k); read(make()); make()[0] = new();\nconst x: array<const K> = k; }";
 		Assert::AreEqual(std::string("30052@2"), Analysis({ objectUser }, {}, { base, objects }).codes());
-		Assert::AreEqual(std::string("3005c@2"), Analysis({ "package p; using b; public func f() {\nmake(); }" }, {}, { metadataOf({ packageRecord("a"), structRecord(0, 1, "K", "", { { "x", "int32" } }) }, 2), objects }).codes());
+		Assert::AreEqual(std::string("3005c@2"), Analysis({ "package p; using b; public func f() {\nmake(); }" }, {}, { metadataOf({ packageRecord("a"), structRecord(0, 1, "K", "", { { "x", "int32" } }) }), objects }).codes());
 		// 要素の型のある DLL を参照していない場合
 		const std::string user = "package p; using b; public func g() { other(); }\npublic func f() {\nuse(cast<handle>(0)); }";
-		const std::string functions = metadataOf({ packageRecord("b"), externalRecord("z.dll", "a", "S"), functionRecord(0, 1, "use", { "array<a.S>" }), functionRecord(0, 1, "other") }, 4);
+		const std::string functions = metadataOf({ packageRecord("b"), externalRecord("z.dll", "a", "S"), functionRecord(0, 1, "use", { "array<a.S>" }), functionRecord(0, 1, "other") });
 		Assert::AreEqual(std::string("3005c@3"), Analysis({ user }, {}, { functions }).codes());
 		// 要素の型が、クラスに変わった場合
-		Assert::AreEqual(std::string("3005c@3"), Analysis({ user }, {}, { metadataOf({ packageRecord("a"), classRecord(0, 1, "S", 8, {}, { { 1, {} } }, {}) }, 3),
-			metadataOf({ packageRecord("b"), externalRecord("0.dll", "a", "S"), functionRecord(0, 1, "use", { "array<a.S>" }), functionRecord(0, 1, "other") }, 4) }).codes());
+		Assert::AreEqual(std::string("3005c@3"), Analysis({ user }, {}, { metadataOf({ packageRecord("a"), classRecord(0, 1, "S", 8, {}, { { 1, {} } }, {}) }),
+			metadataOf({ packageRecord("b"), externalRecord("0.dll", "a", "S"), functionRecord(0, 1, "use", { "array<a.S>" }), functionRecord(0, 1, "other") }) }).codes());
 	}
 
 	/// <summary>壊れた配列の型を拒否すること。</summary>
@@ -3066,25 +3070,23 @@ public:
 		assertStatus(yca::Status::Ok, ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
 		const std::unique_ptr<yca::IAnalyzer, Releaser> analyzer(created);
 		const auto check = [&](yca::Status expected, const std::string& metadata) { assertStatus(expected, addReference(*analyzer, "a.dll", metadata)); };
-		const auto library = [](std::string_view type, uint16_t version = 4, uint8_t visibility = 1) {
+		const auto library = [](std::string_view type, uint8_t visibility = 1) {
 			return metadataOf({ packageRecord("p"), externalRecord("b.dll", "q", "X"), structRecord(0, 1, "S", "", { { "x", "int8" } }), structRecord(0, 3, "H", "", { { "x", "int8" } }),
-				classRecord(0, 1, "C", 8, {}, { { 1, {} } }, {}), functionRecord(0, visibility, "f", { std::string(type) }) }, version);
+				classRecord(0, 1, "C", 8, {}, { { 1, {} } }, {}), functionRecord(0, visibility, "f", { std::string(type) }) });
 		};
 		for (const char* type : { "array<int32>", "array<const int32>", "array<p.S>", "array<const p.S>", "array<q.X>" }) check(yca::Status::Ok, library(type));
-		check(yca::Status::Ok, library("array<p.H>", 4, 3));
-		for (const uint16_t version : { uint16_t{ 2 }, uint16_t{ 3 } }) check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), functionRecord(0, 1, "f", { "array<int32>" }) }, version));
+		check(yca::Status::Ok, library("array<p.H>", 3));
 		for (const char* type : { "array", "array<", "array<>", "array<int32", "array<int32>>", "array< int32>", "array<int32 >", "array<const  int32>", "array<const >", "array<const>", "array<constint32>",
 			"array<array<int32>>", "array<int>", "array<p.Z>", "array<p.H>", "array<p.C>", "Array<int32>", "int32[]", "$array<int32>", "const array<int32>", "array<None>" }) {
 			Assert::AreEqual(static_cast<int>(yca::Status::InvalidMetadata), static_cast<int>(addReference(*analyzer, "a.dll", library(type))), std::wstring(type, type + strlen(type)).c_str());
 		}
 		for (const char* type : { "array<$p.C>", "array<const $p.C>", "array<$q.X>" }) check(yca::Status::Ok, library(type));
 		for (const char* type : { "array<$>", "array<$$p.C>", "array<$const p.C>", "array<const p.C>", "array<$ p.C>", "array<$p.S>", "array<$int8>", "array<$p.Z>", "array<$array<int8>>" }) check(yca::Status::InvalidMetadata, library(type));
-		check(yca::Status::InvalidMetadata, library("array<$p.C>", 3));
 		// 構造体のフィールドと、継承元
-		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), structRecord(0, 1, "S", "", { { "x", "array<int8>" } }) }, 4));
-		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), classRecord(0, 1, "C", 8, {}, { { 1, {} } }, {}, "array<int8>") }, 4));
-		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), classRecord(0, 1, "C", 16, {}, { { 1, {} } }, {}, "", { { "array<int8>", 8 } }) }, 4));
-		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), interfaceRecord(0, 1, "I", { "array<int8>" }, {}, {}) }, 4));
+		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), structRecord(0, 1, "S", "", { { "x", "array<int8>" } }) }));
+		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), classRecord(0, 1, "C", 8, {}, { { 1, {} } }, {}, "array<int8>") }));
+		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), classRecord(0, 1, "C", 16, {}, { { 1, {} } }, {}, "", { { "array<int8>", 8 } }) }));
+		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), interfaceRecord(0, 1, "I", { "array<int8>" }, {}, {}) }));
 
 		const std::string valid = library("array<const $p.C>");
 		for (size_t length = 24; length < valid.size(); ++length) {
@@ -3342,17 +3344,17 @@ public:
 	/// <summary>参照する DLL の、null を許す型。</summary>
 	TEST_METHOD(References)
 	{
-		const std::string base = metadataOf({ packageRecord("a"), classRecord(0, 1, "K", 16, { { "x", 1, "int32", 0, 1, 8 } }, { { 1, {} } }, {}) }, 3);
+		const std::string base = metadataOf({ packageRecord("a"), classRecord(0, 1, "K", 16, { { "x", 1, "int32", 0, 1, 8 } }, { { 1, {} } }, {}) });
 		const std::string library = metadataOf({ packageRecord("b"), externalRecord("0.dll", "a", "K"),
 			interfaceRecord(0, 1, "I", {}, {}, { { "m", 1, 0, { "a.K?" }, "" } }),
 			classRecord(0, 1, "B", 24, { { "next", 1, "b.B?", 1, 1, 8 }, { "k", 1, "a.K?", 1, 1, 16 } }, { { 1, { "a.K?" } } }, {}),
-			functionRecord(0, 1, "find", { "array<$a.K?>", "array<int32>?" }, "a.K?") }, 5);
+			functionRecord(0, 1, "find", { "array<$a.K?>", "array<int32>?" }, "a.K?") });
 		const auto codes = [&](std::string_view source, const std::string& first) { return Analysis({ "package p; using a; using b;\n" + std::string(source) }, {}, { first, library }).codes(); };
 		Assert::AreEqual(std::string(), codes("public func f() { const $b: B = new(null); const $l: array<$K?> = [null]; const k = find(l, null); if (k is not null) k.x; const n: B? = b.next; if (n is null) { return; } n.next; b.k = new(); b.next = null; }\n"
 			"public class C: I { public method m(k: K?) { } }", base));
 		Assert::AreEqual(std::string("3006e@2 3006e@3 3000d@4 30044@5"), codes("public func f(b: B, l: array<$K?>, m: array<$K>) { find(l, null).x;\nb.k.x;\nfind(m, null); }\npublic class C: I { public method m(k: K) { } }", base));
 		// クラスではない型に変わった場合
-		Assert::AreEqual(std::string("3005c@2"), codes("public func f(b: B) { b.k; }", metadataOf({ packageRecord("a"), structRecord(0, 1, "K", "", { { "x", "int32" } }) }, 2)));
+		Assert::AreEqual(std::string("3005c@2"), codes("public func f(b: B) { b.k; }", metadataOf({ packageRecord("a"), structRecord(0, 1, "K", "", { { "x", "int32" } }) })));
 	}
 
 	/// <summary>壊れたメタデータを拒否すること。</summary>
@@ -3365,22 +3367,20 @@ public:
 		const auto check = [&](yca::Status expected, const std::string& metadata, std::string_view name = "") {
 			Assert::AreEqual(static_cast<int>(expected), static_cast<int>(addReference(*analyzer, "a.dll", metadata)), std::wstring(name.begin(), name.end()).c_str());
 		};
-		const auto library = [](std::string_view type, uint16_t version = 5) {
+		const auto library = [](std::string_view type) {
 			return metadataOf({ packageRecord("p"), externalRecord("b.dll", "q", "X"), structRecord(0, 1, "S", "", { { "x", "int8" } }),
-				classRecord(0, 1, "C", 8, {}, { { 1, {} } }, {}), functionRecord(0, 1, "f", { std::string(type) }) }, version);
+				classRecord(0, 1, "C", 8, {}, { { 1, {} } }, {}), functionRecord(0, 1, "f", { std::string(type) }) });
 		};
 		for (const char* type : { "p.C?", "q.X?", "array<int32>?", "array<$p.C?>", "array<const $q.X?>?", "p.C", "int32" }) check(yca::Status::Ok, library(type), type);
 		for (const char* type : { "?", "int32?", "string16?", "p.S?", "p.C??", "p.C ?", "p.?C", "array<int32?>", "array<p.C?>", "array<$p.C>??", "array<int32>?>", "array?<int32>", "array<$p.C?", "$p.C?", "p.Z?", "array<array<int8>?>", "array<$array<int8>?>" }) {
 			check(yca::Status::InvalidMetadata, library(type), type);
 		}
-		for (const uint16_t version : { uint16_t{ 3 }, uint16_t{ 4 } }) check(yca::Status::InvalidMetadata, library("p.C?", version));
-		check(yca::Status::UnsupportedMetadata, library("p.C?", 6));
 		// 構造体のフィールドと、継承元
-		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), externalRecord("b.dll", "q", "X"), classRecord(0, 1, "C", 8, {}, { { 1, {} } }, {}, "q.X?") }, 5));
-		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), externalRecord("b.dll", "q", "X"), interfaceRecord(0, 1, "I", { "q.X?" }, {}, {}) }, 5));
+		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), externalRecord("b.dll", "q", "X"), classRecord(0, 1, "C", 8, {}, { { 1, {} } }, {}, "q.X?") }));
+		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), externalRecord("b.dll", "q", "X"), interfaceRecord(0, 1, "I", { "q.X?" }, {}, {}) }));
 		// 「?」の有無だけが違うコンストラクタ
 		const auto constructors = [](std::string_view first, std::string_view second) {
-			return metadataOf({ packageRecord("p"), classRecord(0, 1, "C", 8, {}, { { 1, { std::string(first) } }, { 1, { std::string(second) } } }, {}) }, 5);
+			return metadataOf({ packageRecord("p"), classRecord(0, 1, "C", 8, {}, { { 1, { std::string(first) } }, { 1, { std::string(second) } } }, {}) });
 		};
 		check(yca::Status::InvalidMetadata, constructors("p.C", "p.C?"));
 		check(yca::Status::Ok, constructors("array<$p.C>", "array<$p.C?>"));
@@ -3414,6 +3414,570 @@ private:
 			"public func own($c: C?) { } public func borrow(c: C?) { } public func strict(c: C) { } public func back(c: C?): C? { c } public func eat($c: C): bool { true }\n"
 			"public func f(b: bool, c: C, n: C?, m: C?, $q: C, $k2: C?, j: I, a: int32[]?, l: array<$C?>, o: O, s: string) {\n\n"
 			+ std::string(body) + "\n}");
+	}
+};
+
+/// <summary>例外処理のテスト。</summary>
+TEST_CLASS(ExceptionTests)
+{
+public:
+	/// <summary>仕様書（exception.md）の例のうち、エラーのないもの。</summary>
+	TEST_METHOD(Examples)
+	{
+		assertCodes("", "package example.app;\nusing system;\npublic class ParseException: Exception {\n	public readonly prop position: int32;\n"
+			"	public ParseException(message: string16, pos: int32): base(message) {\n		position = pos;\n	}\n}\n"
+			"public func parse(text: string16): int32 {\n	if (text is null) {\n		throw<ParseException> new(\"文字列がありません\"u16, 0);\n	}\n	100\n}\n"
+			"public func parseOrDefault(text: string16): int32 {\n	try {\n		parse(text)\n	} catch (e: ParseException) {\n		return -1;\n	}\n}\n"
+			"public func check(a: int32): int32 {\n	if (a < 0) {\n		throw<ArgumentException> new(\"負の値です\"u16);\n	} else {\n		a\n	}\n}\n"
+			"public func valueSample(text: string16): int32 {\n	const n: int32 = try {\n		parse(text)\n	} catch (e: ParseException) {\n		return -1;\n	} finally {\n		parse(text);\n	};\n	n * 2\n}\n"
+			"public func replaceSample() {\n	try { try { throw<ParseException> new(\"A\"u16, 0); } finally { throw<ArgumentException> new(\"B\"u16); } } catch (e: ArgumentException) { }\n}");
+	}
+
+	/// <summary>組み込みの例外クラス。</summary>
+	TEST_METHOD(Builtins)
+	{
+		for (const char* name : { "Exception", "ArgumentException", "IndexOutOfRangeException", "DivideByZeroException", "OverflowException", "OutOfMemoryException" }) {
+			const std::string text = name;
+			assertCodes("", "package p; using system; public func f() { const $a: " + text + " = new(); const $b: " + text + " = new(\"x\"u16); const m: string16 = b.message; const c: Exception = a; throw $b; }");
+			// using が無くても、完全修飾名で使える
+			assertCodes("", "package p; public func f() { try { throw<system." + text + "> new(); } catch (e: system." + text + ") { throw; } }");
+			assertCodes("30006@2 30006@3", "package p; public func f() {\nthrow<" + text + "> new();\nthrow<systems." + text + "> new(); }");
+			assertCodes("30005@2", "package system;\npublic class " + text + " { }");
+			assertCodes("", "package p; public class " + text + " { }");
+		}
+		// message は string16 で、書き換えられない
+		assertCodes("30035@2 3000c@3 3004a@4", "package p; using system; public func f(e: Exception) {\ne.message = null;\nconst s: string8 = e.message;\nthrow<Exception> new(\"a\"u8); }");
+		yca::Options options;
+		options.stringType = yca::StringType::String8;
+		Assert::AreEqual(std::string("3000c@2"), Analysis({ "package p; using system; public func f(e: Exception) { const s: string16 = e.message;\nconst t: string = e.message; }" }, options).codes());
+		// 別のパッケージの同じ名前とは、using したときに区別できない
+		assertCodes("30008@2", "package p; using system; public class Exception { } public func f(\ne: Exception) { }");
+		assertCodes("", "package system; public class Other: Exception { } public func f() { throw<Other> new(); }");
+	}
+
+	/// <summary>組み込みクラスの構文木は、ソースに含めずに返すこと。</summary>
+	TEST_METHOD(BuiltinRoot)
+	{
+		const Analysis analysis({ "package p; using system; public func f() { throw<ArgumentException> new(); }" });
+		Assert::AreEqual(std::string(), analysis.errors());
+		const yca::INode* root = nullptr;
+		assertStatus(yca::Status::InvalidArgument, analysis.result().getBuiltinRoot(nullptr));
+		assertStatus(yca::Status::Ok, analysis.result().getBuiltinRoot(&root));
+		Assert::IsTrue(root->getKind() == yca::NodeKind::CompilationUnit);
+		Assert::AreEqual(7u, root->getChildCount());
+		Assert::AreEqual(std::string("Exception"), textOf(root->getChild(1)));
+		assertStatus(yca::Status::InvalidArgument, analysis.result().getRoot(1, &root));
+		assertStatus(yca::Status::InvalidState, Analysis({ "package p" }).result().getBuiltinRoot(&root));
+		Assert::IsNull(root);
+		// ソースが無い場合も、使える
+		assertStatus(yca::Status::Ok, Analysis({}).result().getBuiltinRoot(&root));
+		yca::Options options;
+		options.requireEntrypoint = 1;
+		Assert::AreEqual(std::string(), Analysis({}, options).errors());
+	}
+
+	/// <summary>再解析しても、組み込みクラスが前のソースの宣言を指さないこと。</summary>
+	TEST_METHOD(Reanalysis)
+	{
+		yca::Options options;
+		yca::IEditableAnalyzer* created = nullptr;
+		assertStatus(yca::Status::Ok, ycaCreateEditableAnalyzer(YCA_API_VERSION, &options, &created));
+		const std::unique_ptr<yca::IAnalyzer, Releaser> owner(created);
+		const std::string source = "package p; using system; public class E: Exception { } public func f() { try { throw<E> new(); } catch (e: Exception) { } }";
+		assertStatus(yca::Status::Ok, created->addSource("a.y", 3, source.data(), static_cast<uint32_t>(source.size())));
+		for (int i = 0; i < 3; ++i) {
+			const yca::IResult* result = nullptr;
+			assertStatus(yca::Status::Ok, created->reanalyze(&result));
+			Assert::IsTrue(result->getCompletedStage() == yca::AnalysisStage::Semantic);
+			const yca::Diagnostic* items = nullptr;
+			uint32_t count = 0;
+			assertStatus(yca::Status::Ok, result->getDiagnostics(&items, &count));
+			Assert::AreEqual(0u, count);
+		}
+	}
+
+	/// <summary>構文の誤りと、その後ろの解析の継続。</summary>
+	TEST_METHOD(SyntaxErrors)
+	{
+		assertBody("", "throw; throw a; throw $a; throw $f(); throw<E> new(1, 2); throw<a.b.E> new(); throw new();");
+		assertBody("", "try { } catch { } try { } finally { } try { } catch (e: E) { } catch ($e: a.b.E) { } catch { } finally { } a = try { b } catch { return; } + 1;");
+		assertBody("0:2001c(2,1) 0:20005(3,5)", "try { a; }\na = ;");
+		assertBody("0:2001d(2,10)", "throw<E> $e;");
+		assertBody("0:2001d(2,10) 0:20005(3,5)", "throw<E> ;\na = ;");
+		assertBody("0:20001(2,8)", "throw<E?> new();");
+		assertBody("0:20001(2,8)", "throw<E<int32>> new();");
+		assertBody("0:20004(2,7)", "throw<> new();");
+		assertBody("0:20001(2,16) 0:20005(3,5)", "throw<E> new(1)\na = ;");
+		assertBody("0:20001(2,4) 0:20005(2,8)", "try a; catch { }");
+		assertBody("0:20001(2,14)", "try { } catch a;");
+		assertBody("0:20001(2,17) 0:20005(2,25)", "try { } catch (e) { a = ; }");
+		assertBody("0:20003(2,16)", "try { } catch () { }");
+		assertBody("0:20001(2,20)", "try { } catch (e: E?) { }");
+		assertBody("0:20001(2,20)", "try { } catch (e: E, F) { }");
+		assertBody("0:20001(2,20)", "try { } catch (e: E[]) { }");
+		assertBody("0:20001(2,16)", "try { } finally a;");
+		// finally は 1 つだけで、最後に書く
+		assertBody("0:20005(2,21)", "try { } finally { } finally { }");
+		assertBody("0:20005(2,21)", "try { } finally { } catch { }");
+		assertBody("0:20005(2,1) 0:20005(3,5)", "catch { }\na = ;");
+	}
+
+	/// <summary>構文木の形。</summary>
+	TEST_METHOD(Nodes)
+	{
+		assertExpression("Throw[(none), (none)], Throw[Move[Name a], (none)], Throw[New[Integer 1], Type a.E[(none)]]", "throw; throw $a; throw<a.E> new(1);");
+		assertExpression("Try[Block[Name a], Catch const e[Type E[(none)], Block], Catch const $ e[Type s.E[(none)], Block], Catch[(none), Block], Finally[Block]]",
+			"try { a } catch (e: E) { } catch ($e: s.E) { } catch { } finally { }");
+
+		const Analysis analysis({ "package p; using system; public func f(): int32 { const a: int64 = try { 1 } catch ($e: OverflowException) { throw; } catch { throw; }; 0 }" });
+		Assert::AreEqual(std::string(), analysis.errors());
+		const yca::INode* root = nullptr;
+		assertStatus(yca::Status::Ok, analysis.result().getRoot(0, &root));
+		const yca::INode* const value = root->getChild(2)->getChild(2)->getChild(0)->getChild(1);
+		Assert::IsTrue(value->getKind() == yca::NodeKind::Try && value->getType() == yca::ValueType::Int32 && value->getConvertedType() == yca::ValueType::Int64);
+		const yca::INode* const clause = value->getChild(1);
+		Assert::IsTrue(clause->getKind() == yca::NodeKind::Catch && clause->getType() == yca::ValueType::Class && textOf(clause->getTypeDeclaration()) == "OverflowException");
+		Assert::IsTrue(clause->getChild(1)->getChild(0)->getDeclaration() == clause);
+		const yca::INode* const rest = value->getChild(2);
+		Assert::IsTrue(textOf(rest->getTypeDeclaration()) == "Exception" && textOf(rest).empty() && rest->getChild(1)->getChild(0)->getDeclaration() == rest);
+	}
+
+	/// <summary>名前のトークンの種類。</summary>
+	TEST_METHOD(Tokens)
+	{
+		const Analysis analysis({ "package p; public func f() { try { } catch (e: system.Exception) { e.message; } }" });
+		Assert::AreEqual(std::string(), analysis.errors());
+		Assert::IsTrue(analysis.token("e").kind == yca::TokenKind::Variable && analysis.token("e", 1).kind == yca::TokenKind::Variable);
+		Assert::IsTrue(analysis.token("system").kind == yca::TokenKind::Package);
+		Assert::IsTrue(analysis.token("Exception").kind == yca::TokenKind::Class);
+	}
+
+	/// <summary>throw の式の型と所有権。</summary>
+	TEST_METHOD(Throw)
+	{
+		check("", "if (b) { throw $x; } if (b) { throw $make(); } if (b) { throw<E> new(1); } if (b) { throw<Exception> new(\"a\"u16); } var $y: E = new(1); throw $y;");
+		check("30041@6 3003e@7 3003d@8 3004c@9 30079@10", "throw x;\nthrow e;\nthrow make();\nthrow new(1);\nthrow 1;");
+		check("30079@6 30079@7 30079@8 30079@9 30079@10 30079@11", "throw $o;\nthrow<O> new();\nthrow<int32> new();\nthrow \"a\";\nthrow<I> new();\nthrow i;");
+		check("3006e@6 3006c@7 30012@8", "throw $q;\nthrow null;\nthrow nothing();");
+		check("", "if (q is null) { return; } throw $q;");
+		check("3004a@6 30009@7", "throw<E> new();\nthrow<P> new();");
+		check("30006@6 30007@7", "throw<Z> new();\nthrow $z;");
+		check("30040@6", "eat($x); throw $x;");
+		// 式の if
+		check("", "throw if (b) $x else $make();");
+		// 後ろは到達しない
+		check("", "eat($x); throw<E> new(1); x.v;");
+	}
+
+	/// <summary>throw で終わる分岐と関数。</summary>
+	TEST_METHOD(ThrowFlow)
+	{
+		const auto value = [](std::string_view expected, std::string_view body) {
+			assertCodes(expected, "package p; using system; public func f(a: int32, b: bool): int32 {\n" + std::string(body) + "\n}");
+		};
+		value("", "throw<Exception> new();");
+		value("", "if (b) { throw<Exception> new(); } else { a }");
+		value("", "if (b) a else throw<Exception> new();");
+		value("", "if (b) throw<Exception> new(); else a");
+		value("", "const c: int32 = if (b) { throw<Exception> new(); } else { a }; c");
+		// すべての分岐が throw でも、エラーではない
+		value("", "if (b) { throw<Exception> new(); } else { throw<ArgumentException> new(); } a");
+		value("", "if (b) { throw<Exception> new(); } else if (a == 0) { throw<ArgumentException> new(); } else { return 1; } 1");
+		value("30011@2", "if (b) { throw<Exception> new(); }");
+		value("3002c@2", "if (b) { return 1; } else { return 2; }");
+		check("30040@7", "if (b) { eat($x); throw<E> new(1); } x.v; eat($x);\nx.v;");
+		check("", "if (q is null) { throw<E> new(1); } q.v;");
+		check("", "loop { if (b) { eat($x); throw<E> new(1); } }");
+		// 静的でないプロパティの初期値
+		assertCodes("", "package p; using system; public func g(): bool { true } public class C { private prop a: int32 = if (g()) 1 else { throw<Exception> new(); }; }");
+	}
+
+	/// <summary>catch の型と順番。</summary>
+	TEST_METHOD(Catch)
+	{
+		check("", "try { } catch (y: E) { y.v; } catch (y: ArgumentException) { } catch (y: Exception) { }");
+		check("3007a@7 3007a@8", "try { } catch (y: Exception) { }\ncatch (y: E) { }\ncatch { }");
+		check("3007a@7", "try { } catch { }\ncatch (y: E) { }");
+		check("3007a@7", "try { } catch (y: E) { }\ncatch (z: E) { }");
+		check("30079@6 30079@7 30079@8 30079@9", "try { } catch (y: O) { }\ncatch (y: I) { }\ncatch (y: int32) { }\ncatch (y: string) { }");
+		check("30006@6", "try { } catch (y: Z) { y.v; }\ncatch (y: E) { }");
+		check("30027@6 30027@7", "try { } catch (x: E) { }\ncatch (y: Exception) { var y: int32 = 0; }");
+		check("30007@7", "try { } catch (y: E) { y.v; }\ny.v;");
+		check("30007@6", "try { var t: int32 = 0; } catch { t; }");
+		check("30007@6", "try { var t: int32 = 0; } finally { t; }");
+		// 変数は const
+		check("30013@6 30013@7", "try { } catch ($y: E) { y = new(1); }\ntry { } catch (y: E) { y = e; }");
+		check("30013@6", "try { } catch ($y: E) { x $$ y; }");
+		check("", "try { } catch (y: E) { y.v = 1; const z: Exception = y; borrow(y); }");
+		check("3003e@6 3003e@7 3005f@8", "try { } catch (y: E) { eat($y); }\ntry { } catch (y: E) { x = y; }\nfor (;;) { try { } catch ($y: E) { const z: E = if (b) { const $w: E = $y; w } else e; } }");
+	}
+
+	/// <summary>例外オブジェクトの所有権と再送出。</summary>
+	TEST_METHOD(Rethrow)
+	{
+		check("", "try { } catch (y: E) { if (y.v > 0) { throw; } y.v; } catch ($y: ArgumentException) { throw $y; } catch { throw; }");
+		check("30078@6 30078@7 30078@8", "if (b) { throw; }\nif (b) { try { throw; } catch { } }\ntry { } catch { } finally { throw; }");
+		check("30040@6", "try { } catch ($y: E) { eat($y); throw; }");
+		check("30040@7 30040@8", "try { } catch ($y: E) { if (b) { eat($y); }\nthrow; } catch ($z: Exception) { if (b) { eat2($z); }\nthrow $z; }");
+		check("30040@6", "try { } catch (y: E) { try { throw; } catch (z: Exception) { y.v; } }");
+		check("30040@6", "try { } catch { try { throw; } catch (z: Exception) { } throw; }");
+		check("", "try { } catch (y: E) { try { throw; } catch (z: Exception) { throw; } }");
+		check("30078@6", "try { } catch (y: E) { try { } finally { throw; } }");
+		check("", "try { } catch (y: E) { try { } finally { try { } catch { throw; } } }");
+		check("30043@7", "try { } catch (y: E) { while (b) { try {\nthrow; } catch { } } }");
+		check("30043@7", "try { } catch { while (b) { try {\nthrow; } catch { } } }");
+		check("", "try { } catch ($y: E) { x = $y; }");
+	}
+
+	/// <summary>finally から外に出る文。</summary>
+	TEST_METHOD(Finally)
+	{
+		check("3007b@6 3007b@7", "try { } finally { if (b) { return; } }\ntry { } finally { try { } catch { return; } }");
+		check("3007b@6 3007b@7", "while (b) { try { } finally { if (b) { break; } } }\nwhile (b) { try { } finally { if (b) { continue; } } }");
+		check("", "while (b) { try { } finally { while (b) { if (b) { break; } if (q is null) { continue; } } } }");
+		check("30017@6", "try { } finally { break; }");
+		check("", "while (b) { try { if (b) { break; } if (q is null) { continue; } return; } catch { break; } finally { } }");
+		check("", "try { } finally { throw<E> new(1); }");
+		assertCodes("3007b@2", "package p; public func f(): int32 { try { 1 } finally {\nreturn 2; } }");
+	}
+
+	/// <summary>try の値。</summary>
+	TEST_METHOD(Value)
+	{
+		const auto value = [](std::string_view expected, std::string_view body) {
+			assertCodes(expected, "package p; using system; public func g(a: int32): int32 { a } public func nothing() { } public func $make(): Exception { new() } public func f(a: int32, b: bool, $x: Exception): int32 {\n" + std::string(body) + "\n}");
+		};
+		value("", "try { g(a) } catch { return 0; }");
+		value("", "try { g(a) } catch (e: ArgumentException) { return 0; } catch { throw; } finally { nothing() }");
+		value("", "try { g(a) } finally { }");
+		value("", "const c: int32 = try { g(a) } catch { return 0; } + 1; g(try { c } catch { throw; })");
+		value("", "var s: int32 = 0; while (b) { s += try { g(a) } catch { if (b) { break; } continue; }; } s");
+		value("", "try { g(a) } catch { loop { } }");
+		value("", "try { g(a) } catch { try { return 1; } catch { throw; } }");
+		value("", "try { try { g(a) } catch { throw; } } catch { return 0; }");
+		value("", "const c: int64 = try { 1 } finally { }; const d: Exception? = try { null } finally { }; const $e: Exception = try { new() } finally { }; const $h: Exception = try { $make() } catch { throw; }; 0");
+		value("", "const c: Exception? = if (b) { try { null } finally { } } else { x }; 0");
+		value("30062@2", "0 } public class C { public static prop a: int32 = try { 1 } finally { };");
+		// catch と finally の値
+		value("3007c@3 3007c@4", "try { g(a) } catch {\n0 } finally {\n0 }");
+		value("3007c@3 3007c@4", "try { g(a); } catch {\n0 } finally {\n0 } a");
+		value("", "try { nothing() } catch { nothing() } finally { nothing() } a");
+		// 正常に終わる catch
+		value("3007d@3", "try { g(a) }\ncatch { g(a); }");
+		value("3007d@3 3007d@4", "const c: int32 = try { g(a) }\ncatch (e: ArgumentException) { }\ncatch { if (b) { return 0; } }; c");
+		value("3007d@2", "try { g(a) } catch { loop { break; } }");
+		// 値のない try
+		value("3007e@2 3007e@3 3007e@4", "const c: int32 = try { g(a); } catch { };\ng(try { return 1; } catch { return 2; });\n(try { } finally { }); a");
+		value("3000c@2 3000e@3", "const c: string = try { a } finally { };\ntry { \"a\" } finally { }");
+		// 所有権
+		value("3003b@2 3003d@3 3005f@4", "const c: Exception = try { $x } finally { };\nconst d: Exception = try { make() } finally { };\nconst e: Exception = try { const $t: Exception = new(); t } finally { }; 0");
+	}
+
+	/// <summary>関数の末尾の値を省略できる try。</summary>
+	TEST_METHOD(EndOfFunction)
+	{
+		const auto value = [](std::string_view expected, std::string_view body) {
+			assertCodes(expected, "package p; using system; public func f(a: int32, b: bool): int32 {\n" + std::string(body) + "\n}");
+		};
+		value("", "try { return a; } catch { return 0; }");
+		value("", "try { return a; } catch { throw; } finally { }");
+		value("", "try { return a; } finally { }");
+		value("", "try { loop { } } catch { try { throw; } catch { return 1; } }");
+		value("30011@2", "try { return a; } catch { }");
+		value("30011@2", "try { } catch { return a; }");
+		value("30011@2", "try { } finally { throw<Exception> new(); }");
+		value("30011@2", "try { return a; } catch { loop { break; } }");
+		value("", "loop { try { break; } catch { continue; } } 1");
+		value("30011@2", "loop { try { break; } catch { return 1; } }");
+	}
+
+	/// <summary>所有権の移動と try。</summary>
+	TEST_METHOD(Moves)
+	{
+		// 仕様書の例
+		check("30040@6 30040@7", "try { nothing(); eat($x); } catch (y: Exception) { x.v; return; }\nx.v;");
+		check("30040@6", "try { eat($x); return; } catch { x.v; }");
+		check("30040@6", "try { eat($x); throw<E> new(1); } finally { x.v; }");
+		check("", "try { eat($x); return; } catch { return; } x.v;");
+		check("30040@7", "try { eat($x); return; } catch { }\nx.v;");
+		check("30040@7", "try { } catch { eat($x); }\nx.v;");
+		check("", "try { } catch { eat($x); return; } x.v;");
+		check("30040@6", "try { } catch { eat($x); return; } finally { x.v; }");
+		check("30040@7", "try { } finally { eat($x); }\nx.v;");
+		check("30040@6", "try { try { eat($x); } catch { return; } finally { } } catch { x.v; }");
+		check("30040@6", "try { try { } finally { eat($x); } } catch { x.v; }");
+		check("", "try { const $t: E = new(1); eat($t); } catch { }");
+		// 繰り返し
+		check("30043@7", "while (b) { try {\neat($x); } catch { } }");
+		check("30043@7", "while (b) { try {\neat($x); return; } catch { } }");
+		check("", "while (b) { try { eat($x); return; } catch { return; } }");
+		check("30040@7", "while (b) { try { break; } finally { eat($x); } }\nx.v;");
+		check("30040@7", "while (b) { try { if (b) { eat($x); break; } } finally { } x.v; }\nx.v;");
+		check("30043@7", "while (b) { try { continue; } finally {\neat($x); } }");
+		check("", "while (b) { const $t: E = new(1); try { continue; } finally { eat($t); } }");
+		// 外側の finally も通る
+		check("30040@7", "while (b) { try { try { break; } finally { } } finally { eat($x); } }\nx.v;");
+		check("", "while (b) { try { try { break; } finally { return; } } finally { } }", "3007b@6");
+	}
+
+	/// <summary>null の確認と try。</summary>
+	TEST_METHOD(Nulls)
+	{
+		check("", "if (q is null) { return; } try { q.v; } catch { q.v; } finally { q.v; } q.v;");
+		check("3006e@6 3006e@7", "if (r is null) { return; } try { r = s; r = e; } catch { r.v; }\nr.v;");
+		check("3006e@6", "if (r is null) { return; } try { } catch { r = null; r = e; } finally { r.v; } r.v;");
+		check("3006e@6", "if (r is null) { return; } try { r = null; return; } finally { r.v; }");
+		check("3006e@6", "try { if (r is null) { return; } } catch { r.v; }");
+		check("3006e@7", "try { if (r is null) { return; } r.v; } catch { }\nr.v;");
+		check("", "try { if (r is null) { return; } r.v; } catch { return; } r.v;");
+		check("", "try { } finally { if (r is null) { r = e; } } r.v;");
+		check("3006e@7", "if (r is null) { return; } try { } finally { r = s; }\nr.v;");
+		check("3006e@6", "if (k is null) { return; } try { k $$ q; k = new(1); } catch { k.v; }", "", "var $k: E? = new(1); ");
+	}
+
+	/// <summary>コンストラクタの中の try。</summary>
+	TEST_METHOD(Constructors)
+	{
+		const auto constructor = [](std::string_view expected, std::string_view body) {
+			assertCodes(expected, "package p; using system; public func g(): int32 { 1 } public class C { public prop a: int32; public prop $o: Exception; public readonly prop r: int32;\npublic C(b: bool) {\n" + std::string(body) + "\n} }");
+		};
+		constructor("", "try { a = g(); o = new(); } catch { a = 0; o = new(); } r = 1;");
+		constructor("", "try { } finally { a = g(); o = new(); } r = 1;");
+		constructor("30036@2", "o = new(); r = 1; try { a = g(); } catch { }");
+		constructor("", "o = new(); r = 1; try { a = g(); } catch { throw; }");
+		constructor("3005d@3", "o = new(); r = 1; try { a = g(); } catch { a; throw; }");
+		constructor("3005d@3", "o = new(); r = 1; try { a = g(); } finally { a; }");
+		constructor("3007f@3 3007f@4 3007f@5", "a = 1; o = new(); try { r = 1; }\ncatch { r = 1; }\nfinally { r = 1; }");
+		constructor("", "a = 1; o = new(); const t: int32 = try { g() } catch { 0; throw; }; r = t;");
+		// return の経路も、finally を通る
+		constructor("", "r = 1; o = new(); try { if (b) { return; } } finally { a = 1; }");
+		constructor("30036@2", "r = 1; o = new(); try { if (b) { return; } a = 1; } finally { }");
+		constructor("", "r = 1; try { try { if (b) { return; } } finally { a = 1; } } finally { o = new(); }");
+	}
+
+	/// <summary>参照する DLL のメタデータで使う、組み込みクラス。</summary>
+	TEST_METHOD(References)
+	{
+		// Exception の大きさは 16 なので、派生クラスのプロパティは 16 から始まる
+		const auto libraryOf = [](uint32_t offset, uint32_t size) {
+			return metadataOf({ packageRecord("q"), classRecord(0, 1, "E", size, { { "code", 1, "int32", 4, 1, offset }, { "inner", 1, "system.Exception?", 1, 1, offset + 8 } },
+				{ { 1, { "$system.ArgumentException" } } }, { { "make", 1, 1, { "system.Exception" }, "$system.Exception" } }, "system.Exception"),
+				functionRecord(0, 1, "f", { "system.OverflowException", "array<system.Exception>?" }, "system.Exception") });
+		};
+		const std::string library = libraryOf(16, 32);
+		const std::string head = "package p; using system; using q; public class D: E { public D(): base(new()) { } } public func g(x: OverflowException, $a: ArgumentException) {\n";
+		const auto codes = [&](const std::string& body) { return Analysis({ head + body + "\n}" }, {}, { library }).codes(); };
+		Assert::AreEqual(std::string(), codes("try { f(x, null); throw<D> new(); } catch (e: D) { e.code; } catch (e: E) { e.message; e.inner = E.$make(e); } catch (e: Exception) { }"));
+		Assert::AreEqual(std::string(), codes("const $e: E = new($a); const b: Exception = e; throw $e;"));
+		Assert::AreEqual(std::string("3007a@3"), codes("try { f(x, null); } catch (e: E) { }\ncatch (e: D) { }"));
+
+		const yca::Options options;
+		yca::IAnalyzer* created = nullptr;
+		assertStatus(yca::Status::Ok, ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
+		const std::unique_ptr<yca::IAnalyzer, Releaser> analyzer(created);
+		const auto check = [&](yca::Status expected, const std::string& metadata) { assertStatus(expected, addReference(*analyzer, "a.dll", metadata)); };
+		check(yca::Status::Ok, library);
+		// 基底クラスと重なる位置。別の DLL の基底クラスと同じく、使った場所で報告する
+		check(yca::Status::Ok, libraryOf(8, 32));
+		Assert::AreEqual(std::string("3005c@2"), Analysis({ "package p; using q; public func g(\ne: E) { }" }, {}, { libraryOf(8, 32) }).codes());
+		// 無いクラス。組み込みクラスと同じ名前の宣言
+		const std::vector<ConstructorItem> constructors = { { 1, {} } };
+		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("q"), functionRecord(0, 1, "f", { "system.Unknown" }) }));
+		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("system"), classRecord(0, 1, "Exception", 16, {}, constructors, {}) }));
+		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("q"), externalRecord("b.dll", "system", "Exception"), functionRecord(0, 1, "f", { "system.Exception" }) }));
+		check(yca::Status::Ok, metadataOf({ packageRecord("system"), classRecord(0, 1, "Other", 8, {}, constructors, {}) }));
+	}
+
+	/// <summary>深い入れ子でも、短い時間で終わること。</summary>
+	TEST_METHOD(LargeSources)
+	{
+		std::string nested = "eat($x);";
+		for (int i = 0; i < 40; ++i) nested = "try { " + nested + " } catch (e" + std::to_string(i) + ": E) { x.v; throw; } finally { while (b) { b; } }";
+		const std::string codes = Analysis({ prelude + nested + "\n}" }).codes();
+		Assert::AreEqual(std::string("30040@6"), codes.substr(0, 7));
+		std::string many;
+		for (int i = 0; i < 500; ++i) many += "try { const $t: E = new(1); eat($t); } catch (y: E) { y.v; } finally { nothing(); } ";
+		check("", many);
+	}
+
+private:
+	/// <summary>本体の前に置く宣言。本体は 6 行目から始まる。</summary>
+	inline static const std::string prelude = "package p; using system; public interface I { } public class O: I { } public class E: Exception { public prop v: int32 = 0; public E(a: int32) { } }\n"
+		"public class P: Exception { private P() { } } public func nothing() { } public func eat($a: E) { } public func eat2($a: Exception) { } public func borrow(a: Exception) { }\n"
+		"public func $make(): E { new(1) }\n"
+		"public func f(b: bool, $x: E, e: E, $o: O, i: I, $q: E?, r: E?, s: E?) {\n\n";
+
+	/// <summary>クラスや引数の宣言を付けて、関数の本体のエラーを調べる。</summary>
+	/// <param name="expected">エラーのコードと行。</param>
+	/// <param name="body">本体。</param>
+	/// <param name="known">本体に、例外とは関係のないエラーが含まれる場合の、コードと行。</param>
+	/// <param name="before">本体の前に置く文。</param>
+	static void check(std::string_view expected, std::string_view body, std::string_view known = "", std::string_view before = "")
+	{
+		std::string codes(known);
+		if (!codes.empty() && !expected.empty()) codes += ' ';
+		assertCodes(codes + std::string(expected), prelude + std::string(before) + std::string(body) + "\n}");
+	}
+};
+
+/// <summary>COM インタフェースのテスト。</summary>
+TEST_CLASS(ComTests)
+{
+public:
+	/// <summary>宣言の構文。com と iid は、宣言の中だけでキーワードになる。</summary>
+	TEST_METHOD(Syntax)
+	{
+		const auto check = [](std::string_view expected, std::string_view declaration) {
+			assertCodes(expected, "package p;\n" + std::string(declaration) + "\npublic func after(): int32 { 0 }");
+		};
+		const std::string head = "public com interface I iid \"12345678-1234-1234-1234-123456789abc\" {\n";
+		check("", head + "}");
+		check("", head + "public method f(); internal method g(a: int8, b: const handle): double; }");
+		check("2000c@2", "com interface I iid \"12345678-1234-1234-1234-123456789abc\" { }");
+		check("20001@2", "public com interface I { }");
+		check("20001@2", "public com interface I iid { }");
+		check("20001@2 20001@2", "public com interface I iid \"12345678-1234-1234-1234-123456789abc\" public method f(); }");
+		// 継承元は、報告して読み飛ばす
+		check("30072@2", "public com interface I: J iid \"12345678-1234-1234-1234-123456789abc\" { }");
+		check("30072@2", "public com interface I iid \"12345678-1234-1234-1234-123456789abc\": J, K { }");
+		// 宣言できないメンバー。後ろのメンバーの解析を続ける
+		check("30073@3 30073@4 30073@5 30073@6", head + "public prop a: int32;\npublic static method s();\npublic func h();\npublic method $m(): int32;\npublic method ok(a: bool);\n}");
+		check("20002@3", head + "public method f() { }\n}");
+		// ほかの宣言の閉じかっこが無い場合も、宣言の始まりとして扱う
+		check("20001@2", "public class A {\npublic com interface I iid \"12345678-1234-1234-1234-123456789abc\" { }");
+		// 名前としても使える
+		check("", "public struct com { iid: int32; } public class adopt { public prop com: int32 = 0; } public func f(com: int32, iid: int32): bool { const interface1 = com + iid; com < iid }");
+	}
+
+	/// <summary>宣言の検査。</summary>
+	TEST_METHOD(Declarations)
+	{
+		const auto withIid = [](std::string_view iid) { return "package p;\npublic com interface I iid\n" + std::string(iid) + " { }"; };
+		assertCodes("", withIid("\"12345678-ABCD-abcd-1234-123456789AbC\""));
+		for (const char* iid : { "\"\"", "\"{12345678-1234-1234-1234-123456789abc}\"", "\"123456781234123412341234567890ab\"", "\"12345678-1234-1234-1234-123456789abg\"",
+			"\"12345678-1234-1234-1234-123456789abcd\"", "\"1234567-81234-1234-1234-123456789abc\"", "\"12345678-1234-1234-1234-123456789abc\"u8" }) {
+			assertCodes("30070@3", withIid(iid));
+		}
+		const std::string iid = " iid \"12345678-1234-1234-1234-12345678900";
+		// 大文字と小文字の違いは、同じ IID とする
+		assertCodes("30071@3", "package p;\ninternal com interface I iid \"abcdef00-1234-1234-1234-123456789abc\" { }\ninternal com interface J iid \"ABCDEF00-1234-1234-1234-123456789ABC\" { }");
+		assertCodes("30005@3", "package p;\npublic com interface I" + iid + "1\" { }\npublic com interface I" + iid + "2\" { }");
+		assertCodes("30073@2 30073@3 30073@4 30073@6", "package p; public com interface I" + iid + "1\" {\npublic method QueryInterface();\npublic method AddRef(): uint32;\npublic method Release();\n"
+			"public method f();\npublic method f(a: int32); }");
+		const std::string types = "package p; public struct Good { a: int8; b: Inner; } public struct Inner { c: handle; d: double; } public struct Derived: Good { e: uint64; }\n"
+			"public struct Bad { a: Good; b: bool; } public struct FromBad: Bad { } public enum E { a } public class C { } public interface N { } internal struct Hidden { a: int8; }\n"
+			"public com interface I" + iid + "1\" {\n";
+		assertCodes("", types + "public method f(a: int8, b: uint64, c: float, d: double, e: handle, f: Good, g: Derived): Derived; internal method g(a: Hidden); }");
+		for (const char* type : { "bool", "char16", "string", "array<int8>", "C", "C?", "N", "I", "E", "Bad", "FromBad" }) {
+			assertCodes("30074@5", types + "public method f(a:\n" + type + "); }");
+			assertCodes("30074@5", types + "public method f():\n" + type + "; }");
+		}
+		assertCodes("3005b@5", types + "public method f(a:\nHidden); }");
+		assertCodes("30073@5 30073@6", types + "public method f(\n$a: handle);\npublic method g($b: int32); }");
+		// COM インタフェースを使えない箇所
+		assertCodes("30072@3 30072@4 30064@5 30054@6 30080@7 30080@8", "package p; public com interface I" + iid + "1\" { public method f(); }\n"
+			"public class Base { }\npublic class A: Base, I { }\npublic interface J: I { }\nimport \"a.dll\" { public func e(i: I); }\npublic struct S { i: I; }\npublic func f(a: array<I>) { }\npublic func g(a: array<$I?>) { }");
+		assertCodes("3005b@3", "package p; internal com interface I" + iid + "1\" { }\npublic func f(\ni: I) { }");
+	}
+
+	/// <summary>組み込み操作の検査。</summary>
+	TEST_METHOD(Operations)
+	{
+		const auto check = [](std::string_view expected, const std::string& body) {
+			assertCodes(expected, "package p; public com interface I iid \"12345678-1234-1234-1234-123456789001\" { public method f(a: int32): int32; internal method h(); }\n"
+				"public com interface J iid \"12345678-1234-1234-1234-123456789002\" { } public class C { } public func $make(): I? { com.adopt<I>(cast<handle>(1)) } public func take($i: I) { }\n"
+				"public func f(i: I, n: I?, c: C, p: handle, $o: I) {\n" + body + "\n}");
+		};
+		check("", "var q: handle = p; const h: int32 = com.query<J>(i, addressof(q)); const $a: J? = com.adopt<J>(q); const b: I? = com.borrow<I>(p); const e: handle = com.pointer(i);"
+			" const g: handle = com.iid<I>(); const $r: I = com.addRef<I>(i); take(com.addRef<I>(o)); if (b is not null) { b.f(1); b.h(); com.pointer(b); }");
+		check("30006@4", "com.iid<Unknown>();");
+		check("30075@4 30075@5 30075@6 30075@7", "com.iid<int32>();\ncom.borrow<C>(p);\ncom.borrow<I?>(p);\ncom.iid();");
+		check("30075@4 30075@5 30075@6 30075@7 30075@8", "com.borrow<I>(1);\ncom.pointer(n);\ncom.pointer(p);\ncom.pointer<I>(i);\nconst $x: J = com.addRef<J>(i);");
+		check("30076@4 30076@5 30076@7", "com.query<J>(i, p);\ncom.query<J>(i, addressof(f));\nconst q: handle = p; var z: int64 = 0i64;\ncom.query<J>(i, addressof(q));");
+		check("30076@4", "var z: int64 = 0i64; com.query<J>(i, addressof(z));");
+		check("30077@4 30077@5 30077@6 3003b@7", "com.adopt<I>(p);\nconst x: I? = com.adopt<I>(p);\nif (com.adopt<I>(p) is null) { }\ncom.addRef<I>(i);");
+		// 所有権
+		check("3003d@4 3003e@5 3003e@6", "const x: I? = make();\nconst $y: I? = com.borrow<I>(p);\ntake(i);");
+		check("3003e@4", "const h = com.$pointer(i);");
+		check("30040@4", "take($o); o.f(1);");
+		// null と変換
+		check("3006e@4", "n.f(1);");
+		check("3000d@4 3000c@5", "take($make());\nconst j: J = i;");
+		check("3005a@4", "i == i;");
+		check("30063@4", "sizeof(I);");
+	}
+
+	/// <summary>com という名前の宣言がある場合に、既存のソースの意味が変わらないこと。</summary>
+	TEST_METHOD(ExistingNames)
+	{
+		assertCodes("", "package p; public class T { public method pointer(n: int32): int32 { n } public prop adopt: int32 = 1; } public func f(com: T, a: int32, b: int32): int32 { if (com.adopt < a) { com.pointer(1) } else 0 }");
+		assertCodes("", "package p; public class com { public func pointer(n: int32): int32 { n } } public func f(): int32 { com.pointer(1) }");
+		const Analysis analysis({ "package p; public func f(): int32 { com.pointer(1) }", "package com; public func pointer(n: int32): int32 { n }" });
+		Assert::AreEqual(std::string(), analysis.errors());
+	}
+
+	/// <summary>ノードとトークン。</summary>
+	TEST_METHOD(Nodes)
+	{
+		const Analysis analysis({ "package p; public com interface I iid \"ABCDEF78-1234-1234-1234-123456789abc\" { public method f(a: int32): handle; } "
+			"public func g(p: handle): handle { const x: I? = com.borrow<I>(p); if (x is null) { return p; } com.pointer(x); x.f(1) }" });
+		Assert::AreEqual(std::string(), analysis.errors());
+		const yca::INode* root = nullptr;
+		assertStatus(yca::Status::Ok, analysis.result().getRoot(0, &root));
+		const yca::INode* const node = root->getChild(1);
+		uint32_t length = 0;
+		const char* const detail = node->getDetail(&length);
+		Assert::AreEqual(std::string("abcdef78-1234-1234-1234-123456789abc"), std::string(detail, length));
+		Assert::IsTrue(node->getKind() == yca::NodeKind::ComInterface && textOf(node) == "I" && !node->getChild(0) && node->getChildCount() == 2);
+		Assert::IsTrue(node->getChild(1)->getKind() == yca::NodeKind::InterfaceMethod && node->getChild(1)->getAccess() == yca::Access::Public);
+		const yca::INode* const body = root->getChild(2)->getChild(2);
+		const yca::INode* const borrow = body->getChild(0)->getChild(1);
+		Assert::IsTrue(borrow->getKind() == yca::NodeKind::ComOperation && textOf(borrow) == "borrow" && borrow->getType() == yca::ValueType::ComInterface
+			&& borrow->getTypeDeclaration() == node && borrow->getChild(0)->getTypeDeclaration() == node && borrow->getChildCount() == 2);
+		const yca::INode* const pointer = body->getChild(2)->getChild(0);
+		Assert::IsTrue(pointer->getKind() == yca::NodeKind::ComOperation && textOf(pointer) == "pointer" && !pointer->getChild(0) && pointer->getChildCount() == 2
+			&& pointer->getType() == yca::ValueType::Handle);
+		const auto kindAt = [&](std::string_view text, size_t occurrence) { return static_cast<uint32_t>(analysis.token(text, occurrence).kind); };
+		for (const size_t i : { 0, 1, 2 }) Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::Keyword), kindAt("com", i));
+		Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::Keyword), kindAt("iid", 0));
+		Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::Interface), kindAt("I", 0));
+		Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::Function), kindAt("borrow", 0));
+		Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::Function), kindAt("pointer", 0));
+	}
+
+	/// <summary>参照する DLL の COM インタフェースと、壊れたメタデータ。</summary>
+	TEST_METHOD(References)
+	{
+		const std::string iid("\x78\x56\x34\x12\x34\x12\x34\x12\x12\x34\x12\x34\x56\x78\x9a\xbc", 16);
+		const auto library = [&](const std::vector<MethodItem>& methods, uint8_t visibility = 1, uint16_t minor = 1) {
+			return metadataOf({ packageRecord("a"), structRecord(0, 1, "S", "", { { "x", "int8" } }), structRecord(0, 1, "Flag", "", { { "x", "bool" } }),
+				comInterfaceRecord(0, visibility, "I", iid, methods), functionRecord(0, 1, "own", {}, "") }, 6, minor);
+		};
+		const std::vector<MethodItem> methods = { { "f", 1, 0, { "int32", "a.S" }, "a.S" }, { "hidden", 3, 0, {}, "" } };
+		Assert::AreEqual(std::string("30009@3 30071@4"), Analysis({ "package p; using a; public func f(i: I): int8 { com.iid<I>(); const s: S = i.f(1, { x = 1i8 }); s.x }\npublic func g(i: I) {\ni.hidden(); }\n"
+			"public com interface Same iid \"12345678-1234-3412-1234-56789abc0000\" { } public com interface Other iid \"12345678-1234-1234-1234-123456789abc\" { }" }, {}, { library(methods) }).codes());
+
+		const yca::Options options;
+		yca::IAnalyzer* created = nullptr;
+		assertStatus(yca::Status::Ok, ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
+		const std::unique_ptr<yca::IAnalyzer, Releaser> analyzer(created);
+		const auto check = [&](yca::Status expected, const std::string& metadata) { assertStatus(expected, addReference(*analyzer, "a.dll", metadata)); };
+		check(yca::Status::Ok, library(methods));
+		check(yca::Status::Ok, library(methods, 3));
+		check(yca::Status::InvalidMetadata, library(methods, 1, 0)); // 以前のバージョンには無い種類
+		check(yca::Status::InvalidMetadata, library(methods, 2));
+		check(yca::Status::InvalidMetadata, library({ methods[0], methods[0] }));
+		for (const MethodItem& method : std::vector<MethodItem>{ { "Release", 1, 0, {}, "" }, { "f", 4, 0, {}, "" }, { "f", 1, 1, {}, "" }, { "f", 1, 0, { "bool" }, "" }, { "f", 1, 0, {}, "string16" },
+			{ "f", 1, 0, { "a.Flag" }, "" }, { "f", 1, 0, { "a.I" }, "" }, { "f", 1, 0, { "$a.I" }, "" }, { "f", 1, 0, {}, "$a.I" } }) {
+			check(yca::Status::InvalidMetadata, library({ method }));
+		}
+		// 途中で終わっているもの
+		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("a"), metadataRecord(8, little(uint32_t{ 0 }) + metadataText("I") + little(uint8_t{ 1 }) + iid.substr(1)) }, 6, 1));
+		// 配列の要素
+		const auto withFunction = [&](const std::string& type) { return metadataOf({ packageRecord("a"), comInterfaceRecord(0, 1, "I", iid, {}), functionRecord(0, 1, "f", { type }, "") }, 6, 1); };
+		check(yca::Status::Ok, withFunction("a.I?"));
+		check(yca::Status::InvalidMetadata, withFunction("array<$a.I>"));
+		check(yca::Status::InvalidMetadata, withFunction("array<a.I>"));
 	}
 };
 

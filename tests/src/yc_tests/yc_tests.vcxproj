@@ -55,6 +55,7 @@
   <ItemGroup>
     <ClCompile Include="code_tests.cpp" />
     <ClCompile Include="debug_tests.cpp" />
+    <ClCompile Include="exception_tests.cpp" />
     <ClCompile Include="metadata_tests.cpp" />
     <ClCompile Include="output_tests.cpp" />
     <ClCompile Include="reference_tests.cpp" />

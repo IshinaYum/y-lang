@@ -48,6 +48,7 @@ TypeLayout scalarLayout(yca::ValueType type)
 	case ValueType::FunctionPointer:
 	case ValueType::Class:
 	case ValueType::Interface:
+	case ValueType::ComInterface:
 	case ValueType::Array:
 		return { 8, 8 };
 	case ValueType::None:
@@ -184,6 +185,8 @@ uint64_t Layouts::propertyOffset(const yca::INode& declaration, const yca::INode
 {
 	if (property.getKind() == yca::NodeKind::ReferenceProperty) return property.getIntegerValue();
 	ofObject(declaration);
+	// 別の DLL のクラスが組み込みクラスを継承している場合は、組み込みクラスの配置がまだ決まっていないことがある
+	for (const yca::INode* base = baseClassOf(declaration); base && !offsets_.contains(&property); base = baseClassOf(*base)) ofObject(*base);
 	return offsets_.at(&property);
 }
 

@@ -12,7 +12,7 @@
 #endif
 
 /// <summary>公開 API のバージョン。ycaCreateAnalyzer に渡す。</summary>
-#define YCA_API_VERSION 1u
+#define YCA_API_VERSION 2u
 
 namespace yca {
 
@@ -176,6 +176,7 @@ enum class ValueType : uint32_t {
 	Class = 24, // クラス。値はオブジェクトへのポインタ。宣言は INode::getTypeDeclaration
 	Interface = 25, // インタフェース
 	Array = 26, // 配列。値はオブジェクトへのポインタ。INode::getTypeDeclaration は、要素の型を子ノードに持つ Type
+	ComInterface = 27, // COM インタフェース。値は COM インタフェースポインタ。宣言は INode::getTypeDeclaration
 };
 
 /// <summary>
@@ -256,6 +257,13 @@ enum class NodeKind : uint32_t {
 	Swap = 69, // [左, 右]。所有者どうしのオブジェクトを交換する「a $$ b」。値は無い
 	NullLiteral = 70, // null
 	NullTest = 71, // 「is null」または「is not null」 [式]
+	Throw = 72, // [式?, 型?]。型は、「throw<型名> new(...)」の場合だけ。式が無い場合は、捕捉した例外の再送出
+	Try = 73, // [Block, Catch..., Finally?]。値を返す場合は、最初の Block の値が Try の値
+	Catch = 74, // 変数名 [型?, Block]。変数を省略した場合は、名前が空で、型は nullptr。getType は捕捉する型。「$」付きの場合は NodeFlagOwner
+	Finally = 75, // [Block]
+	ComInterface = 76, // COM インタフェース名 [nullptr, InterfaceMethod...]。detail は、小文字にした IID（8-4-4-4-12 桁）。メソッドは vtable のスロット 3 から順に並ぶ
+	ReferenceComInterface = 77, // COM インタフェース名 [nullptr, ReferenceMethod...]。detail は ComInterface と同じ
+	ComOperation = 78, // COM の組み込み操作の名前（adopt・borrow・pointer・iid・addRef・query） [型引数?, 引数...]
 };
 
 /// <summary>アクセス修飾子。Publicted 以降は、クラスのメンバーだけに使う。</summary>
@@ -328,7 +336,8 @@ public:
 	virtual double getFloatValue() const noexcept = 0;
 
 	/// <summary>
-	/// Name・Member・AddressOf が指す宣言（変数、引数、関数、フィールド、列挙のメンバー、プロパティ、メソッド）を返す。
+	/// Name・Member・AddressOf が指す宣言（変数、引数、catch、関数、フィールド、列挙のメンバー、プロパティ、メソッド）を返す。
+	/// 式の無い Throw の場合は、送出する例外を捕捉した Catch を返す。
 	/// FieldInitializer の場合は Field、New と BaseInitializer の場合はコンストラクタを返す。無い場合は nullptr。
 	/// </summary>
 	virtual const INode* getDeclaration() const noexcept = 0;
@@ -343,7 +352,7 @@ public:
 	virtual Location getEndLocation() const noexcept = 0;
 
 	/// <summary>
-	/// 型が Struct・Enum・Class・Interface の場合に、その宣言（Struct・ReferenceStruct・Enum・ReferenceEnum・Class・ReferenceClass・Interface・ReferenceInterface）を返す。
+	/// 型が Struct・Enum・Class・Interface の場合に、その宣言（Struct・ReferenceStruct・Enum・ReferenceEnum・Class・ReferenceClass・Interface・ReferenceInterface）を返す。ComInterface の場合は、ComInterface または ReferenceComInterface を返す。
 	/// Array の場合は、配列の型を書いた Type を返す。同じ型でも、書いた場所によって違うノードになるので、ポインタで比べてはならない。それ以外は nullptr。
 	/// </summary>
 	virtual const INode* getTypeDeclaration() const noexcept = 0;
@@ -380,6 +389,10 @@ public:
 	/// <param name="referenceIndex">addReference が成功した順の番号（0 から）。</param>
 	/// <param name="root">宣言の根。</param>
 	virtual Status getReferenceRoot(uint32_t referenceIndex, const INode** root) const noexcept = 0;
+
+	/// <summary>組み込みの例外クラスの構文木の根（NodeKind::CompilationUnit）を取得する。意味解析まで終わっていない場合は InvalidState。</summary>
+	/// <param name="root">パッケージ system の宣言の根。</param>
+	virtual Status getBuiltinRoot(const INode** root) const noexcept = 0;
 
 protected:
 	~IResult() = default;

@@ -27,7 +27,10 @@ bool isClass(const yca::INode& node);
 /// <summary>インタフェースの宣言かどうかを返す。</summary>
 bool isInterface(const yca::INode& node);
 
-/// <summary>オブジェクトを指す型（クラスまたはインタフェース）かどうかを返す。</summary>
+/// <summary>COM インタフェースの宣言かどうかを返す。通常のインタフェースの場合は false。</summary>
+bool isComInterface(const yca::INode& node);
+
+/// <summary>オブジェクトを指す型（クラス・インタフェース・配列・COM インタフェース）かどうかを返す。</summary>
 bool isObject(yca::ValueType type);
 
 /// <summary>クラスまたはインタフェースの型かどうかを返す。</summary>
@@ -64,6 +67,23 @@ bool isVisibleOutside(yca::Access access);
 
 /// <summary>プリミティブ型の、エイリアスではない名前を返す。それ以外の型の場合は FatalError を投げる。</summary>
 std::string_view primitiveTypeName(yca::ValueType type);
+
+/// <summary>COM インタフェースの IID を、Windows の GUID と同じ配置の 16 バイトで返す。</summary>
+/// <param name="declaration">COM インタフェースの宣言。</param>
+std::string iidOf(const yca::INode& declaration);
+
+/// <summary>Windows の構造化例外処理で、関数ごとの処理を選ぶ関数の名前。kernel32.dll にある。</summary>
+constexpr const char* exceptionHandlerName = "__C_specific_handler";
+
+/// <summary>組み込みの例外クラス。値は、DLL の間で同じクラスかどうかを判定する識別子なので、変えてはならない。</summary>
+enum class BuiltinException : uint32_t {
+	Exception = 1,
+	Argument = 2,
+	IndexOutOfRange = 3,
+	DivideByZero = 4,
+	Overflow = 5,
+	OutOfMemory = 6,
+};
 
 /// <summary>クラスまたはインタフェースのメンバーを使う関数の種類。</summary>
 enum class MemberFunction {
@@ -119,7 +139,8 @@ public:
 	/// <summary>関数のシンボル名を決め、インポートする DLL を集める。DLL の指定が扱えない場合は FatalError を投げる。</summary>
 	/// <param name="sources">ソースごとの構文木の根。意味解析でエラーが無いもの。</param>
 	/// <param name="references">参照する DLL ごとの宣言の根。</param>
-	Program(std::vector<const yca::INode*> sources, const std::vector<const yca::INode*>& references);
+	/// <param name="builtin">組み込みの例外クラスの構文木の根。</param>
+	Program(std::vector<const yca::INode*> sources, const std::vector<const yca::INode*>& references, const yca::INode& builtin);
 
 	/// <summary>ソースごとの構文木の根を返す。</summary>
 	const std::vector<const yca::INode*>& sources() const noexcept
@@ -157,6 +178,10 @@ public:
 	/// <param name="member">クラスまたはインタフェースの、メソッドまたはプロパティ。</param>
 	std::optional<Dispatch> dispatchOf(const yca::INode& member) const;
 
+	/// <summary>COM メソッドの、vtable の中での番号を返す。COM メソッドではない場合は空。</summary>
+	/// <param name="member">クラスまたはインタフェースの、メソッドまたはプロパティ。</param>
+	std::optional<uint32_t> comSlotOf(const yca::INode& member) const;
+
 	/// <summary>クラスのメンバーが、インタフェースを実装したものかどうかを返す。</summary>
 	bool isImplementation(const yca::INode& member) const
 	{
@@ -177,11 +202,29 @@ public:
 	/// <param name="kind">関数の種類。</param>
 	std::string functionNameOf(const yca::INode& owner, const yca::INode& member, MemberFunction kind) const;
 
-	/// <summary>クラスまたはインタフェースを使うことがあるかどうかを返す。</summary>
-	bool usesClasses() const noexcept
+	/// <summary>例外が発生するか、別の DLL から伝わることがあるかどうかを返す。false の場合は、オブジェクトも配列も使わない。</summary>
+	bool usesExceptions() const noexcept
 	{
-		return usesClasses_;
+		return usesExceptions_;
 	}
+
+	/// <summary>組み込みの例外クラスの構文木の根を返す。</summary>
+	const yca::INode& builtin() const noexcept
+	{
+		return builtin_;
+	}
+
+	/// <summary>組み込みの例外クラスの宣言を返す。</summary>
+	const yca::INode& builtinClassOf(BuiltinException kind) const
+	{
+		return *builtinClasses_.at(static_cast<size_t>(kind) - 1);
+	}
+
+	/// <summary>組み込みの例外クラスの識別子を返す。それ以外のクラスの場合は 0。</summary>
+	uint32_t builtinIdentifierOf(const yca::INode& declaration) const;
+
+	/// <summary>別の DLL のクラスの、型の情報のシンボル名を返す。</summary>
+	std::string importedTypeSymbolOf(const yca::INode& declaration) const;
 
 	/// <summary>配列を使うかどうかを返す。</summary>
 	bool usesArrays() const noexcept
@@ -211,8 +254,11 @@ public:
 	static std::string importSymbol(std::string_view library, std::string_view name);
 
 private:
-	/// <summary>配列を使う式または宣言が、ソースにあるかどうかを調べる。</summary>
-	bool findArray() const;
+	/// <summary>配列と例外を使うかどうかを調べ、catch に書いた別の DLL のクラスの、型の情報をインポートする。</summary>
+	void scanSources();
+
+	/// <summary>別の DLL のクラスの、型の情報をインポートする。</summary>
+	void importTypeOf(const yca::INode& declaration);
 
 	/// <summary>シンボル名に使う、引数の型の名前を返す。</summary>
 	std::string symbolTypeNameOf(const yca::INode& parameter) const;
@@ -233,6 +279,9 @@ private:
 	/// <summary>インタフェース 1 つのメンバーの、表の中での番号を決める。</summary>
 	void addInterface(const yca::INode& declaration);
 
+	/// <summary>COM インタフェース 1 つのメソッドの、vtable の中での番号を決める。</summary>
+	void addComInterface(const yca::INode& declaration);
+
 	/// <summary>クラス 1 つのメンバーを、名前から探せるようにする。</summary>
 	void addMembers(const yca::INode& declaration);
 
@@ -248,11 +297,13 @@ private:
 	std::unordered_map<const yca::INode*, TypeOwner> typeOwners_;
 	std::unordered_map<const yca::INode*, const yca::INode*> memberOwners_;
 	std::unordered_map<const yca::INode*, std::unordered_map<std::string_view, const yca::INode*>> members_; // クラスとインタフェースの、名前の付いたメンバー
-	std::unordered_map<const yca::INode*, uint32_t> tableIndexes_; // インタフェースのメンバーの、表の中での番号
+	std::unordered_map<const yca::INode*, uint32_t> tableIndexes_; // インタフェースのメンバーの、表の中での番号。COM メソッドの場合は、vtable の中での番号
 	std::unordered_set<const yca::INode*> implementations_; // インタフェースを実装した、クラスのメンバー
 	std::map<std::string, ImportedNames> imports_;
 	const yca::INode* entrypoint_ = nullptr;
-	bool usesClasses_ = false;
+	const yca::INode& builtin_;
+	std::vector<const yca::INode*> builtinClasses_; // BuiltinException の値の順
+	bool usesExceptions_ = false;
 	bool usesArrays_ = false;
 };
 

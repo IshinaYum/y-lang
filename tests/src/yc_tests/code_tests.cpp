@@ -9,6 +9,8 @@
 #include <memory>
 #include <type_traits>
 
+#include <unknwn.h>
+
 #include <CppUnitTest.h>
 
 #include "source_files.h"
@@ -19,8 +21,8 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 namespace yc_tests {
 namespace {
 
-// llvm.trap で異常終了した場合の終了コード（STATUS_ILLEGAL_INSTRUCTION）
-constexpr int trapExitCode = static_cast<int>(0xC000001D);
+// 捕捉されない例外で異常終了した場合の終了コード
+constexpr int uncaughtExitCode = static_cast<int>(0xE0594C58);
 
 /// <summary>UTF-8 を UTF-16 に変換する。</summary>
 std::wstring widen(const std::string& text)
@@ -520,7 +522,7 @@ public:
 				SetEnvironmentVariableW(L"YC_TEST_CASE", std::wstring(i + 1, L'x').c_str());
 				const int exitCode = runProcess(executable, L"", directory).exitCode;
 				SetEnvironmentVariableW(L"YC_TEST_CASE", nullptr);
-				Assert::AreEqual(trapExitCode, exitCode, (std::wstring(optimize ? L"-O2 " : L"-O0 ") + std::wstring(cases[i].begin(), cases[i].end())).c_str());
+				Assert::AreEqual(uncaughtExitCode, exitCode, (std::wstring(optimize ? L"-O2 " : L"-O0 ") + std::wstring(cases[i].begin(), cases[i].end())).c_str());
 			}
 		}
 	}
@@ -1843,7 +1845,7 @@ public:
 				SetEnvironmentVariableW(L"YC_TEST_CASE", std::wstring(i + 1, L'x').c_str());
 				const int exitCode = runProcess(executable, L"", directory).exitCode;
 				SetEnvironmentVariableW(L"YC_TEST_CASE", nullptr);
-				Assert::AreEqual(trapExitCode, exitCode, (std::wstring(optimize ? L"-O2 " : L"-O0 ") + widen(cases[i])).c_str());
+				Assert::AreEqual(uncaughtExitCode, exitCode, (std::wstring(optimize ? L"-O2 " : L"-O0 ") + widen(cases[i])).c_str());
 			}
 		}
 	}
@@ -1983,6 +1985,307 @@ public:
 		program.statement("Log.order = 0u64; const live = Log.live; literal();");
 		program.check("Log.order == 3321u64 && Log.live == live");
 		program.run();
+	}
+};
+
+namespace {
+
+/// <summary>y-lang の com interface と同じ順にメソッドを宣言した、C++ の COM インタフェース。</summary>
+struct __declspec(novtable) IExample : IUnknown {
+	virtual int32_t STDMETHODCALLTYPE add(int32_t a, int32_t b) = 0;
+	virtual Floats STDMETHODCALLTYPE pair(float a, float b) = 0;
+	virtual Three STDMETHODCALLTYPE three(Three value) = 0;
+	virtual One STDMETHODCALLTYPE one(One value) = 0;
+	virtual Derived STDMETHODCALLTYPE big(Derived value, int8_t n) = 0;
+	virtual double STDMETHODCALLTYPE scale(double a, float b) = 0;
+	virtual void STDMETHODCALLTYPE note(int64_t value) = 0;
+	virtual uint8_t STDMETHODCALLTYPE many(int8_t a, uint16_t b, float c, double d, int64_t e, void* f) = 0;
+};
+
+/// <summary>QueryInterface で得る、別の COM インタフェース。</summary>
+struct __declspec(novtable) IOther : IUnknown {
+	virtual int64_t STDMETHODCALLTYPE twice(int64_t value) = 0;
+};
+
+constexpr IID exampleIid{ 0x6F9619FF, 0x8B86, 0xD011, { 0xB4, 0x2D, 0x00, 0xC0, 0x4F, 0xC9, 0x64, 0xFF } };
+constexpr IID otherIid{ 0x00112233, 0x4455, 0x6677, { 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF } };
+
+int32_t comReferences = 0; // すべてのオブジェクトの、COM 参照の数
+int32_t comObjects = 0; // 破棄していないオブジェクトの数
+int64_t comNote = 0; // note に渡された値
+
+/// <summary>参照の数を記録する COM オブジェクト。2 つ目のインタフェースの this は、オブジェクトの先頭ではない。</summary>
+class ComObject final : public IExample, public IOther {
+public:
+	/// <summary>COM 参照が 1 つのオブジェクトを作る。</summary>
+	ComObject()
+	{
+		++comObjects;
+		++comReferences;
+	}
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** result) override
+	{
+		if (iid == exampleIid) {
+			*result = static_cast<IExample*>(this);
+		} else if (iid == otherIid) {
+			*result = static_cast<IOther*>(this);
+		} else {
+			return E_NOINTERFACE; // 出力先を書き換えない、行儀の悪い実装
+		}
+		AddRef();
+		return S_OK;
+	}
+
+	ULONG STDMETHODCALLTYPE AddRef() override
+	{
+		++comReferences;
+		return ++count_;
+	}
+
+	ULONG STDMETHODCALLTYPE Release() override
+	{
+		--comReferences;
+		const ULONG count = --count_;
+		if (count == 0) delete this;
+		return count;
+	}
+
+	int32_t STDMETHODCALLTYPE add(int32_t a, int32_t b) override
+	{
+		return a + b;
+	}
+
+	Floats STDMETHODCALLTYPE pair(float a, float b) override
+	{
+		return { b, a };
+	}
+
+	Three STDMETHODCALLTYPE three(Three value) override
+	{
+		return { value.c, value.b, value.a };
+	}
+
+	One STDMETHODCALLTYPE one(One value) override
+	{
+		return { static_cast<uint8_t>(value.a + 1) };
+	}
+
+	Derived STDMETHODCALLTYPE big(Derived value, int8_t n) override
+	{
+		return { { value.base.a + n, value.c }, value.base.b };
+	}
+
+	double STDMETHODCALLTYPE scale(double a, float b) override
+	{
+		return a * b;
+	}
+
+	void STDMETHODCALLTYPE note(int64_t value) override
+	{
+		comNote = value;
+	}
+
+	uint8_t STDMETHODCALLTYPE many(int8_t a, uint16_t b, float c, double d, int64_t e, void* f) override
+	{
+		return a == -1 && b == 60000 && c == 1.5f && d == -2.5 && e == -5000000000 && f == this ? 200 : 0;
+	}
+
+	int64_t STDMETHODCALLTYPE twice(int64_t value) override
+	{
+		return value * 2;
+	}
+
+private:
+	~ComObject()
+	{
+		--comObjects;
+	}
+
+	ULONG count_ = 1;
+};
+
+/// <summary>COM インタフェースを使うプログラムの、先頭の宣言。</summary>
+constexpr const char* comDeclarations = "using system;\n"
+	"public struct Floats { a: float; b: float; }\n"
+	"public struct Three { a: int8; b: int8; c: int8; }\n"
+	"public struct One { a: uint8; }\n"
+	"public struct Base { a: int64; b: int8; }\n"
+	"public struct Derived: Base { c: int8; }\n"
+	"public com interface IExample iid \"6F9619FF-8B86-D011-B42D-00C04FC964FF\" {\n"
+	"	public method add(a: int32, b: int32): int32;\n"
+	"	public method pair(a: float, b: float): Floats;\n"
+	"	public method three(value: Three): Three;\n"
+	"	public method one(value: One): One;\n"
+	"	public method big(value: Derived, n: int8): Derived;\n"
+	"	public method scale(a: double, b: float): double;\n"
+	"	public method note(value: int64);\n"
+	"	public method many(a: int8, b: uint16, c: float, d: double, e: int64, f: handle): uint8;\n"
+	"}\n"
+	"public com interface IOther iid \"00112233-4455-6677-8899-aabbccddeeff\" { public method twice(value: int64): int64; }\n"
+	"public com interface IMissing iid \"00112233-4455-6677-8899-aabbccddee00\" { }\n"
+	"import \"yc_tests.dll\" {\n"
+	"	internal func testCreateCom(): handle;\n"
+	"	internal func testComReferences(): int32;\n"
+	"	internal func testComNote(): int64;\n"
+	"	internal func testIsExampleIid(iid: handle): int32;\n"
+	"}\n"
+	"public func $create(): IExample { const $e: IExample? = com.adopt<IExample>(testCreateCom()); if (e is null) { throw<Exception> new(); } com.addRef<IExample>(e) }\n";
+
+/// <summary>DLL を読み込み、run 関数を呼び出して 0 が返ることと、COM 参照が残らないことを確認する。</summary>
+void assertComRun(const TemporaryDirectory& directory, const std::wstring& option)
+{
+	comReferences = 0;
+	comObjects = 0;
+	// 参照する DLL を、同じフォルダから読み込めるようにする
+	const HMODULE module = LoadLibraryExW((directory.path() / L"t.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+	Assert::IsNotNull(module, option.c_str());
+	const std::unique_ptr<HINSTANCE__, decltype(&FreeLibrary)> releaser(module, &FreeLibrary);
+	const FARPROC function = GetProcAddress(module, "t.run");
+	Assert::IsNotNull(reinterpret_cast<void*>(function));
+	Assert::AreEqual(0, reinterpret_cast<int32_t (*)()>(reinterpret_cast<void*>(function))(), option.c_str());
+	Assert::AreEqual(0, comReferences, option.c_str());
+	Assert::AreEqual(0, comObjects, option.c_str());
+}
+
+/// <summary>COM インタフェースを使うプログラムを、最適化の有無などを変えてコンパイルし、実行する。</summary>
+/// <param name="declarations">関数などの宣言。</param>
+/// <param name="body">run 関数の本体。正しくない場合に 0 以外を返す。</param>
+void assertCom(const std::string& declarations, const std::string& body)
+{
+	for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g " }) {
+		const TemporaryDirectory directory;
+		directory.write(L"t.y", "package t;\n" + std::string(comDeclarations) + declarations + "public func run(): int32 {\n" + body + "\n0 }\n");
+		const ProcessResult result = runCompiler(option + L"--target=dll t.y", directory);
+		Assert::AreEqual(0, result.exitCode, widen(result.error).c_str());
+		assertComRun(directory, option);
+	}
+}
+
+} // namespace
+
+/// <summary>y-lang から呼び出す。COM 参照が 1 つのオブジェクトを作る。</summary>
+extern "C" __declspec(dllexport) void* testCreateCom()
+{
+	return static_cast<IExample*>(new ComObject());
+}
+
+/// <summary>y-lang から呼び出す。解放していない COM 参照の数を返す。</summary>
+extern "C" __declspec(dllexport) int32_t testComReferences()
+{
+	return comReferences;
+}
+
+/// <summary>y-lang から呼び出す。最後に note に渡された値を返す。</summary>
+extern "C" __declspec(dllexport) int64_t testComNote()
+{
+	return comNote;
+}
+
+/// <summary>y-lang から呼び出す。IExample の IID かどうかを返す。</summary>
+extern "C" __declspec(dllexport) int32_t testIsExampleIid(const IID* iid)
+{
+	return *iid == exampleIid ? 1 : 0;
+}
+
+/// <summary>COM インタフェースのテスト。</summary>
+TEST_CLASS(ComTests)
+{
+public:
+	/// <summary>C++ の COM オブジェクトのメソッドを呼び出せること。小さな構造体も、隠しポインタで返ること。</summary>
+	TEST_METHOD(Calls)
+	{
+		assertCom("", "const $e: IExample = $create();\n"
+			"if (e.add(40, 2) != 42) { return 1; }\n"
+			"const p = e.pair(1.5f32, 2.5f32); if (p.a != 2.5f32 || p.b != 1.5f32) { return 2; }\n"
+			"const t = e.three({ a = 1i8, b = 2i8, c = 3i8 }); if (t.a != 3i8 || t.b != 2i8 || t.c != 1i8) { return 3; }\n"
+			"if (e.one({ a = 9u8 }).a != 10u8) { return 4; }\n"
+			"const d = e.big({ a = 5000000000i64, b = 4i8, c = 5i8 }, -1i8); if (d.a != 4999999999i64 || d.b != 5i8 || d.c != 4i8) { return 5; }\n"
+			"if (e.scale(3.0, 0.5f32) != 1.5) { return 6; }\n"
+			"e.note(-7i64); if (testComNote() != -7i64) { return 7; }\n"
+			"if (e.many(-1i8, 60000u16, 1.5f32, -2.5, -5000000000i64, com.pointer(e)) != 200u8) { return 8; }\n"
+			"if (testIsExampleIid(com.iid<IExample>()) != 1 || testIsExampleIid(com.iid<IOther>()) != 0) { return 9; }\n");
+	}
+
+	/// <summary>組み込み操作と、COM 参照の数。</summary>
+	TEST_METHOD(References)
+	{
+		assertCom("internal func take($e: IExample) { }\n"
+			"internal func borrow(e: IExample): int32 { e.add(testComReferences(), 0) }\n"
+			"internal func $pass($e: IExample, $f: IExample, first: bool): IExample { if (first) $e else $f }\n",
+			"if (testComReferences() != 0) { return 1; }\n"
+			"if (true) { const $e: IExample = $create(); if (testComReferences() != 1 || borrow(e) != 1) { return 2; } }\n"
+			"if (testComReferences() != 0) { return 3; }\n"
+			// 0 は null になる
+			"if (true) { const $n: IExample? = com.adopt<IExample>(cast<handle>(0)); const b: IExample? = com.borrow<IExample>(cast<handle>(0)); if (n is not null || b is not null) { return 4; } }\n"
+			"var $e: IExample = $create(); const $f: IExample = com.addRef<IExample>(e); if (testComReferences() != 2 || com.pointer(e) != com.pointer(f)) { return 5; }\n"
+			"const b: IExample? = com.borrow<IExample>(com.pointer(e)); if (b is null) { return 6; } if (b.add(1, 1) != 2 || testComReferences() != 2) { return 7; }\n"
+			// 置き換え、移動、式の途中の値
+			"e = $create(); if (testComReferences() != 2 || com.pointer(e) == com.pointer(f)) { return 8; }\n"
+			"take($e); if (testComReferences() != 1) { return 9; }\n"
+			"if (create().add(1, 2) != 3) { return 10; } if (testComReferences() != 1) { return 16; }\n"
+			"take(com.addRef<IExample>(f)); if (testComReferences() != 1) { return 11; }\n"
+			"if (true) { const $g: IExample = $pass($create(), com.addRef<IExample>(f), false); if (testComReferences() != 2 || com.pointer(g) != com.pointer(f)) { return 12; } }\n"
+			"if (true) { var $x: IExample? = null; var $y: IExample? = com.addRef<IExample>(f); x $$ y; if (x is null || y is not null || testComReferences() != 2) { return 13; } }\n"
+			"for (var i: int32 = 0; i < 3; ++i) { const $l: IExample? = if (i == 1) null else com.adopt<IExample>(testCreateCom()); if (i == 0) { continue; } if (testComReferences() != (if (i == 1) 1 else 2)) { return 14; } }\n"
+			"if (testComReferences() != 1) { return 15; }\n");
+	}
+
+	/// <summary>QueryInterface。失敗した場合は、出力先が 0 になること。</summary>
+	TEST_METHOD(Query)
+	{
+		assertCom("", "const $e: IExample = $create(); var raw: handle = cast<handle>(1);\n"
+			"if (com.query<IOther>(e, addressof(raw)) != 0 || testComReferences() != 2) { return 1; }\n"
+			"if (true) { const $o: IOther? = com.adopt<IOther>(raw); if (o is null) { return 2; } if (o.twice(21i64) != 42i64 || com.pointer(o) == com.pointer(e)) { return 3; }\n"
+			"var back: handle = cast<handle>(0); if (com.query<IExample>(o, addressof(back)) != 0 || back != com.pointer(e)) { return 4; } const $b: IExample? = com.adopt<IExample>(back); }\n"
+			"if (testComReferences() != 1) { return 5; }\n"
+			"if (com.query<IMissing>(e, addressof(raw)) >= 0 || raw != cast<handle>(0)) { return 6; }\n");
+	}
+
+	/// <summary>例外と finally で有効範囲を抜けるときに、1 回だけ解放すること。</summary>
+	TEST_METHOD(Exceptions)
+	{
+		assertCom("internal func fail(): int32 { throw<Exception> new(); }\n"
+			"internal func two($a: IExample, n: int32) { }\n"
+			"internal func $leave(): IExample { const $e: IExample = $create(); try { return $e; } finally { fail(); } }\n"
+			"internal func $keep(): IExample { const $e: IExample = $create(); try { return $e; } finally { testComReferences(); } }\n",
+			"try { const $e: IExample = $create(); e.add(1, fail()); return 1; } catch { }\n"
+			"if (testComReferences() != 0) { return 2; }\n"
+			"try { two($create(), fail()); return 3; } catch { }\n"
+			"if (testComReferences() != 0) { return 4; }\n"
+			"try { const $e: IExample = $leave(); return 5; } catch { }\n"
+			"if (testComReferences() != 0) { return 6; }\n"
+			"if (true) { const $e: IExample = $keep(); if (testComReferences() != 1) { return 7; } }\n"
+			"const $v: IExample = try { $create() } finally { testComReferences(); }; if (testComReferences() != 1) { return 8; }\n");
+	}
+
+	/// <summary>クラスのプロパティが COM 参照を所有すること。</summary>
+	TEST_METHOD(Properties)
+	{
+		assertCom("public interface Source { prop e: IExample { get; } prop last: IExample?; }\n"
+			"public class Holder: Source { public prop $e: IExample; public prop $last: IExample? = null; public prop $plain: IExample? = null; public Holder($e: IExample) { this.e = $e; } }\n",
+			"if (true) { const $h: Holder = new($create()); const s: Source = h; if (testComReferences() != 1 || s.e.add(2, 3) != 5) { return 1; }\n"
+			"h.last = $create(); h.last = com.addRef<IExample>(s.e); h.plain = $create(); if (testComReferences() != 3) { return 2; }\n"
+			"h.plain = null; if (testComReferences() != 2) { return 3; } }\n"
+			"if (testComReferences() != 0) { return 4; }\n");
+	}
+
+	/// <summary>別の DLL で宣言した COM インタフェースを使えること。</summary>
+	TEST_METHOD(Library)
+	{
+		for (const std::wstring option : { L"-O0 ", L"-O2 " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"lib.y", "package lib;\n" + std::string(comDeclarations) + "public class Holder { public prop $e: IExample; public Holder($e: IExample) { this.e = $e; } }\n");
+			const ProcessResult library = runCompiler(option + L"--target=dll lib.y", directory);
+			Assert::AreEqual(0, library.exitCode, widen(library.error).c_str());
+			directory.write(L"t.y", "package t; using lib;\n"
+				"internal class Mine: Holder { public Mine($e: IExample): base($e) { } }\n"
+				"public func run(): int32 { const $h: Mine = new($create()); const $e: IExample = $create(); if (e.pair(1.0f32, 2.0f32).a != 2.0f32 || h.e.add(1, 2) != 3) { return 1; }\n"
+				"var raw: handle = cast<handle>(0); if (com.query<IOther>(e, addressof(raw)) != 0) { return 2; } const $o: IOther? = com.adopt<IOther>(raw); if (o is null) { return 3; } if (o.twice(4i64) != 8i64) { return 4; } 0 }\n");
+			const ProcessResult result = runCompiler(option + L"--target=dll -r lib.dll t.y", directory);
+			Assert::AreEqual(0, result.exitCode, widen(result.error).c_str());
+			assertComRun(directory, option);
+		}
 	}
 };
 

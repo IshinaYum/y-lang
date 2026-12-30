@@ -701,9 +701,13 @@ public:
 		Assert::IsTrue(position != std::string::npos);
 
 		std::string content = library;
-		content[position + 8] = 6; // majorVersion
-		directory.write(L"version.dll", content);
-		assertFailure(3, "対応していません", L"-r version.dll main.y", directory);
+		// 5 は、例外処理に対応していないコンパイラが作ったもの
+		for (const char version : { 1, 5, 7 }) {
+			content[position + 8] = version; // majorVersion
+			directory.write(L"version.dll", content);
+			assertFailure(3, "対応していません", L"-r version.dll main.y", directory);
+			assertFailure(3, "対応していません", L"--check -r version.dll main.y", directory);
+		}
 		content = library;
 		content[position + 12] ^= 1; // totalLength
 		directory.write(L"broken.dll", content);

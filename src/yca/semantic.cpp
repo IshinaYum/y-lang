@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "builtin.h"
 #include "types.h"
 
 namespace yca {
@@ -24,7 +25,7 @@ constexpr int maxDepth = 512;
 
 constexpr std::string_view entrypointName = "entrypoint";
 
-/// <summary>関数・構造体・列挙・クラス・インタフェースの定義。外部関数、クラスのメソッド・関数・コンストラクタと、参照する DLL の定義を含む。</summary>
+/// <summary>関数・構造体・列挙・クラス・インタフェース・COM インタフェースの定義。外部関数、クラスのメソッド・関数・コンストラクタと、参照する DLL の定義を含む。</summary>
 struct Definition {
 	/// <summary>構文木のノード。</summary>
 	Node* node = nullptr;
@@ -143,8 +144,8 @@ struct Branches {
 struct Assignments {
 	/// <summary>名前ごとの、関数の中での順番。小さい順に並べる。</summary>
 	std::unordered_map<std::string_view, std::vector<size_t>> names;
-	/// <summary>繰り返しの文ごとの、その中にある順番の範囲。終わりの値は範囲に含まない。</summary>
-	std::unordered_map<const Node*, std::pair<size_t, size_t>> loops;
+	/// <summary>繰り返しの文・Try・Catch・Finally ごとの、その中にある順番の範囲。終わりの値は範囲に含まない。Try の場合は、try ブロックの範囲。</summary>
+	std::unordered_map<const Node*, std::pair<size_t, size_t>> ranges;
 };
 
 /// <summary>2 つの経路が合わさった後の状態を返す。どちらかで使えないものは、使えない。null でないことは、両方で確認したものだけを残す。</summary>
@@ -167,6 +168,18 @@ struct Loop {
 	FlowState breakState{ false, {} };
 	/// <summary>continue で進んだ後の状態。</summary>
 	FlowState continueState{ false, {} };
+};
+
+/// <summary>調べている途中の、finally のある try 文。外に出る経路の状態を、finally を調べ終わるまで保留する。</summary>
+struct PendingExits {
+	/// <summary>try 文を囲む繰り返しの数。</summary>
+	size_t loopDepth = 0;
+	/// <summary>外側の繰り返しへの break の状態。</summary>
+	FlowState breakState{ false, {} };
+	/// <summary>外側の繰り返しへの continue の状態。</summary>
+	FlowState continueState{ false, {} };
+	/// <summary>return の状態。コンストラクタの場合だけ使う。</summary>
+	FlowState returnState{ false, {} };
 };
 
 /// <summary>オブジェクトを受け取る側。</summary>
@@ -197,7 +210,8 @@ enum class FlowKind {
 	Break,    // break で終わる
 	Continue, // continue で終わる
 	Return,   // return で終わる
-	Endless,  // break の無い loop で終わる
+	Endless,  // break の無い loop か、すべての経路が途中で抜ける try で終わる
+	Throw,    // throw で終わる
 };
 
 /// <summary>文やブロックの結果。</summary>
@@ -210,10 +224,16 @@ struct Flow {
 	FlowKind uniformExit = FlowKind::None;
 };
 
-/// <summary>break・continue・return で終わるかどうかを返す。</summary>
+/// <summary>break・continue・return・throw で終わるかどうかを返す。</summary>
 bool isExit(FlowKind kind)
 {
-	return kind == FlowKind::Break || kind == FlowKind::Continue || kind == FlowKind::Return;
+	return kind == FlowKind::Break || kind == FlowKind::Continue || kind == FlowKind::Return || kind == FlowKind::Throw;
+}
+
+/// <summary>次の文に進まずに終わるかどうかを返す。</summary>
+bool endsPath(FlowKind kind)
+{
+	return isExit(kind) || kind == FlowKind::Endless;
 }
 
 /// <summary>右側の式を評価しないことがある演算子かどうかを返す。</summary>
@@ -309,7 +329,7 @@ uint32_t accessRange(Access access)
 /// <summary>型の宣言の使用箇所に付ける、トークンの種類を返す。</summary>
 TokenKind typeTokenKind(const Node& declaration)
 {
-	return isStruct(declaration) ? TokenKind::Struct : isEnum(declaration) ? TokenKind::Enum : isInterface(declaration) ? TokenKind::Interface : TokenKind::Class;
+	return isStruct(declaration) ? TokenKind::Struct : isEnum(declaration) ? TokenKind::Enum : isInterface(declaration) || isComInterface(declaration) ? TokenKind::Interface : TokenKind::Class;
 }
 
 /// <summary>DLL の名前が同じかどうかを返す。ASCII の大文字と小文字は区別しない。</summary>
@@ -323,12 +343,13 @@ bool isSameLibrary(std::string_view left, std::string_view right)
 /// <remarks>継承元のある DLL だけを作り直した場合は、重なることがある。</remarks>
 bool isLaidOutAfter(const Node& declaration, const Node& base)
 {
+	const uint64_t size = base.kind == NodeKind::Class ? builtinObjectSize : base.integerValue;
 	const std::vector<Node*>& types = declaration.children[0]->children;
 	const bool areTablesAfter = std::all_of(types.begin(), types.end(), [&](const Node* type) {
-		return type->type.kind != ValueType::Interface || type->integerValue >= base.integerValue;
+		return type->type.kind != ValueType::Interface || type->integerValue >= size;
 	});
-	return areTablesAfter && declaration.integerValue >= base.integerValue && std::all_of(declaration.children.begin() + 1, declaration.children.end(), [&](const Node* member) {
-		return !isProperty(*member) || member->has(NodeFlagAccessor) || member->has(NodeFlagStatic) || member->integerValue >= base.integerValue;
+	return areTablesAfter && declaration.integerValue >= size && std::all_of(declaration.children.begin() + 1, declaration.children.end(), [&](const Node* member) {
+		return !isProperty(*member) || member->has(NodeFlagAccessor) || member->has(NodeFlagStatic) || member->integerValue >= size;
 	});
 }
 
@@ -398,7 +419,22 @@ std::string quoted(Type type)
 /// <summary>メッセージに書く、クラスまたはインタフェースの種類と名前を返す。</summary>
 std::string quotedObject(Type type)
 {
-	return (type.kind == ValueType::Interface ? "インタフェース " : type.kind == ValueType::Array ? "配列 " : "クラス ") + quoted(type);
+	return (type.kind == ValueType::Interface ? "インタフェース " : type.kind == ValueType::ComInterface ? "COM インタフェース " : type.kind == ValueType::Array ? "配列 " : "クラス ") + quoted(type);
+}
+
+/// <summary>IID の表記を調べ、小文字にして返す。8-4-4-4-12 桁の 16 進数ではない場合は空。</summary>
+std::optional<std::string> normalizeIid(std::string_view text)
+{
+	constexpr std::string_view shape = "00000000-0000-0000-0000-000000000000";
+	if (text.size() != shape.size()) return std::nullopt;
+	std::string result(text);
+	for (size_t i = 0; i < shape.size(); ++i) {
+		char& c = result[i];
+		if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
+		const bool isDigit = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+		if (shape[i] == '-' ? c != '-' : !isDigit) return std::nullopt;
+	}
+	return result;
 }
 
 /// <summary>意味解析器。</summary>
@@ -413,14 +449,21 @@ public:
 	/// <summary>解析する。</summary>
 	void run()
 	{
+		// 同じ名前の定義を、利用者のソースの誤りとして報告するために、組み込みクラスを先に登録する
+		visiblePackages_.resize(sources_.size());
+		sourceIndex_ = sources_.size() - 1;
+		collectDeclarations();
+		exception_ = packages_.at(builtinPackage).at(exceptionClassName)->node;
 		collectReferences();
-		for (sourceIndex_ = 0; sourceIndex_ < sources_.size(); ++sourceIndex_) {
+		for (sourceIndex_ = 0; sourceIndex_ + 1 < sources_.size(); ++sourceIndex_) {
 			collectDeclarations();
 		}
 		resolveEnums();
 		resolveStructures();
 		resolveBaseClasses();
+		checkInterfaceIdentifiers();
 		for (Definition& definition : definitions_) {
+			if (definition.node->kind == NodeKind::ComInterface) resolveComInterface(definition);
 			if (definition.node->kind == NodeKind::Class || definition.node->kind == NodeKind::Interface) resolveClass(definition);
 			if (definition.node->kind == NodeKind::Function || definition.node->kind == NodeKind::ExternFunction) {
 				resolveSignature(definition, definition.node->access == Access::Public);
@@ -494,7 +537,7 @@ private:
 					definition.node = node;
 					definition.missingLibrary = missingLibraryOf(*node);
 					if (isFunction(definition)) readSignature(definition);
-					if (isClass(*node) || isInterface(*node)) collectReferencedMembers(*node);
+					if (isClass(*node) || isInterface(*node) || isComInterface(*node)) collectReferencedMembers(*node);
 					const auto [existing, inserted] = definitions.emplace(node->text, ReferencedDefinition{ &definition, reference.ast.root->text });
 					if (!inserted) existing->second.isAmbiguous = true;
 				}
@@ -576,6 +619,8 @@ private:
 				if (isNullable && !isObject(external.node->type)) external.node->type = ValueType::Unknown;
 				external.node->type.isNullable = isNullable && external.node->type != ValueType::Unknown;
 				if (external.isOwner ? !isObject(external.node->type) : external.isElement && isObject(external.node->type)) external.node->type = ValueType::Unknown;
+				// 配列の要素には使えない、COM インタフェースに変わったもの
+				if (external.isOwnedElement && external.node->type.kind == ValueType::ComInterface) external.node->type = ValueType::Unknown;
 				if (external.node->type == ValueType::Unknown) missing.emplace(external.node, external.library);
 			}
 			for (const Node* package : reference.ast.root->children) {
@@ -645,9 +690,14 @@ private:
 		return missing;
 	}
 
-	/// <summary>別の DLL の型を、参照する DLL から探す。無い場合は Unknown を返す。</summary>
+	/// <summary>別の DLL の型を、参照する DLL または組み込みクラスから探す。無い場合は Unknown を返す。</summary>
 	Type findExternalType(const ExternalType& external) const
 	{
+		if (external.library.empty()) {
+			const std::vector<Node*>& classes = sources_.back().ast.root->children;
+			const auto found = std::find_if(classes.begin(), classes.end(), [&](const Node* node) { return node->kind == NodeKind::Class && node->text == external.name; });
+			return Type(ValueType::Class, **found);
+		}
 		for (const Reference& reference : references_) {
 			if (!isSameLibrary(reference.ast.root->text, external.library)) continue;
 			for (const Node* package : reference.ast.root->children) {
@@ -678,12 +728,12 @@ private:
 				visible.push_back(child->text);
 			}
 		}
-		visiblePackages_.push_back(std::move(visible));
+		visiblePackages_[sourceIndex_] = std::move(visible);
 
 		Package& package = packages_[packageName];
 		for (Node* child : root.children) {
 			if (child->kind == NodeKind::Function || child->kind == NodeKind::Struct || child->kind == NodeKind::Enum || child->kind == NodeKind::Class
-				|| child->kind == NodeKind::Interface) {
+				|| child->kind == NodeKind::Interface || child->kind == NodeKind::ComInterface) {
 				declare(packageName, package, *child);
 			} else if (child->kind == NodeKind::ImportDeclaration) {
 				for (Node* function : child->children) {
@@ -813,6 +863,8 @@ private:
 			if (type == ValueType::Unknown) continue;
 			if (type.isNullable) {
 				report(ErrorCode::InvalidNullableType, base->position, "継承元に '?' は付けられません");
+			} else if (type.kind == ValueType::ComInterface) {
+				report(ErrorCode::InvalidComInheritance, base->position, quotedObject(type) + " は、クラスと通常のインタフェースの継承元には使えません");
 			} else if (!isClassOrInterface(type) || (isInterfaceNode && type.kind == ValueType::Class)) {
 				report(ErrorCode::TypeNotFound, base->position, "継承元の " + quoted(type) + (isInterfaceNode ? " はインタフェースではありません" : " はクラスまたはインタフェースではありません"));
 			} else if (type.kind == ValueType::Class && base != bases.front()) {
@@ -941,6 +993,78 @@ private:
 				break;
 			}
 		}
+	}
+
+	/// <summary>すべての COM インタフェースの、IID の表記と重複を調べる。参照する DLL どうしの重複は、直せないので報告しない。</summary>
+	void checkInterfaceIdentifiers()
+	{
+		std::unordered_map<std::string_view, const Node*> identifiers;
+		for (const Definition& definition : definitions_) {
+			Node& node = *definition.node;
+			if (node.kind == NodeKind::ComInterface) {
+				sourceIndex_ = definition.sourceIndex;
+				const std::optional<std::string> iid = normalizeIid(node.detail);
+				if (!iid) {
+					report(ErrorCode::InvalidComIid, node.detailPosition, "IID '" + node.detail + "' は、波かっこのない 8-4-4-4-12 桁の 16 進数の表記ではありません");
+					continue;
+				}
+				node.detail = *iid;
+			}
+			if (!isComInterface(node)) continue;
+			const auto [existing, inserted] = identifiers.emplace(node.detail, &node);
+			if (!inserted && node.kind == NodeKind::ComInterface) {
+				report(ErrorCode::DuplicateComIid, node.detailPosition, "IID '" + node.detail + "' は、COM インタフェース '" + existing->second->text + "' で既に使われています");
+			}
+		}
+	}
+
+	/// <summary>COM インタフェースのメソッドの、名前と型を調べる。</summary>
+	void resolveComInterface(const Definition& definition)
+	{
+		sourceIndex_ = definition.sourceIndex;
+		const Node& node = *definition.node;
+		ClassInfo& info = classes_[&node];
+		for (size_t i = 1; i < node.children.size(); ++i) {
+			Node& member = *node.children[i];
+			if (member.kind != NodeKind::InterfaceMethod) continue;
+			memberClasses_.emplace(&member, &node);
+			if (isUnknownMethodName(member.text)) {
+				report(ErrorCode::InvalidComMember, member.namePosition, "IUnknown のメソッド '" + member.text + "' は、com interface に宣言できません。vtable の先頭に必ずあります");
+			} else if (!info.members.emplace(member.text, &member).second) {
+				report(ErrorCode::InvalidComMember, member.namePosition, "メソッド '" + member.text + "' は、同じ com interface の中で既に宣言されています。オーバーロードはできません");
+			}
+			Definition& method = memberDefinitions_.emplace_back();
+			method.node = &member;
+			method.sourceIndex = definition.sourceIndex;
+			methods_.emplace(&member, &method);
+			resolveComMethod(method, node.access == Access::Public && member.access == Access::Public);
+		}
+	}
+
+	/// <summary>COM メソッドの引数と戻り値の型を決める。</summary>
+	/// <param name="method">対象の定義。</param>
+	/// <param name="isExposed">別のコンパイル単位から参照できるかどうか。</param>
+	void resolveComMethod(Definition& method, bool isExposed)
+	{
+		const Node& node = *method.node;
+		const auto resolve = [&](Node& typeNode) {
+			const Type type = resolveType(typeNode);
+			checkExposure(isExposed, node, typeNode);
+			if (!isComAbiType(type)) {
+				report(ErrorCode::InvalidComMethodType, typeNode.position, "COM メソッドの引数と戻り値の型に " + quoted(type)
+					+ " は使えません。使えるのは、整数、浮動小数、handle と、それらだけをフィールドに持つ構造体です");
+			}
+			return type;
+		};
+		for (Node* parameter : node.children[0]->children) {
+			parameter->type = resolve(*parameter->children[0]);
+			method.parameters.push_back(parameter->type);
+			if (parameter->has(NodeFlagOwner)) {
+				report(ErrorCode::InvalidComMember, parameter->namePosition, "COM メソッドの引数 '" + parameter->text + "' の名前に '$' は付けられません");
+			}
+		}
+		if (node.children[1]) method.returnType = resolve(*node.children[1]);
+		checkParameterNames(node);
 	}
 
 	/// <summary>プロパティ・メソッド・関数の名前を登録する。</summary>
@@ -1149,7 +1273,12 @@ private:
 		node.type = ValueType::Unknown;
 		std::optional<Type> type = findType(resolveAlias(node.text));
 		if (!type) {
-			const DefinitionMatch match = findVisible(node.text);
+			// パッケージ名の付いた名前は、例外の型だけに書ける
+			const size_t dot = node.text.rfind('.');
+			const bool isQualified = dot != std::string::npos;
+			const std::string_view packageName = std::string_view(node.text).substr(0, isQualified ? dot : 0);
+			const std::string_view name = std::string_view(node.text).substr(isQualified ? dot + 1 : 0);
+			const DefinitionMatch match = isQualified ? findDefinition(packageName, name) : findVisible(name);
 			if (match.isAmbiguous) {
 				reportAmbiguous(node, node.text);
 				return node.type;
@@ -1159,7 +1288,7 @@ private:
 				const Node& declaration = *match.definition->node;
 				classify(node, typeTokenKind(declaration));
 				type = declaredType(declaration);
-			} else if (!match.definition && isInternalOfVisible(node.text)) {
+			} else if (!match.definition && (isQualified ? isInternalOfReference(packageName, name) : isInternalOfVisible(name))) {
 				reportInaccessible(node, node.text);
 				return node.type;
 			}
@@ -1185,6 +1314,10 @@ private:
 		const Type type = resolveType(element);
 		if (type == ValueType::Unknown) return node.type;
 		const bool isOwner = element.has(NodeFlagOwner);
+		if (type.kind == ValueType::ComInterface) {
+			report(ErrorCode::ComInterfaceElement, element.position, "配列の要素の型に、" + quotedObject(type) + " は使えません");
+			return node.type;
+		}
 		if (isObject(type) && !isOwner) {
 			report(ErrorCode::ElementWithoutOwner, element.position, "配列の要素の型が" + quotedObject(type) + " の場合は、array<$" + typeName(type) + "> のように '$' が必要です");
 		} else if (isOwner && !isObject(type)) {
@@ -1231,7 +1364,7 @@ private:
 	/// <summary>entrypoint の数と宣言を調べる。</summary>
 	void checkEntrypoints()
 	{
-		if (entrypoints_.empty() && options_.requireEntrypoint != 0 && !sources_.empty()) {
+		if (entrypoints_.empty() && options_.requireEntrypoint != 0 && !sources_.front().isBuiltin) {
 			// 対応する位置が無いので、最初のソースの先頭とする
 			sourceIndex_ = 0;
 			report(ErrorCode::MissingEntrypoint, {}, "entrypoint 関数がありません");
@@ -1264,6 +1397,11 @@ private:
 		scopes_.clear();
 		scopes_.emplace_back();
 		loops_.clear();
+		pendingExits_.clear();
+		finallyLoops_.clear();
+		catches_.clear();
+		moves_.clear();
+		tryDepth_ = 0;
 		assignments_ = {};
 		state_ = {};
 		exitState_ = { false, {} };
@@ -1296,7 +1434,7 @@ private:
 		const Flow flow = checkBlock(block, function.returnType);
 		if (flow.kind == FlowKind::Value) {
 			checkReturnValue(*block.children.back(), flow.type);
-		} else if (function.returnType != ValueType::None && flow.kind != FlowKind::Return && flow.kind != FlowKind::Endless) {
+		} else if (function.returnType != ValueType::None && !endsPath(flow.kind)) {
 			// 最後の文の位置とする。文が無い場合は閉じかっこの位置
 			const SourcePosition& position = block.children.empty() ? block.namePosition : block.children.back()->position;
 			report(ErrorCode::MissingReturnValue, position, "戻り値の型がある関数の末尾に、値がありません");
@@ -1516,6 +1654,11 @@ private:
 		case NodeKind::Return:
 			checkReturn(node);
 			return { FlowKind::Return };
+		case NodeKind::Throw:
+			checkThrow(node);
+			return { FlowKind::Throw };
+		case NodeKind::Try:
+			return checkTry(node, expected);
 		case NodeKind::Error:
 			return { FlowKind::Value, ValueType::Unknown };
 		default:
@@ -1658,7 +1801,7 @@ private:
 		return branches;
 	}
 
-	/// <summary>関数の中で代入または交換をしている変数を集める。繰り返しを調べる前に、その中で変わる変数を知るために使う。</summary>
+	/// <summary>関数の中で代入または交換をしている変数を集める。繰り返しや try を調べる前に、その中で変わる変数を知るために使う。</summary>
 	/// <remarks>構文木が深い場合があるので、再帰を使わない。</remarks>
 	void collectAssignments(Node& body)
 	{
@@ -1670,11 +1813,11 @@ private:
 			stack.pop_back();
 			if (!node) continue;
 			if (step == Step::Begin) {
-				assignments_.loops[node].first = count;
+				assignments_.ranges[node].first = count;
 				continue;
 			}
 			if (step == Step::End) {
-				assignments_.loops[node].second = count;
+				assignments_.ranges[node].second = count;
 				continue;
 			}
 			if (node->kind == NodeKind::Assignment || node->kind == NodeKind::Swap) {
@@ -1683,24 +1826,29 @@ private:
 					if (target.kind == NodeKind::Name) assignments_.names[target.text].push_back(count++);
 				}
 			}
-			const bool isLoop = node->kind == NodeKind::While || node->kind == NodeKind::Loop || node->kind == NodeKind::For;
-			if (isLoop) stack.emplace_back(node, Step::End);
+			const bool isTry = node->kind == NodeKind::Try;
+			const bool hasRange = isTry || node->kind == NodeKind::While || node->kind == NodeKind::Loop || node->kind == NodeKind::For
+				|| node->kind == NodeKind::Catch || node->kind == NodeKind::Finally;
+			if (hasRange && !isTry) stack.emplace_back(node, Step::End);
 			for (size_t i = node->children.size(); i > 0; --i) {
 				// for の初期化は 1 回だけなので、繰り返す範囲に含めない
-				if (isLoop && node->kind == NodeKind::For && i == 1) stack.emplace_back(node, Step::Begin);
+				if (node->kind == NodeKind::For && i == 1) stack.emplace_back(node, Step::Begin);
+				if (isTry && i == 1) stack.emplace_back(node, Step::End);
 				stack.emplace_back(node->children[i - 1], Step::Visit);
 			}
-			if (isLoop && node->kind != NodeKind::For) stack.emplace_back(node, Step::Begin);
+			if (hasRange && node->kind != NodeKind::For) stack.emplace_back(node, Step::Begin);
 		}
 	}
 
-	/// <summary>繰り返しの始まりで、その中で代入または交換をする変数を、null でないことを確認していない状態にする。</summary>
-	void forgetAssigned(const Node& loop)
+	/// <summary>繰り返しや try などの中で代入または交換をする変数を、null でないことを確認していない状態にする。</summary>
+	/// <param name="state">変更する状態。</param>
+	/// <param name="range">繰り返しの文・Try・Catch・Finally。Try の場合は、try ブロックだけを対象にする。</param>
+	void forgetAssigned(FlowState& state, const Node& range) const
 	{
-		if (state_.confirmed.empty()) return;
-		const auto found = assignments_.loops.find(&loop);
-		std::erase_if(state_.confirmed, [&](const auto& item) {
-			if (found == assignments_.loops.end()) return true;
+		if (state.confirmed.empty()) return;
+		const auto found = assignments_.ranges.find(&range);
+		std::erase_if(state.confirmed, [&](const auto& item) {
+			if (found == assignments_.ranges.end()) return true;
 			const auto name = assignments_.names.find(item.first->text);
 			if (name == assignments_.names.end()) return false;
 			const auto [first, last] = found->second;
@@ -1730,7 +1878,7 @@ private:
 	{
 		for (const auto& [declaration, item] : state_.items) {
 			if (!state_.isReachable || start.items.contains(declaration)) continue;
-			report(ErrorCode::MoveInLoop, item.position, "'" + declaration->text + "' の所有権を移したまま、次の繰り返しに進むことがあります");
+			report(ErrorCode::MoveInLoop, item.position, ownerName(*declaration) + " の所有権を移したまま、次の繰り返しに進むことがあります");
 			// 同じ原因のエラーを、繰り返しの後で報告しない
 			exit.items.erase(declaration);
 			loop.breakState.items.erase(declaration);
@@ -1741,7 +1889,7 @@ private:
 	/// <summary>while 文を調べる。</summary>
 	void checkWhile(Node& node)
 	{
-		forgetAssigned(node);
+		forgetAssigned(state_, node);
 		const FlowState start = state_;
 		Branches branches = checkCondition(*node.children[0]);
 		state_ = std::move(branches.whenTrue);
@@ -1752,7 +1900,7 @@ private:
 	/// <summary>loop 文を調べる。</summary>
 	Flow checkLoop(Node& node)
 	{
-		forgetAssigned(node);
+		forgetAssigned(state_, node);
 		const FlowState start = state_;
 		Loop loop = checkLoopBody(*node.children[0]);
 		const bool hasBreak = loop.hasBreak;
@@ -1779,7 +1927,7 @@ private:
 				checkDiscarded(*initializer);
 			}
 		}
-		forgetAssigned(node);
+		forgetAssigned(state_, node);
 		const FlowState start = state_;
 		FlowState exit{ false, {} };
 		if (node.children[1]) {
@@ -1800,15 +1948,33 @@ private:
 		if (loops_.empty()) {
 			report(ErrorCode::JumpOutsideLoop, node.position, std::string(isBreak ? "break" : "continue") + " が繰り返しの中にありません");
 		} else {
-			Loop& loop = loops_.back();
-			loop.hasBreak = loop.hasBreak || isBreak;
-			FlowState state = state_;
-			leaveScope(state, loop.scope);
-			FlowState& target = isBreak ? loop.breakState : loop.continueState;
-			target = join(std::move(target), std::move(state));
+			loops_.back().hasBreak = loops_.back().hasBreak || isBreak;
+			if (!finallyLoops_.empty() && finallyLoops_.back() == loops_.size()) {
+				report(ErrorCode::JumpFromFinally, node.position, std::string("finally の外の繰り返しに対する ") + (isBreak ? "break" : "continue") + " は書けません");
+			} else {
+				addJump(isBreak, state_);
+			}
 		}
 		state_.isReachable = false;
 		return { isBreak ? FlowKind::Break : FlowKind::Continue };
+	}
+
+	/// <summary>break または continue で最も内側の繰り返しに進む状態を加える。途中に finally がある場合は、それを調べ終わるまで保留する。</summary>
+	void addJump(bool isBreak, FlowState state)
+	{
+		Loop& loop = loops_.back();
+		const bool isPending = !pendingExits_.empty() && pendingExits_.back().loopDepth == loops_.size();
+		FlowState& target = isPending ? (isBreak ? pendingExits_.back().breakState : pendingExits_.back().continueState) : (isBreak ? loop.breakState : loop.continueState);
+		leaveScope(state, loop.scope);
+		target = join(std::move(target), std::move(state));
+	}
+
+	/// <summary>コンストラクタの return の状態を加える。途中に finally がある場合は、それを調べ終わるまで保留する。</summary>
+	void addReturn(const FlowState& state)
+	{
+		if (body_ != BodyKind::Constructor) return;
+		FlowState& target = pendingExits_.empty() ? exitState_ : pendingExits_.back().returnState;
+		target = join(std::move(target), state);
 	}
 
 	/// <summary>return 文を調べる。</summary>
@@ -1819,8 +1985,234 @@ private:
 		} else if (function_->returnType != ValueType::None) {
 			report(ErrorCode::MissingReturnValue, node.position, "戻り値の型がある関数の return に、値がありません");
 		}
-		if (body_ == BodyKind::Constructor) exitState_ = join(std::move(exitState_), state_);
+		if (!finallyLoops_.empty()) {
+			report(ErrorCode::JumpFromFinally, node.position, "finally の中に return は書けません");
+		} else {
+			addReturn(state_);
+		}
 		state_.isReachable = false;
+	}
+
+	/// <summary>throw 文を調べる。</summary>
+	void checkThrow(Node& node)
+	{
+		if (Node* const type = node.children[1]) resolveExceptionType(*type);
+		if (Node* const value = node.children[0]) {
+			checkThrownValue(*value, node.children[1]);
+		} else if (catches_.empty() || !catches_.back()) {
+			report(ErrorCode::RethrowOutsideCatch, node.position, "式のない throw は、catch ブロックの中だけで使えます");
+		} else {
+			// 捕捉した例外の所有権を移すものとして扱う
+			const auto& [caught, scope] = *catches_.back();
+			node.declaration = caught;
+			if (state_.isReachable && state_.items.contains(caught)) {
+				report(ErrorCode::UsedAfterMove, node.position, "捕捉した例外は、所有権を移した後なので、もう一度送出できません");
+			}
+			moveOwner(*caught, { node.position, scope });
+		}
+		state_.isReachable = false;
+	}
+
+	/// <summary>throw で送出する式を調べる。</summary>
+	/// <param name="value">式。</param>
+	/// <param name="type">throw に指定した型。省略した場合は nullptr。</param>
+	void checkThrownValue(Node& value, const Node* type)
+	{
+		const bool isNewWithoutType = !type && withoutParentheses(value).kind == NodeKind::New;
+		if (isNewWithoutType) {
+			report(ErrorCode::NewTypeUnknown, value.position, "生成する例外クラスが決まりません。throw<型名> new(...) と書きます");
+		}
+		const Type thrown = checkValue(value, type ? type->type : isNewWithoutType ? Type(ValueType::Unknown) : Type());
+		if (thrown == ValueType::Unknown) return;
+		if (!isException(withoutNull(thrown))) {
+			reportNotException(value.position, thrown);
+			return;
+		}
+		if (thrown.isNullable) {
+			Node& inner = withoutParentheses(value);
+			reportPossiblyNull(value.position, inner.kind == NodeKind::Move ? *inner.children[0] : inner);
+			return;
+		}
+		checkReceiver(value, Receiver::OwnerVariable);
+	}
+
+	/// <summary>throw または catch に指定した型を決める。例外クラスでない場合は報告し、Unknown にする。</summary>
+	void resolveExceptionType(Node& node)
+	{
+		const Type type = resolveType(node);
+		if (type == ValueType::Unknown || isException(type)) return;
+		reportNotException(node.position, type);
+		node.type = ValueType::Unknown;
+	}
+
+	/// <summary>Exception またはその派生クラスかどうかを返す。</summary>
+	bool isException(Type type) const
+	{
+		return type.kind == ValueType::Class && isSameOrDerived(*type.declaration, *exception_);
+	}
+
+	/// <summary>例外クラスではない型を、例外として使っていることを報告する。</summary>
+	void reportNotException(const SourcePosition& position, Type type)
+	{
+		report(ErrorCode::NotException, position, "型 " + quoted(type) + " は、system.Exception でもその派生クラスでもないので、例外として使えません");
+	}
+
+	/// <summary>try 文または try 式を調べる。</summary>
+	/// <param name="node">Try のノード。</param>
+	/// <param name="expected">try の値を受け取る型。決まらない場合は None。</param>
+	Flow checkTry(Node& node, Type expected)
+	{
+		const DepthGuard guard(depth_);
+		Node& block = *node.children[0];
+		Node* const last = node.children.back();
+		Node* const cleanup = last->kind == NodeKind::Finally ? last : nullptr;
+		++tryDepth_;
+		if (cleanup) pendingExits_.push_back(PendingExits{ loops_.size() });
+
+		// catch の始まりの状態。try ブロックのどこで例外が発生してもよいように、始まりの状態に、途中で移した所有権を加える
+		FlowState handler = state_;
+		moves_.emplace_back();
+		const Flow flow = checkBlock(block, expected);
+		addMoves(handler);
+		forgetAssigned(handler, node);
+		FlowState cleanupState = handler;
+		FlowState end = std::move(state_);
+
+		const bool hasValue = flow.kind == FlowKind::Value;
+		bool endsAllPaths = endsPath(flow.kind);
+		std::vector<Type> caughtTypes;
+		for (size_t i = 1; i < node.children.size(); ++i) {
+			Node& clause = *node.children[i];
+			if (clause.kind != NodeKind::Catch) continue;
+			checkCaughtType(clause, caughtTypes);
+			state_ = handler;
+			moves_.emplace_back();
+			const Flow caught = checkCatch(clause);
+			addMoves(cleanupState);
+			forgetAssigned(cleanupState, clause);
+			endsAllPaths = endsAllPaths && endsPath(caught.kind);
+			if (hasValue && flow.type != ValueType::Unknown && caught.kind == FlowKind::None) {
+				report(ErrorCode::CatchWithoutExit, clause.position, "値を返す try の catch は、return・break・continue・throw などで終える必要があります");
+			}
+			end = join(std::move(end), std::move(state_));
+		}
+
+		state_ = std::move(end);
+		if (cleanup) checkFinally(*cleanup, std::move(cleanupState));
+		--tryDepth_;
+		if (!hasValue) return { endsAllPaths ? FlowKind::Endless : FlowKind::None };
+		node.type = flow.type;
+		valueNode(block).convertedType = flow.type;
+		return flow;
+	}
+
+	/// <summary>最も内側の try ブロックまたは catch の中で移した所有権を、状態に加える。外側の try にも引き継ぐ。</summary>
+	/// <param name="state">catch または finally の始まりの状態。</param>
+	void addMoves(FlowState& state)
+	{
+		std::map<const Node*, Unusable> moved = std::move(moves_.back());
+		moves_.pop_back();
+		// 中で宣言した変数は、もう使えない
+		std::erase_if(moved, [&](const auto& item) { return item.second.scope >= scopes_.size(); });
+		state.items.insert(moved.begin(), moved.end());
+		if (!moves_.empty()) moves_.back().merge(moved);
+	}
+
+	/// <summary>catch の型を決め、前の catch で必ず捕捉されないことを調べる。</summary>
+	/// <param name="node">Catch のノード。</param>
+	/// <param name="caughtTypes">前の catch の型。この catch の型を加える。</param>
+	void checkCaughtType(Node& node, std::vector<Type>& caughtTypes)
+	{
+		if (Node* const type = node.children[0]) {
+			resolveExceptionType(*type);
+			node.type = type->type;
+		} else {
+			node.type = Type(ValueType::Class, *exception_);
+		}
+		if (node.type == ValueType::Unknown) return;
+		const auto found = std::find_if(caughtTypes.begin(), caughtTypes.end(), [&](Type type) { return isSameOrDerived(*node.type.declaration, *type.declaration); });
+		if (found != caughtTypes.end()) {
+			report(ErrorCode::UnreachableCatch, node.position, "前にある " + quoted(*found) + " の catch が必ず捕捉するので、この catch は実行されません");
+		}
+		caughtTypes.push_back(node.type);
+	}
+
+	/// <summary>catch の変数と本体を調べる。</summary>
+	Flow checkCatch(Node& node)
+	{
+		beginScope({});
+		const size_t scope = scopes_.size() - 1;
+		if (!node.text.empty()) {
+			if (findLocal(node.text)) reportDuplicateVariable(node);
+			scopes_.back().locals.insert_or_assign(node.text, Local{ &node, node.type, true, false, scope });
+		}
+		catches_.push_back(std::pair<const Node*, size_t>(&node, scope));
+		const Flow flow = checkBlock(*node.children[1]);
+		catches_.pop_back();
+		endScope();
+		checkNoValue(*node.children[1], flow, "catch");
+		return flow;
+	}
+
+	/// <summary>finally の本体を調べ、finally を通るすべての経路の状態に、本体による変化を加える。</summary>
+	/// <param name="node">Finally のノード。</param>
+	/// <param name="start">本体の始まりの状態。state_ は、正常に進む経路の状態。</param>
+	void checkFinally(Node& node, FlowState start)
+	{
+		PendingExits exits = std::move(pendingExits_.back());
+		pendingExits_.pop_back();
+		FlowState normal = std::move(state_);
+		const std::map<const Node*, Unusable> before = start.items;
+		state_ = std::move(start);
+
+		finallyLoops_.push_back(loops_.size());
+		catches_.push_back(std::nullopt); // 外側の catch の例外は、送出できない
+		moves_.emplace_back();
+		const Flow flow = checkBlock(*node.children[0]);
+		checkNoValue(*node.children[0], flow, "finally");
+		const std::map<const Node*, Unusable> moved = moves_.back();
+		FlowState ignored;
+		addMoves(ignored);
+		catches_.pop_back();
+		finallyLoops_.pop_back();
+
+		const FlowState end = std::move(state_);
+		const auto apply = [&](FlowState state) {
+			state.isReachable = state.isReachable && end.isReachable;
+			// finally の中で、必ず代入または初期化したもの
+			std::erase_if(state.items, [&](const auto& item) { return before.contains(item.first) && !end.items.contains(item.first); });
+			for (const auto& item : end.items) {
+				if (moved.contains(item.first)) state.items.insert(item);
+			}
+			forgetAssigned(state, node);
+			state.confirmed.insert(end.confirmed.begin(), end.confirmed.end());
+			return state;
+		};
+		state_ = apply(std::move(normal));
+		if (!loops_.empty()) {
+			addJump(true, apply(std::move(exits.breakState)));
+			addJump(false, apply(std::move(exits.continueState)));
+		}
+		addReturn(apply(std::move(exits.returnState)));
+	}
+
+	/// <summary>catch または finally の本体が、値で終わっていないことを調べる。</summary>
+	/// <param name="block">本体。</param>
+	/// <param name="flow">本体の終わり方。</param>
+	/// <param name="name">catch または finally。</param>
+	void checkNoValue(const Node& block, const Flow& flow, const std::string& name)
+	{
+		if (flow.kind != FlowKind::Value || flow.type == ValueType::Unknown) return;
+		report(ErrorCode::HandlerValue, block.children.back()->position, name + " は値を返せません。値を使わない場合は、式の後に ';' を付けます");
+	}
+
+	/// <summary>try 式の型を返す。</summary>
+	Type tryExpressionType(Node& node, Type expected)
+	{
+		const Flow flow = checkTry(node, expected);
+		if (flow.kind == FlowKind::Value) return flow.type;
+		report(ErrorCode::TryWithoutValue, node.position, "値を返さない try を、式の中で値として使っています");
+		return ValueType::Unknown;
 	}
 
 	/// <summary>if 文または if 式を調べる。</summary>
@@ -1849,7 +2241,8 @@ private:
 		Flow elseFlow = isElseIf ? checkIf(*elseBody, false, expected) : checkBody(*elseBody, expected);
 		state_ = join(std::move(state_), std::move(other));
 		const FlowKind elseExit = isElseIf ? elseFlow.uniformExit : elseFlow.kind;
-		if (isExit(thenFlow.kind) && thenFlow.kind == elseExit) {
+		// 分岐ごとに違う例外を送出することがあるので、throw だけは揃っていてもよい
+		if (isExit(thenFlow.kind) && thenFlow.kind != FlowKind::Throw && thenFlow.kind == elseExit) {
 			if (!isHead) return { FlowKind::None, ValueType::None, elseExit };
 			report(ErrorCode::UniformIfExit, node.position,
 				"if のすべての分岐が同じ文で終わっています。if の後に 1 つだけ書いてください");
@@ -1901,7 +2294,7 @@ private:
 		return { FlowKind::Value, node.type };
 	}
 
-	/// <summary>値を返す if の本体で、値になるノードを返す。</summary>
+	/// <summary>値を返す if の本体または try ブロックで、値になるノードを返す。</summary>
 	static Node& valueNode(Node& body)
 	{
 		return body.kind == NodeKind::Block ? *body.children.back() : body;
@@ -1913,6 +2306,7 @@ private:
 		Node& node = withoutParentheses(value);
 		if (node.kind == NodeKind::Block) return !node.children.empty() && isNullValue(*node.children.back());
 		if (isIf(node)) return node.children[2] && isNullValue(*node.children[1]) && isNullValue(*node.children[2]);
+		if (node.kind == NodeKind::Try) return isNullValue(*node.children[0]);
 		return node.kind == NodeKind::NullLiteral;
 	}
 
@@ -1930,6 +2324,8 @@ private:
 		} else if (isIf(value)) {
 			setNullType(*value.children[1], type);
 			setNullType(*value.children[2], type);
+		} else if (value.kind == NodeKind::Try) {
+			setNullType(*value.children[0], type);
 		}
 	}
 
@@ -1977,6 +2373,9 @@ private:
 			if (node.children[2]) checkReceiver(*node.children[2], receiver, blocks);
 			blocks.pop_back();
 			return;
+		case NodeKind::Try:
+			checkReceiver(*node.children[0], receiver, blocks);
+			return;
 		case NodeKind::New:
 		case NodeKind::ArrayLiteral:
 		case NodeKind::Move:
@@ -1984,6 +2383,16 @@ private:
 				report(ErrorCode::OwnershipNotReceived, node.position, "オブジェクトの所有権を、受け取る先がありません");
 			}
 			return;
+		case NodeKind::ComOperation:
+			if (node.text == "adopt" || node.text == "addRef") {
+				if (!isOwnerReceiver) {
+					const bool isAdopt = node.text == "adopt";
+					report(isAdopt ? ErrorCode::AdoptWithoutOwner : ErrorCode::OwnershipNotReceived, node.position,
+						"'com." + node.text + "' の結果は COM 参照を所有するので、所有権付きの変数・引数・戻り値で受け取る必要があります");
+				}
+				return;
+			}
+			break;
 		case NodeKind::Call:
 			if (const Node* const function = withoutParentheses(*node.children[0]).declaration; function && function->has(NodeFlagOwner)) {
 				// ブロックの値にすると、受け取る側が使う前に破棄される
@@ -2065,6 +2474,11 @@ private:
 	Type moveType(Node& node)
 	{
 		Node& operand = *node.children[0];
+		if (operand.kind == NodeKind::ComOperation || isComOperationCall(operand)) {
+			checkExpression(operand);
+			report(ErrorCode::MoveFromBorrower, node.namePosition, "'com." + operand.text + "' の前に '$' は書けません。所有権を渡す操作の結果は、そのまま所有者で受け取れます");
+			return ValueType::Unknown;
+		}
 		const bool isCall = operand.kind == NodeKind::Call;
 		const Node& target = isCall ? withoutParentheses(*operand.children[0]) : operand;
 		// 「o.$make()」の場合は、式の先頭と $ の位置が違う
@@ -2101,8 +2515,23 @@ private:
 			return type;
 		}
 		const Local* const local = isProperty(declaration) ? nullptr : findLocal(target.text);
-		state_.items.insert_or_assign(&declaration, Unusable{ node.namePosition, local ? local->scope : 0 });
+		moveOwner(declaration, { node.namePosition, local ? local->scope : 0 });
 		return type;
+	}
+
+	/// <summary>所有者を、所有権を移した状態にする。try の中では、移したことを catch と finally のために記録する。</summary>
+	/// <param name="declaration">変数・引数・プロパティ・Catch。</param>
+	/// <param name="item">移した位置と、変数の有効範囲。</param>
+	void moveOwner(const Node& declaration, const Unusable& item)
+	{
+		state_.items.insert_or_assign(&declaration, item);
+		if (!moves_.empty() && state_.isReachable) moves_.back().insert_or_assign(&declaration, item);
+	}
+
+	/// <summary>メッセージに書く、所有者の名前を返す。</summary>
+	static std::string ownerName(const Node& declaration)
+	{
+		return declaration.text.empty() ? "捕捉した例外" : "'" + declaration.text + "'";
 	}
 
 	/// <summary>プロパティまたはメソッドの参照が、自己アクセスかどうかを返す。</summary>
@@ -2319,7 +2748,7 @@ private:
 	/// <param name="isSelf">自己アクセスかどうか。</param>
 	bool canAccess(const Node& member, const Node& owner, const Node* object, bool isSelf) const
 	{
-		const bool isSameUnit = owner.kind == NodeKind::Class || owner.kind == NodeKind::Interface;
+		const bool isSameUnit = owner.kind == NodeKind::Class || owner.kind == NodeKind::Interface || owner.kind == NodeKind::ComInterface;
 		uint32_t column = isSameUnit ? 4 : 7;
 		if (class_ == &owner) {
 			column = isSelf ? 0 : 1;
@@ -2329,13 +2758,19 @@ private:
 		return (accessRange(member.access) & 0x80U >> column) != 0;
 	}
 
+	/// <summary>メソッドなどのメンバーを、値を通して使える型かどうかを返す。</summary>
+	static bool hasMembers(Type type)
+	{
+		return isClassOrInterface(type) || type.kind == ValueType::ComInterface;
+	}
+
 	/// <summary>メンバーを参照する式の左側の、オブジェクトのクラスまたはクラス名のクラスを返す。</summary>
 	/// <param name="node">Name または Member のノード。左側は調べ終わっていること。</param>
 	const Node* objectClassOf(const Node& node) const
 	{
 		if (node.kind == NodeKind::Name) return class_;
 		const Node& object = withoutParentheses(*node.children[0]);
-		return isClassOrInterface(object.type) ? object.type.declaration : object.declaration;
+		return hasMembers(object.type) ? object.type.declaration : object.declaration;
 	}
 
 	/// <summary>参照できないメンバーを使っていることを報告する。</summary>
@@ -2721,7 +3156,7 @@ private:
 				continue;
 			}
 			const Node* const field = type.kind == ValueType::Struct ? findField(type.declaration, member.text)
-				: isClassOrInterface(type) ? findMember(*type.declaration, member.text) : nullptr;
+				: hasMembers(type) ? findMember(*type.declaration, member.text) : nullptr;
 			if (!field) {
 				report(ErrorCode::NameNotFound, member.namePosition, quoted(type) + " にメンバー '" + member.text + "' はありません");
 				return {};
@@ -2822,10 +3257,14 @@ private:
 			return swapType(node);
 		case NodeKind::Call:
 			return callType(node);
+		case NodeKind::ComOperation:
+			return comOperationType(node);
 		case NodeKind::Cast:
 			return castType(node);
 		case NodeKind::IfExpression:
 			return ifExpressionType(node, expected);
+		case NodeKind::Try:
+			return tryExpressionType(node, expected);
 		case NodeKind::StructInitializer:
 			return structInitializerType(node, expected);
 		case NodeKind::This:
@@ -3011,7 +3450,7 @@ private:
 			return { node.type, nullptr, rootOf(node) };
 		}
 		const Node* const declaration = storage->kind == NodeKind::Name || storage->kind == NodeKind::Member ? storage->declaration : nullptr;
-		if (!declaration || (!isProperty(*declaration) && declaration->kind != NodeKind::Variable && declaration->kind != NodeKind::Parameter)) {
+		if (!declaration || (!isProperty(*declaration) && declaration->kind != NodeKind::Variable && declaration->kind != NodeKind::Parameter && declaration->kind != NodeKind::Catch)) {
 			reportNotAssignable(node);
 			return {};
 		}
@@ -3071,7 +3510,13 @@ private:
 			reportReadonly(node, property);
 			return false;
 		}
-		if (isSelf && body_ == BodyKind::Constructor && isOwnMember(property)) return true;
+		if (isSelf && body_ == BodyKind::Constructor && isOwnMember(property)) {
+			if (tryDepth_ != 0) {
+				// 2 回代入されることがある
+				report(ErrorCode::ReadonlyInitializationInTry, node.position, "readonly のプロパティ '" + property.text + "' は、try 文の中では初期化できません。変数で受け取り、try 文の後で代入してください");
+			}
+			return true;
+		}
 		report(ErrorCode::ReadonlyInitialization, node.position, "readonly のプロパティ '" + property.text + "' に代入できるのは、自分のクラスのコンストラクタの本体だけです");
 		return false;
 	}
@@ -3394,6 +3839,7 @@ private:
 	/// <summary>関数呼び出しの型を返す。</summary>
 	Type callType(Node& node)
 	{
+		if (isComOperationCall(node)) return comOperationType(node);
 		Node& callee = withoutParentheses(*node.children[0]);
 		const Definition* function = nullptr;
 		if (callee.kind == NodeKind::Name || callee.kind == NodeKind::Member) {
@@ -3422,6 +3868,108 @@ private:
 				+ std::to_string(function->parameters.size()) + " 個ですが、" + std::to_string(count) + " 個指定されています");
 		}
 		return function->returnType;
+	}
+
+	/// <summary>「com.操作名(」の形の呼び出しが、COM の組み込み操作かどうかを調べる。組み込み操作の場合は、ノードを ComOperation に変える。</summary>
+	/// <remarks>com という名前の変数・クラスや、同じ名前の関数を持つパッケージ com がある場合は、そちらを使う。</remarks>
+	bool isComOperationCall(Node& node)
+	{
+		if (node.kind != NodeKind::Call) return false;
+		Node& callee = *node.children[0];
+		if (callee.kind != NodeKind::Member || !isComOperationName(callee.text)) return false;
+		Node& prefix = *callee.children[0];
+		if (prefix.kind != NodeKind::Name || prefix.text != "com" || findLocal(prefix.text) || findOwnMember(prefix.text) || findVisible(prefix.text).definition) return false;
+		if (findDefinition(prefix.text, callee.text).definition || isInternalOfReference(prefix.text, callee.text)) return false;
+		classify(prefix, TokenKind::Keyword);
+		classify(callee, TokenKind::Function);
+		node.kind = NodeKind::ComOperation;
+		node.text = callee.text;
+		node.namePosition = callee.namePosition;
+		node.nameToken = callee.nameToken;
+		node.children[0] = nullptr;
+		return true;
+	}
+
+	/// <summary>COM の組み込み操作の型を返す。</summary>
+	Type comOperationType(Node& node)
+	{
+		const std::string name = "'com." + node.text + "'";
+		const Type target = comTargetType(node, name);
+		const bool isKnown = target != ValueType::Unknown;
+		const size_t count = node.children.size() - 1;
+		const size_t expectedCount = node.text == "iid" ? 0 : node.text == "query" ? 2 : 1;
+		if (count != expectedCount) {
+			for (size_t i = 0; i < count; ++i) checkValue(*node.children[i + 1], ValueType::Unknown);
+			report(ErrorCode::ArgumentCountMismatch, node.position, name + " の引数は " + std::to_string(expectedCount) + " 個ですが、" + std::to_string(count) + " 個指定されています");
+		} else if (node.text == "adopt" || node.text == "borrow") {
+			Node& pointer = *node.children[1];
+			const Type type = checkValue(pointer, ValueType::Handle);
+			if (canConvert(type, ValueType::Handle)) {
+				pointer.convertedType = ValueType::Handle;
+			} else {
+				report(ErrorCode::InvalidComOperand, pointer.position, name + " の引数の型は handle です。" + quoted(type) + " は渡せません");
+			}
+		} else if (count != 0) {
+			checkComValue(*node.children[1], name, node.text == "addRef" ? target : Type());
+			if (node.text == "query") checkQueryOutput(*node.children[2]);
+		}
+
+		if (node.text == "pointer" || node.text == "iid") return ValueType::Handle;
+		if (node.text == "query") return ValueType::Int32;
+		if (!isKnown) return ValueType::Unknown;
+		Type result = target;
+		result.isNullable = node.text != "addRef";
+		return result;
+	}
+
+	/// <summary>COM の組み込み操作の型引数が表す型を返す。誤りがある場合と、型引数の無い操作の場合は Unknown。</summary>
+	/// <param name="node">ComOperation のノード。</param>
+	/// <param name="name">メッセージに書く、操作の名前。</param>
+	Type comTargetType(const Node& node, const std::string& name)
+	{
+		Node* const target = node.children[0];
+		if (node.text == "pointer") {
+			if (target) report(ErrorCode::InvalidComOperand, target->position, name + " に型引数は指定できません");
+			return ValueType::Unknown;
+		}
+		if (!target) {
+			report(ErrorCode::InvalidComOperand, node.position, name + " には、" + name.substr(0, name.size() - 1) + "<型名>' のように、COM インタフェースの型引数が必要です");
+			return ValueType::Unknown;
+		}
+		const Type type = resolveType(*target);
+		if (type == ValueType::Unknown || (type.kind == ValueType::ComInterface && !type.isNullable)) return type;
+		report(ErrorCode::InvalidComOperand, target->position, name + " の型引数には、'?' の付かない COM インタフェースの型が必要です。" + quoted(type) + " は指定できません");
+		return ValueType::Unknown;
+	}
+
+	/// <summary>COM の組み込み操作に渡す、COM インタフェースの値を調べる。</summary>
+	/// <param name="value">値の式。</param>
+	/// <param name="name">メッセージに書く、操作の名前。</param>
+	/// <param name="expected">値の型。どの COM インタフェースでもよい場合は None、誤りのため分からない場合は Unknown。</param>
+	void checkComValue(Node& value, const std::string& name, Type expected)
+	{
+		const Type type = checkValue(value, expected);
+		if (type == ValueType::Unknown) return;
+		checkReceiver(value, Receiver::Use);
+		if (type.kind != ValueType::ComInterface) {
+			report(ErrorCode::InvalidComOperand, value.position, name + " に渡せるのは、COM インタフェースの値だけです。" + quoted(type) + " は渡せません");
+		} else if (type.isNullable) {
+			report(ErrorCode::InvalidComOperand, value.position, name + " に渡す値は、null のことがあります。変数で受け取り、'is not null' で確認してから渡してください");
+		} else if (expected != ValueType::None && !canConvert(type, expected)) {
+			report(ErrorCode::InvalidComOperand, value.position, name + " の型引数 " + quoted(expected) + " と、値の型 " + quoted(type) + " が異なります");
+		}
+	}
+
+	/// <summary>com.query の出力先が、書き込める handle の変数のアドレスであることを調べる。</summary>
+	void checkQueryOutput(Node& output)
+	{
+		const Type type = checkValue(output, ValueType::Handle);
+		output.convertedType = ValueType::Handle;
+		if (type == ValueType::Unknown) return;
+		const Node& address = withoutParentheses(output);
+		const Node* const variable = address.kind == NodeKind::AddressOf ? address.declaration : nullptr;
+		if (variable && variable->kind == NodeKind::Variable && variable->type == ValueType::Handle && !variable->isConst) return;
+		report(ErrorCode::InvalidComQueryOutput, output.position, "'com.query' の出力先には、addressof(変数名) の形で、const ではない handle の変数のアドレスを指定します");
 	}
 
 	/// <summary>関数ではないものを呼び出していることを報告する。</summary>
@@ -3563,6 +4111,7 @@ private:
 	std::map<std::string_view, std::unordered_map<std::string_view, ReferencedDefinition>, std::less<>> referencedPackages_;
 	std::vector<std::vector<std::string_view>> visiblePackages_;
 	std::vector<const Definition*> entrypoints_;
+	const Node* exception_ = nullptr; // 組み込みの Exception の宣言
 
 	// 処理中のソースと関数の状態
 	size_t sourceIndex_ = 0;
@@ -3571,6 +4120,11 @@ private:
 	BodyKind body_ = BodyKind::Function;
 	std::vector<Scope> scopes_;
 	std::vector<Loop> loops_;
+	std::vector<PendingExits> pendingExits_; // 調べている try ブロックまたは catch を囲む、finally のある try
+	std::vector<size_t> finallyLoops_; // 調べている finally ごとの、それを囲む繰り返しの数
+	std::vector<std::optional<std::pair<const Node*, size_t>>> catches_; // 調べている Catch と、その変数の有効範囲の番号。finally の中では空を積む
+	std::vector<std::map<const Node*, Unusable>> moves_; // 調べている try ブロック・catch・finally ごとの、その中で移した所有権
+	int tryDepth_ = 0; // 調べている位置を囲む try の数
 	FlowState state_;
 	FlowState exitState_; // コンストラクタの、すべての return を合わせた状態
 	const Node* initializationTarget_ = nullptr; // 元の値を読まずに代入する対象

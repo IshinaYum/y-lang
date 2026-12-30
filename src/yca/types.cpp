@@ -231,6 +231,17 @@ std::optional<Type> commonType(Type left, Type right)
 	return std::nullopt;
 }
 
+bool isComOperationName(std::string_view name)
+{
+	constexpr std::string_view names[] = { "adopt", "borrow", "pointer", "iid", "addRef", "query" };
+	return std::find(std::begin(names), std::end(names), name) != std::end(names);
+}
+
+bool isUnknownMethodName(std::string_view name)
+{
+	return name == "QueryInterface" || name == "AddRef" || name == "Release";
+}
+
 bool isStruct(const Node& declaration)
 {
 	return declaration.kind == NodeKind::Struct || declaration.kind == NodeKind::ReferenceStruct;
@@ -251,6 +262,31 @@ bool isInterface(const Node& declaration)
 	return declaration.kind == NodeKind::Interface || declaration.kind == NodeKind::ReferenceInterface;
 }
 
+bool isComInterface(const Node& declaration)
+{
+	return declaration.kind == NodeKind::ComInterface || declaration.kind == NodeKind::ReferenceComInterface;
+}
+
+bool isComAbiType(Type type)
+{
+	// 構造体が多数連なる場合があるので、再帰を使わない
+	std::vector<Type> stack{ type };
+	std::unordered_set<const Node*> visited;
+	while (!stack.empty()) {
+		const Type current = stack.back();
+		stack.pop_back();
+		if (current.kind == ValueType::Struct) {
+			if (!visited.insert(current.declaration).second) continue;
+			for (const Node* child : current.declaration->children) {
+				if (child) stack.push_back(child->kind == NodeKind::Field ? child->children[0]->type : child->type);
+			}
+		} else if (!isNumeric(current) && current != ValueType::Handle && current != ValueType::Unknown) {
+			return false;
+		}
+	}
+	return true;
+}
+
 bool isClassOrInterface(Type type)
 {
 	return type.kind == ValueType::Class || type.kind == ValueType::Interface;
@@ -258,7 +294,7 @@ bool isClassOrInterface(Type type)
 
 bool isObject(Type type)
 {
-	return isClassOrInterface(type) || type.kind == ValueType::Array;
+	return isClassOrInterface(type) || type.kind == ValueType::Array || type.kind == ValueType::ComInterface;
 }
 
 const Node& elementOf(Type array)
@@ -282,6 +318,7 @@ Type declaredType(const Node& declaration)
 	if (isEnum(declaration)) return { ValueType::Enum, declaration };
 	if (isClass(declaration)) return { ValueType::Class, declaration };
 	if (isInterface(declaration)) return { ValueType::Interface, declaration };
+	if (isComInterface(declaration)) return { ValueType::ComInterface, declaration };
 	return {};
 }
 

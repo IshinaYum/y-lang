@@ -106,6 +106,33 @@
     "declarations": {
       "patterns": [
         {
+          "comment": "com と iid は、com interface の宣言と com の操作だけでキーワードになる。",
+          "match": "\\b(com)\\s+(interface)\\s+((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|addressof|sizeof|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*)(?:\\s+(iid)\\b)?",
+          "captures": {
+            "1": {
+              "name": "storage.type.y-lang"
+            },
+            "2": {
+              "name": "storage.type.y-lang"
+            },
+            "3": {
+              "name": "entity.name.type.y-lang"
+            },
+            "4": {
+              "name": "storage.modifier.y-lang"
+            }
+          }
+        },
+        {
+          "comment": "型の名前と別の行に書いた iid。",
+          "match": "\\b(iid)(?=\\s*\")",
+          "captures": {
+            "1": {
+              "name": "storage.modifier.y-lang"
+            }
+          }
+        },
+        {
           "match": "\\b(func|method)\\s+((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|addressof|sizeof|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": {
@@ -153,6 +180,47 @@
     },
     "types": {
       "patterns": [
+        {
+          "comment": "COM の組み込み操作。",
+          "match": "(?<![.A-Za-z0-9_])(com)\\s*(\\.)\\s*(adopt|borrow|iid|addRef|query)\\s*(<)\\s*((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|addressof|sizeof|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)\\s*(\\?)?\\s*(>)(?=\\s*\\()",
+          "captures": {
+            "1": {
+              "name": "keyword.operator.word.y-lang"
+            },
+            "2": {
+              "name": "punctuation.accessor.y-lang"
+            },
+            "3": {
+              "name": "entity.name.function.call.y-lang"
+            },
+            "4": {
+              "name": "punctuation.definition.typeparameters.y-lang"
+            },
+            "5": {
+              "name": "entity.name.type.y-lang"
+            },
+            "6": {
+              "name": "keyword.operator.other.y-lang"
+            },
+            "7": {
+              "name": "punctuation.definition.typeparameters.y-lang"
+            }
+          }
+        },
+        {
+          "match": "(?<![.A-Za-z0-9_])(com)\\s*(\\.)\\s*(pointer)(?=\\s*\\()",
+          "captures": {
+            "1": {
+              "name": "keyword.operator.word.y-lang"
+            },
+            "2": {
+              "name": "punctuation.accessor.y-lang"
+            },
+            "3": {
+              "name": "entity.name.function.call.y-lang"
+            }
+          }
+        },
         {
           "match": "(:)\\s*(?:(const)\\s+)?((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|addressof|sizeof|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)(?!\\s*\\(|[A-Za-z0-9_.])",
           "captures": {
@@ -209,6 +277,23 @@
               "name": "keyword.operator.other.y-lang"
             },
             "5": {
+              "name": "punctuation.definition.typeparameters.y-lang"
+            }
+          }
+        },
+        {
+          "match": "\\b(throw)\\s*(<)\\s*((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|addressof|sizeof|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)\\s*(>)",
+          "captures": {
+            "1": {
+              "name": "keyword.control.y-lang"
+            },
+            "2": {
+              "name": "punctuation.definition.typeparameters.y-lang"
+            },
+            "3": {
+              "name": "entity.name.type.y-lang"
+            },
+            "4": {
               "name": "punctuation.definition.typeparameters.y-lang"
             }
           }

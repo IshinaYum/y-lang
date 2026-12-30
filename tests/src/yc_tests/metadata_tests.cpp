@@ -135,17 +135,18 @@ std::string describeMethods(Reader& payload)
 /// <summary>メタデータを meta-data.md の「4」に従って読み、1 レコードを 1 行にした文字列にする。</summary>
 /// <param name="metadata">メタデータの内容。</param>
 /// <param name="majorVersion">期待するメジャーバージョン。</param>
-std::string describe(const std::string& metadata, int majorVersion = 1)
+std::string describe(const std::string& metadata, int majorVersion = 6)
 {
 	Reader reader(metadata);
 	Assert::IsTrue(reader.bytes(8) == "YLANGMD1");
 	Assert::AreEqual(majorVersion, static_cast<int>(reader.integer<uint16_t>()));
-	Assert::AreEqual(0, static_cast<int>(reader.integer<uint16_t>()));
+	const int minorVersion = reader.integer<uint16_t>();
 	Assert::AreEqual(metadata.size(), static_cast<size_t>(reader.integer<uint32_t>()));
 	const uint32_t recordCount = reader.integer<uint32_t>();
 	Assert::AreEqual(0u, reader.integer<uint32_t>());
 
 	std::string result;
+	bool hasComInterface = false;
 	for (uint32_t i = 0; i < recordCount; ++i) {
 		const uint16_t kind = reader.integer<uint16_t>();
 		Assert::AreEqual(0, static_cast<int>(reader.integer<uint16_t>()));
@@ -206,6 +207,17 @@ std::string describe(const std::string& metadata, int majorVersion = 1)
 			for (uint32_t j = 0; j < baseCount; ++j) result += (j == 0 ? ":" : ",") + payload.text();
 			result += "\n" + describeProperties(payload);
 			result += describeMethods(payload);
+		} else if (kind == 8) {
+			hasComInterface = true;
+			result += "com " + std::to_string(payload.integer<uint32_t>());
+			const std::string name = payload.text();
+			result += " " + std::to_string(payload.integer<uint8_t>()) + " " + name + " ";
+			for (const char c : payload.bytes(16)) {
+				constexpr const char* digits = "0123456789abcdef";
+				result += digits[static_cast<uint8_t>(c) >> 4];
+				result += digits[c & 0x0F];
+			}
+			result += "\n" + describeMethods(payload);
 		} else {
 			Assert::AreEqual(2, static_cast<int>(kind));
 			const uint32_t package = payload.integer<uint32_t>();
@@ -216,6 +228,7 @@ std::string describe(const std::string& metadata, int majorVersion = 1)
 		Assert::IsTrue(payload.atEnd(), L"レコードに余分なデータがある");
 	}
 	Assert::IsTrue(reader.atEnd(), L"末尾に余分なデータがある");
+	Assert::AreEqual(hasComInterface ? 1 : 0, minorVersion);
 	return result;
 }
 
@@ -232,7 +245,7 @@ public:
 		const TemporaryDirectory directory;
 		directory.write(L"a.y", "package p.q; internal func f(ab: const int8): bool { true }");
 		compile(L"--target=dll a.y", directory);
-		const std::string expected = "YLANGMD1\x01\0\0\0\x53\0\0\0\x02\0\0\0\0\0\0\0"s
+		const std::string expected = "YLANGMD1\x06\0\0\0\x53\0\0\0\x02\0\0\0\0\0\0\0"s
 			"\x01\0\0\0\x07\0\0\0\x03\0\0\0p.q"s
 			"\x02\0\0\0\x24\0\0\0"s
 			"\0\0\0\0\x01\0\0\0f\x03\x01\x01\0\x04\0\0\0bool"s
@@ -290,13 +303,13 @@ public:
 			"struct 1 3 B z:b.Z b:bool\n"
 			"struct 1 1 Z:a.Base s:x.y.S name:string16\n"
 			"enum 0 1 Color Red=7 Blue=8 Max=4294967295\n"
-			"1 1 f(z:const b.Z,e:x.y.E):a.Color\n"), describe(metadata, 2));
+			"1 1 f(z:const b.Z,e:x.y.E):a.Color\n"), describe(metadata));
 		Assert::IsTrue(metadata == readMetadata(directory.path() / L"2.dll"));
 
 		// 自分では型を宣言せず、別の DLL の型を使うだけの場合
 		directory.write(L"c.y", "package c; using x.y; public func g(s: S) { }");
 		compile(L"--target=dll -r lib.dll c.y", directory);
-		Assert::AreEqual(std::string("package c\nexternal lib.dll x.y S\n0 1 g(s:x.y.S)\n"), describe(readMetadata(directory.path() / L"c.dll"), 2));
+		Assert::AreEqual(std::string("package c\nexternal lib.dll x.y S\n0 1 g(s:x.y.S)\n"), describe(readMetadata(directory.path() / L"c.dll")));
 	}
 
 	/// <summary>クラスのすべてのメンバーと、オブジェクトの配置を記録すること。</summary>
@@ -346,17 +359,38 @@ public:
 			"class 0 1 Sub:p.C size=56\n"
 			"  prop z 1 int8 flags=0 set=1 at=48\n"
 			"  new 1 ()\n"
-			"0 1 g(c:p.C)\n"), describe(readMetadata(directory.path() / L"a.dll"), 3));
+			"0 1 g(c:p.C)\n"), describe(readMetadata(directory.path() / L"a.dll")));
 
 		// 自分ではクラスを宣言せず、別の DLL のクラスを使うだけの場合
 		directory.write(L"c.y", "package c; using p; public func $h($i: Item): Item { $i }");
 		compile(L"--target=dll -r a.dll c.y", directory);
-		Assert::AreEqual(std::string("package c\nexternal a.dll p Item\n0 1 h($i:p.Item):$p.Item\n"), describe(readMetadata(directory.path() / L"c.dll"), 3));
+		Assert::AreEqual(std::string("package c\nexternal a.dll p Item\n0 1 h($i:p.Item):$p.Item\n"), describe(readMetadata(directory.path() / L"c.dll")));
 
 		// 別の DLL のクラスの継承
 		directory.write(L"d.y", "package d; using p; public class E: Sub { public prop w: int8 = 1i8; }");
 		compile(L"--target=dll -r a.dll d.y", directory);
-		Assert::AreEqual(std::string("package d\nexternal a.dll p Sub\nclass 0 1 E:p.Sub size=64\n  prop w 1 int8 flags=0 set=1 at=56\n  new 1 ()\n"), describe(readMetadata(directory.path() / L"d.dll"), 3));
+		Assert::AreEqual(std::string("package d\nexternal a.dll p Sub\nclass 0 1 E:p.Sub size=64\n  prop w 1 int8 flags=0 set=1 at=56\n  new 1 ()\n"), describe(readMetadata(directory.path() / L"d.dll")));
+	}
+
+	/// <summary>COM インタフェースを記録し、別の DLL から参照できること。</summary>
+	TEST_METHOD(ComInterfaces)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"a.y", "package p;\n"
+			"public struct S { a: int8; }\n"
+			"public com interface J iid \"00112233-4455-6677-8899-AABBCCDDEEFF\" { public method second(s: S, n: const int32): S; internal method first(); }\n"
+			"internal com interface I iid \"00112233-4455-6677-8899-aabbccddeef0\" { }\n"
+			"public class C { public prop $j: J? = null; }\n");
+		compile(L"--target=dll a.y", directory);
+		Assert::AreEqual(std::string("package p\nstruct 0 1 S a:int8\n"
+			"com 0 3 I 33221100554477668899aabbccddeef0\n"
+			"com 0 1 J 33221100554477668899aabbccddeeff\n  method 1 second(s:p.S,n:const int32):p.S\n  method 3 first()\n"
+			"class 0 1 C size=16\n  prop j 1 p.J? flags=1 set=1 at=8\n  new 1 ()\n"), describe(readMetadata(directory.path() / L"a.dll")));
+
+		// 別の DLL の型を使うだけの場合は、以前と同じ形式
+		directory.write(L"b.y", "package b; using p; public func f($j: J, k: J?) { }");
+		compile(L"--target=dll -r a.dll b.y", directory);
+		Assert::AreEqual(std::string("package b\nexternal a.dll p J\n0 1 f($j:p.J,k:p.J?)\n"), describe(readMetadata(directory.path() / L"b.dll")));
 	}
 
 	/// <summary>インタフェースと、その実装、オーバーライドを記録すること。</summary>
@@ -402,13 +436,13 @@ public:
 			"  prop x 2 int8 flags=32 set=2 at=56\n"
 			"  prop last 1 int8 flags=0 set=1 at=57\n"
 			"  new 1 ()\n"
-			"  override 1 k()\n"), describe(readMetadata(directory.path() / L"a.dll"), 3));
+			"  override 1 k()\n"), describe(readMetadata(directory.path() / L"a.dll")));
 
 		// 名前を書いていない、継承元のインタフェースも記録する
 		directory.write(L"b.y", "package b; using p; public class E: I2 { public method k() { } } public interface I2: K { }");
 		compile(L"--target=dll -r a.dll b.y", directory);
 		Assert::AreEqual(std::string("package b\nexternal a.dll p K\ninterface 0 1 I2:p.K\nclass 0 1 E size=24 b.I2@8 p.K@16\n  new 1 ()\n  method 1 k()\n"),
-			describe(readMetadata(directory.path() / L"b.dll"), 3));
+			describe(readMetadata(directory.path() / L"b.dll")));
 	}
 
 	/// <summary>配列の型を記録し、宣言で使う場合だけバージョンを 4 にすること。</summary>
@@ -427,18 +461,18 @@ public:
 			"  prop a 1 array<int32> flags=1 set=1 at=8\n"
 			"  prop b 1 array<const p.S> flags=1 set=1 at=16\n"
 			"  new 1 ($n:array<string16>)\n"
-			"  method 1 m(v:const array<bool>):$array<p.S>\n"), describe(readMetadata(directory.path() / L"a.dll"), 4));
+			"  method 1 m(v:const array<bool>):$array<p.S>\n"), describe(readMetadata(directory.path() / L"a.dll")));
 
 		// 別の DLL の型の要素
 		directory.write(L"b.y", "package b; using p; public func f(v: array<const S>): S[] { f(v) }");
 		compile(L"--target=dll -r a.dll b.y", directory);
-		Assert::AreEqual(std::string("package b\nexternal a.dll p S\n0 1 f(v:array<const p.S>):array<p.S>\n"), describe(readMetadata(directory.path() / L"b.dll"), 4));
+		Assert::AreEqual(std::string("package b\nexternal a.dll p S\n0 1 f(v:array<const p.S>):array<p.S>\n"), describe(readMetadata(directory.path() / L"b.dll")));
 
 		// オブジェクトの配列
 		directory.write(L"d.y", "package d; using p; public interface J { } public func f(v: array<$C>, w: array<const $I>, j: array<$J>): array<$J> { j }");
 		compile(L"--target=dll -r a.dll d.y", directory);
 		Assert::AreEqual(std::string("package d\nexternal a.dll p C\nexternal a.dll p I\ninterface 0 1 J\n0 1 f(v:array<$p.C>,w:array<const $p.I>,j:array<$d.J>):array<$d.J>\n"),
-			describe(readMetadata(directory.path() / L"d.dll"), 4));
+			describe(readMetadata(directory.path() / L"d.dll")));
 
 		// 関数の本体だけで使う場合は、今までと同じ
 		directory.write(L"c.y", "package c; public func f(): int32 { const $a: int32[] = [1]; a[0] }");
@@ -463,17 +497,17 @@ public:
 			"  new 1 (c:p.C?,v:array<int32>?)\n"
 			"  new 1 ($v:array<const $p.C?>)\n"
 			"  method 1 m(v:const array<$p.C?>?):$p.C?\n"
-			"0 1 f(s:string16):array<bool>?\n"), describe(readMetadata(directory.path() / L"a.dll"), 5));
+			"0 1 f(s:string16):array<bool>?\n"), describe(readMetadata(directory.path() / L"a.dll")));
 
 		// 別の DLL の型の名前には「?」を付けない
 		directory.write(L"b.y", "package b; using p; public func f(v: C?): array<$I?>? { null }");
 		compile(L"--target=dll -r a.dll b.y", directory);
-		Assert::AreEqual(std::string("package b\nexternal a.dll p C\nexternal a.dll p I\n0 1 f(v:p.C?):array<$p.I?>?\n"), describe(readMetadata(directory.path() / L"b.dll"), 5));
+		Assert::AreEqual(std::string("package b\nexternal a.dll p C\nexternal a.dll p I\n0 1 f(v:p.C?):array<$p.I?>?\n"), describe(readMetadata(directory.path() / L"b.dll")));
 
 		// 関数の本体だけで使う場合は、今までと同じ
 		directory.write(L"c.y", "package c; internal class C { } public func f(s: string): bool { const $c: C? = null; const $a: array<$C?>? = null; c is null && s is null }");
 		compile(L"--target=dll c.y", directory);
-		Assert::IsTrue(describe(readMetadata(directory.path() / L"c.dll"), 3).ends_with("0 1 f(s:string16):bool\n"));
+		Assert::IsTrue(describe(readMetadata(directory.path() / L"c.dll")).ends_with("0 1 f(s:string16):bool\n"));
 	}
 
 	/// <summary>エイリアスは、オプションを適用した後の実際の型で記録すること。</summary>

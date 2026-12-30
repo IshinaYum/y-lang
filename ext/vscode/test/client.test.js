@@ -22,6 +22,20 @@ async function until(check) {
     throw new Error("yls の通知が届きませんでした。");
 }
 
+/** セマンティックトークンを、[文字列, 種類の番号] の配列にする。 */
+function tokenTypes(source, data) {
+    const lines = source.split("\n");
+    const result = [];
+    let line = 0;
+    let start = 0;
+    for (let i = 0; i < data.length; i += 5) {
+        start = data[i] === 0 ? start + data[i + 1] : data[i + 1];
+        line += data[i];
+        result.push([lines[line].slice(start, start + data[i + 2]), data[i + 3]]);
+    }
+    return result;
+}
+
 test("文書の変更、診断、セマンティックトークン", { skip: !server && "yls.exe が未ビルド" }, async () => {
     const handlers = {};
     const saved = new Map();
@@ -71,7 +85,20 @@ test("文書の変更、診断、セマンティックトークン", { skip: !se
         const tokens = await provider.provideDocumentSemanticTokens(document);
         assert.ok(Array.from(tokens.data).filter((_, i) => i % 5 === 2).includes(5));
 
+        // COM インタフェース。com と iid はキーワード、操作名は関数になる
         document.version = 2;
+        document.text = "package p;\n"
+            + "public com interface I iid \"12345678-1234-1234-1234-123456789abc\" { public method f(); }\n"
+            + "public func g(p: handle) { const i: I? = com.borrow<I>(p); if (i is not null) { i.f(); com.pointer(i); } }\n";
+        saved.delete(uri);
+        handlers.change({ document, contentChanges: [{ text: document.text }] });
+        await until(() => saved.has(uri));
+        assert.deepEqual(saved.get(uri), []);
+        const types = tokenTypes(document.text, (await provider.provideDocumentSemanticTokens(document)).data);
+        assert.deepEqual(types.filter(([text]) => ["com", "iid", "borrow", "pointer"].includes(text)),
+            [["com", 1], ["iid", 1], ["com", 1], ["borrow", 11], ["com", 1], ["pointer", 11]]);
+
+        document.version = 3;
         document.text = "";
         handlers.change({ document, contentChanges: [{ text: "" }] });
         await until(() => saved.get(uri)?.length > 0);

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <unordered_map>
 
+#include "builtin.h"
 #include "lexer.h"
 #include "types.h"
 
@@ -12,12 +13,8 @@ namespace yca {
 namespace {
 
 constexpr std::string_view magic = "YLANGMD1";
-// 関数だけのメタデータ、構造体・列挙を含むメタデータ、クラスを含むメタデータ、配列を含むメタデータのバージョン
-constexpr uint16_t functionMajorVersion = 1;
-constexpr uint16_t typeMajorVersion = 2;
-constexpr uint16_t classMajorVersion = 3;
-constexpr uint16_t arrayMajorVersion = 4;
-constexpr uint16_t nullableMajorVersion = 5;
+// 例外処理に対応したコンパイラが作った DLL のバージョン。これより前の DLL は、例外が伝わったときに所有者を破棄しないので、参照できない
+constexpr uint16_t supportedMajorVersion = 6;
 
 constexpr uint16_t packageKind = 1;
 constexpr uint16_t functionKind = 2;
@@ -26,13 +23,16 @@ constexpr uint16_t enumKind = 4;
 constexpr uint16_t externalTypeKind = 5;
 constexpr uint16_t classKind = 6;
 constexpr uint16_t interfaceKind = 7;
+constexpr uint16_t comInterfaceKind = 8;
+
+// IID のバイト数
+constexpr size_t iidSize = 16;
 
 // 引数のレコードの isConst
 constexpr uint8_t constParameter = 1;
 constexpr uint8_t ownerParameter = 2;
 
-// 関数のレコードの hasReturnType
-constexpr uint8_t borrowedReturnType = 1;
+// 関数のレコードの hasReturnType。2 は所有権付き
 constexpr uint8_t ownedReturnType = 2;
 
 // プロパティの flags
@@ -182,12 +182,7 @@ public:
 
 		Reader reader(metadata);
 		require(reader.bytes(magic.size()) == magic);
-		const uint16_t majorVersion = reader.integer<uint16_t>();
-		if (majorVersion < functionMajorVersion || majorVersion > nullableMajorVersion) throw MetadataError{ Status::UnsupportedMetadata };
-		allowsOwner_ = majorVersion >= classMajorVersion;
-		allowsArray_ = majorVersion >= arrayMajorVersion;
-		allowsNullable_ = majorVersion >= nullableMajorVersion;
-		const uint16_t lastKind = allowsOwner_ ? interfaceKind : majorVersion == typeMajorVersion ? externalTypeKind : functionKind;
+		if (reader.integer<uint16_t>() != supportedMajorVersion) throw MetadataError{ Status::UnsupportedMetadata };
 		allowsUnknown_ = reader.integer<uint16_t>() != 0;
 		require(reader.integer<uint32_t>() == metadata.size());
 		const uint32_t recordCount = reader.integer<uint32_t>();
@@ -197,7 +192,7 @@ public:
 			const uint16_t kind = reader.integer<uint16_t>();
 			const uint16_t flags = reader.integer<uint16_t>();
 			Reader payload(reader.bytes(reader.integer<uint32_t>()));
-			if (kind < packageKind || kind > lastKind) {
+			if (kind < packageKind || kind > comInterfaceKind) {
 				require(allowsUnknown_);
 				continue;
 			}
@@ -221,8 +216,13 @@ public:
 			case classKind:
 				readClass(payload);
 				break;
-			default:
+			case interfaceKind:
 				readInterface(payload);
+				break;
+			default:
+				// マイナーバージョン 1 で追加した
+				require(allowsUnknown_);
+				readComInterface(payload);
 				break;
 			}
 			require(payload.atEnd() || allowsUnknown_);
@@ -231,6 +231,7 @@ public:
 		resolveTypes();
 		checkStructures();
 		checkInterfaces();
+		checkComInterfaces();
 		checkClasses();
 		checkExposure();
 	}
@@ -285,7 +286,7 @@ private:
 	Signature readSignature(Reader& payload)
 	{
 		const uint8_t returnKind = payload.integer<uint8_t>();
-		require(returnKind <= (allowsOwner_ ? ownedReturnType : borrowedReturnType));
+		require(returnKind <= ownedReturnType);
 		const uint16_t parameterCount = payload.integer<uint16_t>();
 		const bool returnsOwner = returnKind == ownedReturnType;
 		Node* const returnType = returnKind != 0 ? readType(payload, returnsOwner) : nullptr;
@@ -301,7 +302,7 @@ private:
 			const std::string_view name = payload.text();
 			require(isIdentifierShape(name) && names.insert(name).second);
 			const uint8_t flags = payload.integer<uint8_t>();
-			require(flags <= (allowsOwner_ ? constParameter | ownerParameter : constParameter));
+			require(flags <= (constParameter | ownerParameter));
 			const bool isOwner = (flags & ownerParameter) != 0;
 			Node* const parameter = create(NodeKind::Parameter, name);
 			parameter->isConst = (flags & constParameter) != 0;
@@ -499,6 +500,36 @@ private:
 		addType(declaration, Type(ValueType::Interface, *node));
 	}
 
+	/// <summary>COM インタフェースのレコードを読む。</summary>
+	void readComInterface(Reader& payload)
+	{
+		const Declaration declaration = readDeclaration(payload);
+		const std::string_view iid = payload.bytes(iidSize);
+		std::vector<Node*> children{ nullptr };
+		std::set<std::string_view> names;
+		readMethods(payload, names, children, false);
+		Node* const node = add(declaration, NodeKind::ReferenceComInterface, std::move(children));
+		node->detail = iidText(iid);
+		comInterfaces_.push_back(node);
+		addType(declaration, Type(ValueType::ComInterface, *node));
+	}
+
+	/// <summary>Windows の GUID の配置の IID を、8-4-4-4-12 桁の表記にする。</summary>
+	static std::string iidText(std::string_view iid)
+	{
+		constexpr std::string_view digits = "0123456789abcdef";
+		// 先頭の 3 項目は、リトルエンディアンの整数
+		constexpr size_t order[iidSize] = { 3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15 };
+		std::string result;
+		for (size_t i = 0; i < iidSize; ++i) {
+			if (i == 4 || i == 6 || i == 8 || i == 10) result += '-';
+			const auto byte = static_cast<uint8_t>(iid[order[i]]);
+			result += digits[byte >> 4];
+			result += digits[byte & 0x0F];
+		}
+		return result;
+	}
+
 	/// <summary>インタフェースのメンバーに使えるアクセス修飾子かどうかを返す。</summary>
 	static bool isInterfaceAccess(Access access)
 	{
@@ -560,14 +591,14 @@ private:
 		type.name = payload.text();
 		require(!type.library.empty() && isQualifiedName(type.package) && isIdentifierShape(type.name));
 		std::string name = type.package + "." + type.name;
-		require(!types_.contains(name) && externalTypes_.emplace(std::move(name), std::move(type)).second);
+		require(!types_.contains(name) && !isBuiltinClass(name) && externalTypes_.emplace(std::move(name), std::move(type)).second);
 	}
 
 	/// <summary>この DLL の型を、型の名前から探せるようにする。</summary>
 	void addType(const Declaration& declaration, Type type)
 	{
 		std::string name = declaration.package->text + "." + std::string(declaration.name);
-		require(!externalTypes_.contains(name));
+		require(!externalTypes_.contains(name) && !isBuiltinClass(name));
 		types_.emplace(std::move(name), type);
 	}
 
@@ -581,15 +612,19 @@ private:
 				continue;
 			}
 			const auto external = externalTypes_.find(node->text);
-			require(external != externalTypes_.end());
-			ExternalType& use = reference_.externalTypes.emplace_back(external->second);
+			const bool isBuiltin = isBuiltinClass(node->text);
+			require(isBuiltin || external != externalTypes_.end());
+			ExternalType& use = isBuiltin ? reference_.externalTypes.emplace_back() : reference_.externalTypes.emplace_back(external->second);
+			if (isBuiltin) use.name = node->text.substr(builtinPackage.size() + 1);
 			use.node = node;
 			use.isOwner = ownerTypes_.contains(node);
 			use.isElement = elements_.contains(node);
+			use.isOwnedElement = ownedElements_.contains(node);
 			node->type = ValueType::Unknown;
 		}
 		for (const Node* node : ownerTypes_) require(isObject(node->type) || node->type == ValueType::Unknown);
 		for (const Node* node : elements_) require(!isObject(node->type));
+		for (const Node* node : ownedElements_) require(node->type.kind != ValueType::ComInterface);
 		for (const Node* node : nullableTypes_) require(isObject(node->type) || node->type == ValueType::Unknown);
 	}
 
@@ -611,7 +646,7 @@ private:
 				} else if (node->kind == NodeKind::ReferenceStruct) {
 					check(node->children[0]);
 					for (size_t i = 1; i < node->children.size(); ++i) check(node->children[i]->children[0]);
-				} else if (isClass(*node) || isInterface(*node)) {
+				} else if (isClass(*node) || isInterface(*node) || isComInterface(*node)) {
 					if (node->children[0]) std::for_each(node->children[0]->children.begin(), node->children[0]->children.end(), check);
 					for (size_t i = 1; i < node->children.size(); ++i) {
 						const Node& member = *node->children[i];
@@ -653,6 +688,21 @@ private:
 			for (const Node* type : declaration->children[0]->children) require(type->type.kind == ValueType::Interface || type->type == ValueType::Unknown);
 		}
 		orderInterfaces(interfaces_, [](const Node&, Node&) { require(false); });
+	}
+
+	/// <summary>COM インタフェースのメソッドの、名前・アクセス修飾子・型を調べる。</summary>
+	void checkComInterfaces() const
+	{
+		for (const Node* declaration : comInterfaces_) {
+			for (size_t i = 1; i < declaration->children.size(); ++i) {
+				const Node& method = *declaration->children[i];
+				require(!isUnknownMethodName(method.text) && (method.access == Access::Public || method.access == Access::Internal));
+				for (const Node* parameter : method.children[0]->children) {
+					require(!parameter->has(NodeFlagOwner) && isComAbiType(parameter->children[0]->type));
+				}
+				require(!method.children[1] || isComAbiType(method.children[1]->type));
+			}
+		}
 	}
 
 	/// <summary>クラスが自分自身を継承しないことと、インタフェースの表とプロパティが、基底クラスの後ろに、宣言した順に重ならずに並び、オブジェクトに収まることを調べる。</summary>
@@ -736,7 +786,6 @@ private:
 	Node* createType(std::string_view text)
 	{
 		const bool isNullable = text.ends_with('?');
-		require(allowsNullable_ || !isNullable);
 		if (isNullable) text.remove_suffix(1);
 		Node* const node = text.starts_with(arrayBegin) ? createArrayType(text) : createNamedType(text);
 		if (isNullable) {
@@ -766,7 +815,7 @@ private:
 	Node* createArrayType(std::string_view text)
 	{
 		constexpr std::string_view constMark = "const ";
-		require(allowsArray_ && text.ends_with('>'));
+		require(text.ends_with('>'));
 		text = text.substr(arrayBegin.size(), text.size() - arrayBegin.size() - 1);
 		const bool isConst = text.starts_with(constMark);
 		if (isConst) text.remove_prefix(constMark.size());
@@ -777,6 +826,7 @@ private:
 		element->isConst = isConst;
 		if (isOwner) element->flags |= NodeFlagOwner;
 		(isOwner ? ownerTypes_ : elements_).insert(element);
+		if (isOwner) ownedElements_.insert(element);
 		Node* const node = create(NodeKind::Type, "array");
 		node->children = { element };
 		node->type = Type(ValueType::Array, *node);
@@ -793,13 +843,12 @@ private:
 	std::vector<const Node*> structures_;
 	std::vector<const Node*> classes_;
 	std::vector<const Node*> interfaces_;
+	std::vector<const Node*> comInterfaces_;
 	std::set<const Node*> ownerTypes_; // クラスまたはインタフェースでなければならない箇所の、Type のノード
 	std::unordered_map<const Node*, std::string_view> typeTexts_; // readType で作ったノードの、メタデータの中での書き方
 	std::set<const Node*> elements_; // 「$」の無い配列の要素の型の、Type のノード
+	std::set<const Node*> ownedElements_; // 「$」の付いた配列の要素の型の、Type のノード
 	std::vector<const Node*> nullableTypes_; // 「?」の付いた型の、Type のノード
-	bool allowsOwner_ = false; // クラスを含むバージョンかどうか
-	bool allowsArray_ = false; // 配列を含むバージョンかどうか
-	bool allowsNullable_ = false; // null を許す型を含むバージョンかどうか
 };
 
 } // namespace
