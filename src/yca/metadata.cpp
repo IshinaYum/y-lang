@@ -733,7 +733,7 @@ private:
 	}
 
 	/// <summary>配列の型の、Type のノードを作る。</summary>
-	/// <param name="text">「array&lt;T&gt;」または「array&lt;const T&gt;」。</param>
+	/// <param name="text">「array&lt;T&gt;」または「array&lt;const T&gt;」。T がクラスまたはインタフェースの場合は「$T」。</param>
 	Node* createArrayType(std::string_view text)
 	{
 		constexpr std::string_view constMark = "const ";
@@ -741,11 +741,12 @@ private:
 		text = text.substr(arrayBegin.size(), text.size() - arrayBegin.size() - 1);
 		const bool isConst = text.starts_with(constMark);
 		if (isConst) text.remove_prefix(constMark.size());
-		// オブジェクトの配列には、まだ対応していない
-		if (text.starts_with('$')) throw MetadataError{ Status::UnsupportedMetadata };
+		const bool isOwner = text.starts_with('$');
+		if (isOwner) text.remove_prefix(1);
 		Node* const element = createType(text);
 		element->isConst = isConst;
-		elements_.insert(element);
+		if (isOwner) element->flags |= NodeFlagOwner;
+		(isOwner ? ownerTypes_ : elements_).insert(element);
 		Node* const node = create(NodeKind::Type, "array");
 		node->children = { element };
 		node->type = Type(ValueType::Array, *node);
@@ -764,7 +765,7 @@ private:
 	std::vector<const Node*> interfaces_;
 	std::set<const Node*> ownerTypes_; // クラスまたはインタフェースでなければならない箇所の、Type のノード
 	std::unordered_map<const Node*, std::string_view> typeTexts_; // readType で作ったノードの、メタデータの中での書き方
-	std::set<const Node*> elements_; // 配列の要素の型の、Type のノード
+	std::set<const Node*> elements_; // 「$」の無い配列の要素の型の、Type のノード
 	bool allowsOwner_ = false; // クラスを含むバージョンかどうか
 	bool allowsArray_ = false; // 配列を含むバージョンかどうか
 };

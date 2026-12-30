@@ -242,7 +242,7 @@ enum class NodeKind : uint32_t {
 	Method = 55, // メソッド名 [ParameterList, 戻り値の型?, Block]
 	ClassFunction = 56, // 関数名 [ParameterList, 戻り値の型?, Block]
 	This = 57,
-	New = 58, // [引数...]。getDeclaration は、呼び出すコンストラクタ。クラスがコンストラクタを省略している場合は nullptr。型が Array の場合は、要素数 1 つを引数に持つ
+	New = 58, // [引数...]。getDeclaration は、呼び出すコンストラクタ。クラスがコンストラクタを省略している場合は nullptr。型が Array の場合は、要素数 1 つを引数に持ち、getDeclaration は要素ごとに呼び出すコンストラクタ
 	Move = 59, // [式]。所有権を移す「$x」（Name または Member）と、所有権を受け取る「$f()」（Call）
 	Interface = 60, // インタフェース名 [BaseList?, InterfaceMethod・InterfaceProperty...]
 	InterfaceMethod = 61, // メソッド名 [ParameterList, 戻り値の型?]

@@ -2726,7 +2726,7 @@ public:
 		assertCodes("30069@2 30069@3 30069@4", types + "public func f(a: int8[][]) { }\npublic func g(a: array<array<int8>>) { }\npublic func h(a: array<$int8[]>) { }");
 		assertCodes("30052@2 30052@3 30052@4", types + "public func f(a: C[]) { }\npublic func g(a: array<I>) { }\npublic func h(a: array<const C>) { }");
 		assertCodes("30060@2 30060@3", types + "public func f(a: array<$int8>) { }\npublic func g(a: array<const $S>) { }");
-		assertCodes("20002@2 20002@3", types + "public func f(a: array<$C>) { }\npublic func g(a: array<const $I>) { }");
+		assertCodes("", types + "public func f(a: array<$C>) { }\npublic func g(a: array<const $I>) { }");
 		assertCodes("30006@2 30006@3", types + "public func f(a: X[]) { }\npublic func g(a: array<None>) { }");
 		assertCodes("30054@3", types + "public struct T {\na: S[]; }");
 		assertCodes("30006@3", types + "public class D:\nint8[] { }");
@@ -2806,6 +2806,59 @@ public:
 		assertCodes("30036@2", "package p; public class C { public prop $a: int8[];\npublic C() { } }");
 	}
 
+	/// <summary>オブジェクトを要素とする配列の、要素の生成と使い方。</summary>
+	TEST_METHOD(ObjectElements)
+	{
+		const std::string declarations = "package p; public interface I { method m(): int8; } public class C: I { public prop v: int8 = 0i8; public method m(): int8 { v } public method $dup(): C { new() } public prop $kids: array<$C> = new(0); }\n"
+			"public class D: C { public D(n: int8) { } } public class P { private P() { } public P(n: int8) { } } public class Q { public Q() { } } public class R { public R(n: int8) { } public R() { } } public interface J: I { }\n"
+			"public func f(a: array<$C>, i: array<$I>, k: array<const $C>, n: int32) {\n";
+		const auto check = [&](std::string_view expected, std::string_view body) { assertCodes(expected, declarations + std::string(body) + "\n}"); };
+		check("", "a[0].v = 1i8; a[n].v += a[0].m(); i[0].m(); k[0].v = 2i8; a[0].kids[1].kids = new(3); const $d: C = a[0].$dup(); const w: I = a[0]; const s = a[0].kids.length;");
+		check("", "const $x: array<$C> = new(n); const $y: array<$Q> = new(2); const $z: array<$R> = new(2); const $w: array<const $C> = new(1); const $e: array<$D> = [new(1i8)];");
+		check("3004a@4 30009@5 3004a@6 3004a@7", "const $x: array<$D> = new(n);\nconst $y: array<$P> = new(1);\nconst $z: array<$I> = new(1);\nconst $w: array<$C> = new();");
+		check("30067@4 30067@5", "k[0] = new();\nk[n] = a[0].$dup();");
+		check("3005a@4", "a[0] == a[1];");
+		// 要素の型が違う配列どうしは、派生クラスでも変換できない
+		check("3000c@4 3000c@5 3000c@6 3000c@7", "const x: array<$I> = a;\nconst $d: array<$D> = [new(1i8)]; const y: array<const $C> = d;\nconst z: array<$C> = k;\nconst w: array<$J> = i;");
+		check("3000c@4 3000c@5", "a[0] = i[0];\nconst $x: array<$D> = [a[0].$dup()];");
+		check("", "const x: array<const $C> = a; const $y: array<$C> = new(1); const $z: array<const $C> = $y;");
+		assertCodes("3005b@2", "package p; internal class H { }\npublic func f(a: array<$H>) { }");
+		assertCodes("3004b@2", "package p; public class C { public C(a: array<$C>) { }\npublic C(b: array<$C>) { } public C(c: array<const $C>) { } }");
+	}
+
+	/// <summary>配列の要素と所有権の、すべての組み合わせ。</summary>
+	TEST_METHOD(ElementOwnership)
+	{
+		const std::string declarations = "package p; public class C { public prop $item: array<$C> = new(0); public method $dup(): C { new() } } public func take($c: C) { } public func borrow(c: C) { } public func $make(): C { new() } public func peek(c: C): C { c }\n"
+			"public func f($x: C, y: C, a: array<$C>, b: bool) { var $z: C = new(); var w: C = y;\n";
+		const auto check = [&](std::string_view expected, std::string_view body) { assertCodes(expected, declarations + std::string(body) + "\n}"); };
+		// 要素で受け取る：所有権を渡す、所有者を指す、借りた参照、受け取らない戻り値
+		for (const std::string& format : { std::string("a[0] = "), std::string("const $l: array<$C> = [new(), ") }) {
+			const std::string end = format.starts_with("a") ? ";" : "];";
+			for (const char* value : { "new()", "$x", "$make()", "a[0].$dup()", "if (b) $x else new()", "($z)" }) check("", format + value + end);
+			for (const char* value : { "x", "a[1]", "(a[1])", "if (b) x else a[1]" }) {
+				const std::string codes = Analysis({ declarations + format + value + end + "\n}" }).codes();
+				Assert::AreEqual(std::string("30041@3"), codes.substr(0, codes.find(' ')), std::wstring(value, value + strlen(value)).c_str());
+			}
+			for (const char* value : { "y", "w", "peek(x)" }) check("3003e@3", format + value + end);
+			for (const char* value : { "make()", "x.dup()" }) check("3003d@3", format + value + end);
+		}
+		// 要素を渡す
+		check("30041@3 30041@4 30042@5", "z = a[0];\nconst $c: C = a[0];\ntake(a[0]);");
+		check("", "w = a[0]; const c: C = a[0]; borrow(a[0]); a[0]; const d: C = if (b) { a[0] } else { y };");
+		assertCodes("30047@2 30047@3", "package p; public class C { } public func $f(a: array<$C>, b: bool): C { if (b) { return\na[0]; }\na[1] }");
+		assertCodes("", "package p; public class C { } public func f(a: array<$C>): C { a[0] }");
+		// 要素からは移せない
+		check("3003c@3 3003c@4 3003c@5", "const $c: C = $a[0];\ntake($a[0]);\na[1] = $a[0];");
+		assertCodes("3003c@2", "package p; public class C { } public class H { public prop $a: array<$C> = new(1); public ~H() { const $c: C =\n$a[0]; } }");
+		// 移した後の使用と、自分自身への移動
+		check("30040@3", "const $l: array<$C> = [$x, $x];");
+		check("30040@4", "a[0] = $x;\nborrow(x);");
+		check("3003f@3", "x.item[0] = $x;");
+		check("30043@3", "loop { a[0] = $x; }");
+		check("30068@3 3003b@4", "[new()];\nconst l: array<$C> = [new()];");
+	}
+
 	/// <summary>配列を使うインタフェースの実装。</summary>
 	TEST_METHOD(Interfaces)
 	{
@@ -2852,6 +2905,11 @@ public:
 		const std::string source = "package p; using a; using b; public func f(v: S[]) { const $b: B = new([1, 2]); b.items[0] = b.s[0].x; const $m: S[] = b.$make(); use(m); use(v);\n"
 			"use(v)[0] = 1i8;\nb.s[0].x = 1;\nuse(b.s);\nconst $n: int8[] = b.$make(); }\npublic class C: I { public method m(a: int8[]) { } }\npublic class D: I { public method m(a: int16[]) { } }";
 		Assert::AreEqual(std::string("30067@2 30067@3 3000d@4 3000c@5 30044@7"), Analysis({ source }, {}, { base, libraryOf("array<a.S>") }).codes());
+		// クラスの配列
+		const std::string objects = metadataOf({ packageRecord("b"), externalRecord("0.dll", "a", "K"), functionRecord(0, 1, "make", {}, "array<$a.K>"), functionRecord(0, 1, "read", { "array<const $a.K>" }) }, 4);
+		const std::string objectUser = "package p; using a; using b; public func f(k: array<$K>) { read(k); read(make()); make()[0] = new();\nconst x: array<const K> = k; }";
+		Assert::AreEqual(std::string("30052@2"), Analysis({ objectUser }, {}, { base, objects }).codes());
+		Assert::AreEqual(std::string("3005c@2"), Analysis({ "package p; using b; public func f() {\nmake(); }" }, {}, { metadataOf({ packageRecord("a"), structRecord(0, 1, "K", "", { { "x", "int32" } }) }, 2), objects }).codes());
 		// 要素の型のある DLL を参照していない場合
 		const std::string user = "package p; using b; public func g() { other(); }\npublic func f() {\nuse(cast<handle>(0)); }";
 		const std::string functions = metadataOf({ packageRecord("b"), externalRecord("z.dll", "a", "S"), functionRecord(0, 1, "use", { "array<a.S>" }), functionRecord(0, 1, "other") }, 4);
@@ -2880,15 +2938,16 @@ public:
 			"array<array<int32>>", "array<int>", "array<p.Z>", "array<p.H>", "array<p.C>", "Array<int32>", "int32[]", "$array<int32>", "const array<int32>", "array<None>" }) {
 			Assert::AreEqual(static_cast<int>(yca::Status::InvalidMetadata), static_cast<int>(addReference(*analyzer, "a.dll", library(type))), std::wstring(type, type + strlen(type)).c_str());
 		}
-		// オブジェクトの配列には、まだ対応していない
-		for (const char* type : { "array<$p.C>", "array<const $p.C>" }) check(yca::Status::UnsupportedMetadata, library(type));
+		for (const char* type : { "array<$p.C>", "array<const $p.C>", "array<$q.X>" }) check(yca::Status::Ok, library(type));
+		for (const char* type : { "array<$>", "array<$$p.C>", "array<$const p.C>", "array<const p.C>", "array<$ p.C>", "array<$p.S>", "array<$int8>", "array<$p.Z>", "array<$array<int8>>" }) check(yca::Status::InvalidMetadata, library(type));
+		check(yca::Status::InvalidMetadata, library("array<$p.C>", 3));
 		// 構造体のフィールドと、継承元
 		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), structRecord(0, 1, "S", "", { { "x", "array<int8>" } }) }, 4));
 		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), classRecord(0, 1, "C", 8, {}, { { 1, {} } }, {}, "array<int8>") }, 4));
 		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), classRecord(0, 1, "C", 16, {}, { { 1, {} } }, {}, "", { { "array<int8>", 8 } }) }, 4));
 		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), interfaceRecord(0, 1, "I", { "array<int8>" }, {}, {}) }, 4));
 
-		const std::string valid = library("array<const p.S>");
+		const std::string valid = library("array<const $p.C>");
 		for (size_t length = 24; length < valid.size(); ++length) {
 			std::string cut = valid.substr(0, length);
 			cut.replace(12, 4, little(static_cast<uint32_t>(length)));

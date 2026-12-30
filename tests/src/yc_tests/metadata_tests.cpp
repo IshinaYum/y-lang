@@ -434,6 +434,12 @@ public:
 		compile(L"--target=dll -r a.dll b.y", directory);
 		Assert::AreEqual(std::string("package b\nexternal a.dll p S\n0 1 f(v:array<const p.S>):array<p.S>\n"), describe(readMetadata(directory.path() / L"b.dll"), 4));
 
+		// オブジェクトの配列
+		directory.write(L"d.y", "package d; using p; public interface J { } public func f(v: array<$C>, w: array<const $I>, j: array<$J>): array<$J> { j }");
+		compile(L"--target=dll -r a.dll d.y", directory);
+		Assert::AreEqual(std::string("package d\nexternal a.dll p C\nexternal a.dll p I\ninterface 0 1 J\n0 1 f(v:array<$p.C>,w:array<const $p.I>,j:array<$d.J>):array<$d.J>\n"),
+			describe(readMetadata(directory.path() / L"d.dll"), 4));
+
 		// 関数の本体だけで使う場合は、今までと同じ
 		directory.write(L"c.y", "package c; public func f(): int32 { const $a: int32[] = [1]; a[0] }");
 		compile(L"--target=dll c.y", directory);

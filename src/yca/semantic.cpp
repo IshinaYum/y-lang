@@ -1142,9 +1142,7 @@ private:
 		const bool isOwner = element.has(NodeFlagOwner);
 		if (isObject(type) && !isOwner) {
 			report(ErrorCode::ElementWithoutOwner, element.position, "配列の要素の型が" + quotedObject(type) + " の場合は、array<$" + typeName(type) + "> のように '$' が必要です");
-		} else if (isObject(type)) {
-			report(ErrorCode::UnexpectedToken, element.position, quotedObject(type) + " を要素とする配列には、まだ対応していません");
-		} else if (isOwner) {
+		} else if (isOwner && !isObject(type)) {
 			report(ErrorCode::OwnerOfNonClass, element.position, "配列の要素の型 " + quoted(type) + " はオブジェクトではないので、'$' は付けられません");
 		} else {
 			node.type = Type(ValueType::Array, node);
@@ -1776,6 +1774,10 @@ private:
 				return;
 			}
 			break;
+		case NodeKind::Index:
+			// 配列の要素は、必ず所有者
+			checkElementValue(node, receiver);
+			return;
 		case NodeKind::Cast:
 			// 変換しても、同じオブジェクトを指す。オブジェクトを生成する式は castType で報告済み
 			if (isOwnerReceiver) break;
@@ -1819,6 +1821,16 @@ private:
 		});
 		if (leaves) {
 			report(ErrorCode::OwnerLeavesScope, node.position, "所有者 " + name + " のオブジェクトは、有効範囲を抜けるときに破棄されるので、値として返せません");
+		}
+	}
+
+	/// <summary>オブジェクトを所有する配列の要素と、それを受け取る側の組み合わせを調べる。要素から所有権を移すことはできない。</summary>
+	void checkElementValue(const Node& node, Receiver receiver)
+	{
+		const ErrorCode code = receiver == Receiver::OwnerVariable ? ErrorCode::AssignmentWithoutMove
+			: receiver == Receiver::OwnerArgument ? ErrorCode::ArgumentWithoutMove : ErrorCode::ReturnWithoutMove;
+		if (receiver == Receiver::OwnerVariable || receiver == Receiver::OwnerArgument || receiver == Receiver::OwnerReturn) {
+			report(code, node.position, "オブジェクトは配列の要素が所有しているので、別の所有者へは渡せません");
 		}
 	}
 
@@ -1888,6 +1900,7 @@ private:
 		}
 		if (expected.kind == ValueType::Array) {
 			checkElementCount(node);
+			selectElementConstructor(node, elementOf(expected).type);
 			return expected;
 		}
 		if (expected == ValueType::None) {
@@ -1910,6 +1923,28 @@ private:
 		}
 		if (!isValid) {
 			report(ErrorCode::ConstructorNotFound, node.position, "配列を作る new() には、int64 へ暗黙的に変換できる要素数を 1 つ指定します");
+		}
+	}
+
+	/// <summary>配列を作る new(要素数) が、要素ごとに呼び出すコンストラクタを決める。</summary>
+	/// <param name="node">New のノード。</param>
+	/// <param name="element">要素の型。</param>
+	void selectElementConstructor(Node& node, Type element)
+	{
+		if (element.kind == ValueType::Interface) {
+			report(ErrorCode::ConstructorNotFound, node.position, "要素が" + quotedObject(element) + " の配列は、生成するクラスが決まらないので、new(要素数) では作れません");
+			return;
+		}
+		if (element.kind != ValueType::Class) return;
+		const std::vector<const Definition*>& constructors = classes_.at(element.declaration).constructors;
+		if (constructors.empty()) return; // コンストラクタを省略したクラス
+		const auto found = std::find_if(constructors.begin(), constructors.end(), [](const Definition* constructor) { return constructor->parameters.empty(); });
+		if (found == constructors.end()) {
+			report(ErrorCode::ConstructorNotFound, node.position, quotedObject(element) + " に引数なしのコンストラクタがないので、配列を new(要素数) では作れません");
+		} else if (!canAccess(*(*found)->node, *element.declaration, element.declaration, false)) {
+			reportInaccessibleMember(node.position, *(*found)->node);
+		} else {
+			node.declaration = (*found)->node;
 		}
 	}
 
@@ -2923,10 +2958,11 @@ private:
 			state_.items.erase(target.declaration);
 		}
 		if (isPlain) {
-			if (checkAssignable(value, right, left) && target.declaration) {
-				const Node& declaration = *target.declaration;
-				checkReceiver(value, declaration.has(NodeFlagOwner) ? Receiver::OwnerVariable
-					: declaration.has(NodeFlagAccessor) ? Receiver::Use : Receiver::BorrowerVariable);
+			// オブジェクトを持つ配列の要素は、必ず所有者
+			const bool isElement = withoutParentheses(*node.children[0]).kind == NodeKind::Index;
+			if (checkAssignable(value, right, left) && (target.declaration || isElement)) {
+				checkReceiver(value, isElement || target.declaration->has(NodeFlagOwner) ? Receiver::OwnerVariable
+					: target.declaration->has(NodeFlagAccessor) ? Receiver::Use : Receiver::BorrowerVariable);
 			}
 			return left;
 		}
@@ -3047,7 +3083,9 @@ private:
 				? "配列リテラルを受け取る型が決まりません" : quoted(expected) + " は配列ではないので、配列リテラルを受け取れません");
 		}
 		const Type element = isKnown ? elementOf(expected).type : ValueType::Unknown;
-		for (Node* value : node.children) checkAssignable(*value, checkValue(*value, element), element);
+		for (Node* value : node.children) {
+			if (checkAssignable(*value, checkValue(*value, element), element) && isKnown) checkReceiver(*value, Receiver::OwnerVariable);
+		}
 		return isKnown ? expected : ValueType::Unknown;
 	}
 

@@ -508,11 +508,14 @@ public:
 		const TemporaryDirectory directory;
 		directory.write(L"main.y", "package t;\n"
 			"internal struct S { x: int32; y: int8; }\n"
-			"internal func stop(zero: int32, n: array<const int16>, s: S[]): int32 {\n"
+			"internal func stop(zero: int32, n: array<const int16>, s: S[], c: array<$C>, i: array<const $I>): int32 {\n"
 			"	1 / zero\n"
 			"}\n"
-			"public func entrypoint(): int32 { stop(cast<int32>(make().length), numbers(), items()) }\n"
+			"public func entrypoint(): int32 { stop(cast<int32>(make().length), numbers(), items(), objects(), faces()) }\n"
 			"internal func $make(): int8[] { new(0) }\n"
+			"internal interface I { } internal class C: I { public prop $kids: array<$C> = new(0); }\n"
+			"internal func $objects(): array<$C> { new(4) }\n"
+			"internal func $faces(): array<const $I> { const $c: C = new(); [$c] }\n"
 			"internal func $numbers(): array<const int16> { [7i16, 8i16, 9i16] }\n"
 			"internal func $items(): S[] { [{ x = 5, y = 6i8 }, { x = 1 }] }\n");
 		compile(L"-g main.y", directory);
@@ -525,15 +528,17 @@ public:
 			Assert::AreEqual(DWORD{ 4 }, symbols.lineAt(context.Rip));
 			const auto variables = symbols.variablesAt(context.Rip);
 			std::wstring text;
-			for (const wchar_t* name : { L"n", L"s" }) {
+			for (const wchar_t* name : { L"n", L"s", L"c", L"i" }) {
 				const ULONG type = symbols.pointeeOf(variables.at(name).TypeIndex);
 				text += symbols.nameOf(type) + L" {";
 				for (const std::wstring& member : symbols.membersOf(type)) text += L" " + member;
 				struct { uint64_t type; int64_t length; int16_t first; } header{};
 				Assert::IsTrue(ReadProcessMemory(process, reinterpret_cast<const void*>(readVariable<uint64_t>(process, context, variables, name)), &header, sizeof(header), nullptr));
-				text += L" } " + std::to_wstring(header.length) + L" " + std::to_wstring(header.first) + L"\n";
+				text += L" } " + std::to_wstring(header.length);
+				// オブジェクトの要素は、ポインタなので値が決まらない
+				text += (std::wstring_view(name) < L"j" ? L"" : L" " + std::to_wstring(header.first)) + std::wstring(L"\n");
 			}
-			Assert::AreEqual(std::wstring(L"array<const int16> { length:8 first:16 } 3 7\narray<t.S> { length:8 first:16 } 2 5\n"), text);
+			Assert::AreEqual(std::wstring(L"array<const int16> { length:8 first:16 } 3 7\narray<t.S> { length:8 first:16 } 2 5\narray<$t.C> { length:8 first:16 } 4\narray<const $t.I> { length:8 first:16 } 1\n"), text);
 		});
 	}
 

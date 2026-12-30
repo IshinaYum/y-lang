@@ -613,6 +613,44 @@ public:
 		}
 	}
 
+	/// <summary>オブジェクトを要素とする配列を、DLL と EXE の間で受け渡し、もう一方で破棄すること。</summary>
+	TEST_METHOD(ObjectArrays)
+	{
+		constexpr std::string_view library = "package lib;\n"
+			"public class Trace { public static prop order: int64 = 0; public func add(n: int64) { order = order * 10 + n; } }\n"
+			"public interface Item { method value(): int32; }\n"
+			"public class Base: Item { public static prop next: int32 = 0; public prop id: int32; public Base() { next += 1; id = next; } public Base(n: int32) { id = n; } public method value(): int32 { id } public ~Base() { Trace.add(id); } }\n"
+			"public class Plain { public prop x: int32 = 6; }\n"
+			"public class Holder { public prop $items: array<$Base>; public prop kind: int32; public Holder($i: array<$Base>) { items = $i; kind = 1; } public Holder($i: array<$Item>, n: int32) { items = new(n); kind = i[0].value(); } }\n"
+			"public func $make(n: int32): array<$Base> { new(n) }\n"
+			"public func drop($a: array<const $Base>) { }\npublic func dropItems($a: array<$Item>): int32 { a[0].value() + a[1].value() }\n"
+			"public func replace(a: array<$Base>) { a[0] = new(7); }\n";
+		constexpr std::string_view main = "package app; using lib;\n"
+			"import \"kernel32.dll\" { internal func GetProcessHeap(): handle; internal func HeapValidate(h: handle, f: uint32, p: handle): int32; }\n"
+			"internal class Own: Base { public Own(n: int32): base(n) { } public override method value(): int32 { id * 10 } public ~Own() { Trace.add(9); } }\n"
+			"internal func same(n: int64): bool { const o = Trace.order; Trace.order = 0; o == n }\n"
+			"internal func a1() { const $a: array<$Base> = $make(3); a[1] = $own(5); replace(a); }\n"
+			"internal func $own(n: int32): Base { const $o: Own = new(n); $o }\n"
+			"internal func a2() { const $a: array<$Base> = new(2); drop($a); drop([$own(4), new(6)]); }\n"
+			"internal func a3(): int32 { const $o: Own = new(1); const $b: Base = new(2); dropItems([$o, $b]) }\n"
+			"internal func a4(): int32 { const $h: Holder = new([new(3)]); const $b: Base = new(8); const $g: Holder = new([$b], 2); const $p: array<$Plain> = new(4); h.kind * 100 + g.kind * 10 + p[3].x }\n"
+			"public func entrypoint(): int32 {\n"
+			"	a1(); if (!same(213957i64)) { return 1; }\n"
+			"	Base.next = 0; a2(); if (!same(21694i64)) { return 2; }\n"
+			"	if (a3() != 12 || !same(291i64)) { return 3; }\n"
+			"	Base.next = 0; if (a4() != 186 || !same(8213i64)) { return 4; }\n"
+			"	if (HeapValidate(GetProcessHeap(), 0u32, cast<handle>(0)) == 0) { return 5; } 0\n"
+			"}\n";
+		for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"lib.y", library);
+			directory.write(L"main.y", main);
+			compile(option + L"--target=dll lib.y", directory);
+			compile(option + L"-r lib.dll main.y", directory);
+			Assert::AreEqual(0, run(L"main.exe", directory), option.c_str());
+		}
+	}
+
 	/// <summary>メタデータが壊れている、または対応していないバージョンの DLL。</summary>
 	TEST_METHOD(BrokenMetadata)
 	{

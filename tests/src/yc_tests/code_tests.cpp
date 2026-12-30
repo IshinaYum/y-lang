@@ -1675,17 +1675,63 @@ public:
 			"import \"kernel32.dll\" { internal func GetProcessHeap(): handle; internal func HeapValidate(h: handle, f: uint32, p: handle): int32; internal func HeapSummary(h: handle, f: uint32, p: handle): int32; }\n"
 			"internal struct Summary { size: uint32; allocated: uint64; committed: uint64; reserved: uint64; maximum: uint64; }\n"
 			"internal func used(): uint64 { var s: Summary = { size = 40u32 }; if (HeapSummary(GetProcessHeap(), 0u32, addressof(s)) == 0) { return 0u64; } s.allocated }\n"
-			"internal class Box { public prop $items: int64[] = new(10000); }\n"
+			"internal class Box { public prop $items: int64[] = new(10000); public prop $boxes: array<$Big> = new(20); }\n"
+			"internal class Big { public prop $items: int64[] = new(500); }\n"
 			"internal func $make(): int64[] { new(10000) }\ninternal func drop($v: int64[]) { }\n"
 			"internal func $pick(b: bool): int64[] { const $x: int64[] = new(10000); const $y: int64[] = new(10000); if (b) $x else $y }\n"
 			"internal func leave(n: int32): int64 { const $v: int64[] = $make(); const $w: int64[] = [v[0], if (n > 0) { return 1i64; } else 2i64, 3i64]; w.length }\n"
 			"internal func cycle(i: int32) {\n"
 			"	make(); drop($make()); drop(new(10000)); make().length; const $p: int64[] = $pick(i < 100); var $q: int64[] = new(10000); q = $p; q = new(10000);\n"
-			"	const $b: Box = new(); b.items = $q; b.items = $make(); leave(i - 100);\n"
+			"	const $b: Box = new(); b.items = $q; b.items = $make(); b.boxes[3] = new(); b.boxes = new(10); leave(i - 100);\n"
 			"}\n");
 		program.statement("cycle(1); const before = used(); for (var i = 0; i < 200; ++i) { cycle(i); } const after = used();");
 		program.check("before != 0u64 && after < before + 400000u64");
 		program.check("HeapValidate(GetProcessHeap(), 0u32, cast<handle>(0)) != 0");
+		program.run();
+	}
+
+	/// <summary>オブジェクトを要素とする配列の、生成と破棄の順序と回数。</summary>
+	TEST_METHOD(ObjectElements)
+	{
+		CheckProgram program(std::string(traceDeclarations)
+			+ "internal interface Item { prop id: uint32; method twice(): uint32; }\n"
+			"internal class N: Item { public static prop next: uint32 = 0u32; public prop head: int8 = 1i8; public prop id: uint32; public N() { ++next; id = next; log(next); } public N(n: uint32) { id = n; } public method twice(): uint32 { id * 2u32 } public ~N() { log(id); } }\n"
+			"internal class M: N { public prop $inner: T; public M(n: uint32): base(n) { inner = new(n + 1u32); } public override method twice(): uint32 { id * 3u32 } }\n"
+			"internal class Empty { }\ninternal class Node { public prop $kids: array<$Node> = new(0); public prop $t: T; public Node() { t = new(0u32); } public Node(n: uint32) { t = new(n); } }\n"
+			"internal class Nodes { public prop $list: array<$N> = new(2); }\n"
+			"internal func count(n: int32) { const $a: array<$N> = new(n); log(0u32); }\n"
+			"internal func literal() { const $x: T = new(1u32); const $a: array<$T> = [$x, $make(2u32), new(3u32)]; }\n"
+			"internal func replace() { const $a: array<$T> = [new(1u32), new(2u32)]; a[0] = new(3u32); log(0u32); a[1] = $make(4u32); log(0u32); }\n"
+			"internal func early(n: int32): uint32 { const $k: T = new(9u32); const $a: array<$T> = [new(1u32), if (n == 0) { return 5u32; } else if (n == 1) $k else new(2u32), new(3u32)]; a[1].id }\n"
+			"internal func loops() { for (var i = 0; i < 3; ++i) { const $a: array<$T> = [new(1u32), if (i == 1) { continue; } else new(2u32)]; } }\n"
+			"internal func interfaces(): uint32 { const $m: M = new(5u32); const $a: array<$Item> = [$m, $new2(), $item(7u32)]; a[1] = $item(3u32); const b: array<const $Item> = a; b[0].twice() + b[1].twice() + b[2].id }\n"
+			"internal func $new2(): N { new(2u32) }\ninternal func $item(n: uint32): Item { const $o: N = new(n); $o }\n"
+			"internal func tree() { const $r: Node = new(1u32); r.kids = [new(2u32), new(3u32)]; r.kids[0].kids = [new(4u32)]; }\n"
+			"internal func $give(): array<$T> { const $a: array<$T> = [new(1u32), new(2u32)]; $a }\n"
+			"internal func drop($a: array<const $T>) { log(0u32); }\n"
+			"internal func held(c: int32) { give()[c].id; log(0u32); drop($give()); }\n"
+			"internal func property() { N.next = 0u32; const $n: Nodes = new(); n.list = [new(8u32)]; log(0u32); }\n"
+			"internal func empties(n: int64): int64 { const $e: array<$Empty> = new(n); e[0] = new(); e.length }\n");
+		const auto check = [&](const std::string& statement, const std::string& order) {
+			program.statement("Log.order = 0u64; " + statement);
+			program.check("Log.order == " + order + "u64 && Log.live == 0");
+		};
+		check("N.next = 0u32; count(3);", "1230321");
+		check("count(0);", "0");
+		check("literal();", "321");
+		check("replace();", "102043");
+		// 作りかけの配列を破棄する。まだ書いていない要素は無視する
+		check("const e0 = early(0);", "19");
+		check("const e1 = early(1);", "391");
+		check("const e2 = early(2);", "3219");
+		program.check("e0 == 5u32 && e1 == 9u32 && e2 == 2u32");
+		check("loops();", "21121");
+		check("const s = interfaces();", "27365");
+		program.check("s == 28u32");
+		check("tree();", "1324");
+		check("held(1);", "210021");
+		check("property();", "122108");
+		program.check("empties(5i64) == 5i64");
 		program.run();
 	}
 
@@ -1696,11 +1742,11 @@ public:
 			"s[-n] = { x = 1 };", "a[3];", "e[0];", "e[n - 1] = 1;", "make(0i64)[0];",
 			// 範囲の検査は、右側の式より先
 			"a[n + 2] = quit();",
-			"make(-1i64 * n);", "make(9223372036854775807i64);", "make(2305843009213693952i64 * n);", "make(4611686018427387904i64);", "make(1099511627776i64);" };
+			"make(-1i64 * n);", "o[n + 2] = new();", "o[-n].x;", "objects(-1i64 * n);", "make(9223372036854775807i64);", "make(2305843009213693952i64 * n);", "make(4611686018427387904i64);", "make(1099511627776i64);" };
 		std::string source = "package t;\n"
 			"import \"kernel32.dll\" { internal func GetEnvironmentVariableW(name: string16, buffer: handle, size: uint32): uint32; internal func ExitProcess(code: uint32); internal func MulDiv(a: int32, b: int32, c: int32): int32; }\n"
-			"internal struct S { x: int32; y: int8; }\ninternal func quit(): int32 { ExitProcess(9u32); 0 }\ninternal func $make(n: int64): int64[] { new(n) }\n"
-			"public func entrypoint(): int32 {\n	const n = MulDiv(1, 1, 1); const $a: int32[] = new(3); const $s: S[] = new(3); const $e: int32[] = new(0); a[n + 1] = 1; s[n - 1].y = 1i8;\n"
+			"internal struct S { x: int32; y: int8; }\ninternal func quit(): int32 { ExitProcess(9u32); 0 }\ninternal func $make(n: int64): int64[] { new(n) }\ninternal class O { public prop x: int32 = 1; }\ninternal func objects(n: int64) { const $a: array<$O> = new(n); }\n"
+			"public func entrypoint(): int32 {\n	const n = MulDiv(1, 1, 1); const $a: int32[] = new(3); const $s: S[] = new(3); const $e: int32[] = new(0); const $o: array<$O> = new(3); o[n + 1].x = 1; a[n + 1] = 1; s[n - 1].y = 1i8;\n"
 			"	const number = GetEnvironmentVariableW(\"YC_TEST_CASE\"u16, cast<handle>(0), 0u32);\n";
 		for (size_t i = 0; i < cases.size(); ++i) source += "\tif (number == " + std::to_string(i + 2) + "u32) { " + cases[i] + " }\n";
 		source += "\t0\n}\n";

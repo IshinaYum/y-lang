@@ -37,6 +37,10 @@ constexpr const char* destroyName = "$yc.destroy";
 constexpr const char* destroyInterfaceName = "$yc.destroyInterface";
 constexpr const char* newArrayName = "$yc.newArray";
 constexpr const char* arrayTypeName = "$yc.array$$type";
+constexpr const char* objectArrayTypeName = "$yc.array.object$$type";
+constexpr const char* interfaceArrayTypeName = "$yc.array.interface$$type";
+constexpr const char* dropObjectArrayName = "$yc.array.object$$drop";
+constexpr const char* dropInterfaceArrayName = "$yc.array.interface$$drop";
 
 // 文字列の値が指す位置より前にある、長さのバイト数
 constexpr uint64_t stringHeaderSize = 8;
@@ -360,10 +364,12 @@ public:
 	}
 
 	/// <summary>配列の型の情報を返す。まだ無い場合は宣言する。</summary>
-	llvm::GlobalVariable* arrayType() const
+	/// <param name="element">要素の型。</param>
+	llvm::GlobalVariable* arrayType(ValueType element) const
 	{
-		if (llvm::GlobalVariable* existing = module_.getNamedGlobal(arrayTypeName)) return existing;
-		auto* const result = new llvm::GlobalVariable(module_, llvm::PointerType::getUnqual(context()), true, llvm::GlobalValue::ExternalLinkage, nullptr, arrayTypeName);
+		const char* const name = element == ValueType::Class ? objectArrayTypeName : element == ValueType::Interface ? interfaceArrayTypeName : arrayTypeName;
+		if (llvm::GlobalVariable* existing = module_.getNamedGlobal(name)) return existing;
+		auto* const result = new llvm::GlobalVariable(module_, llvm::PointerType::getUnqual(context()), true, llvm::GlobalValue::ExternalLinkage, nullptr, name);
 		result->setAlignment(llvm::Align(8));
 		return result;
 	}
@@ -1073,7 +1079,8 @@ private:
 			return;
 		}
 		const INode& target = withoutParentheses(node);
-		const bool isOwner = isObject(node.getType()) && target.getDeclaration() && hasFlag(*target.getDeclaration(), yca::NodeFlagOwner);
+		// 配列の要素は、必ず所有者
+		const bool isOwner = isObject(node.getType()) && (target.getKind() == NodeKind::Index || hasFlag(*target.getDeclaration(), yca::NodeFlagOwner));
 		llvm::Value* const previous = isOwner ? builder_.CreateLoad(builder_.getPtrTy(), place.address) : nullptr;
 		store(value, place.address, node);
 		if (previous) emitDestroy(previous, node.getType() == ValueType::Interface);
@@ -1084,7 +1091,31 @@ private:
 	/// <param name="count">要素数。int64。</param>
 	llvm::Value* emitNewArray(const INode& node, llvm::Value* count)
 	{
-		return builder_.CreateCall(module_.newArray(), { module_.arrayType(), count, builder_.getInt64(module_.layouts().of(elementOf(node)).size) });
+		const INode& element = elementOf(node);
+		return builder_.CreateCall(module_.newArray(), { module_.arrayType(element.getType()), count, builder_.getInt64(module_.layouts().of(element).size) });
+	}
+
+	/// <summary>配列の要素を、先頭から順に、引数なしのコンストラクタで生成する。</summary>
+	/// <param name="node">配列を作る New のノード。</param>
+	/// <param name="array">要素が 0 で埋まっている配列。</param>
+	/// <param name="count">要素数。int64。</param>
+	void emitNewElements(const INode& node, llvm::Value* array, llvm::Value* count)
+	{
+		llvm::BasicBlock* const entry = builder_.GetInsertBlock();
+		llvm::BasicBlock* const condition = createBlock("elements");
+		llvm::BasicBlock* const body = createBlock("element");
+		llvm::BasicBlock* const end = createBlock("created");
+		builder_.CreateBr(condition);
+		builder_.SetInsertPoint(condition);
+		llvm::PHINode* const index = builder_.CreatePHI(builder_.getInt64Ty(), 2);
+		index->addIncoming(builder_.getInt64(0), entry);
+		builder_.CreateCondBr(builder_.CreateICmpULT(index, count), body, end);
+		builder_.SetInsertPoint(body);
+		llvm::Value* const object = emitNewObject(*elementOf(node).getTypeDeclaration(), node.getDeclaration(), {});
+		builder_.CreateStore(object, builder_.CreateInBoundsGEP(builder_.getPtrTy(), fieldAddress(array, arrayHeaderSize), { index }));
+		index->addIncoming(builder_.CreateAdd(index, builder_.getInt64(1)), builder_.GetInsertBlock());
+		builder_.CreateBr(condition);
+		builder_.SetInsertPoint(end);
 	}
 
 	/// <summary>配列リテラルを生成する。</summary>
@@ -1151,13 +1182,26 @@ private:
 	/// <summary>new() を生成する。</summary>
 	llvm::Value* emitNew(const INode& node)
 	{
-		if (node.getType() == ValueType::Array) return emitNewArray(node, emitValue(*node.getChild(0)));
+		if (node.getType() == ValueType::Array) {
+			llvm::Value* const count = emitValue(*node.getChild(0));
+			llvm::Value* const array = emitNewArray(node, count);
+			if (elementOf(node).getType() == ValueType::Class) emitNewElements(node, array, count);
+			return array;
+		}
 		const INode& declaration = *node.getTypeDeclaration();
-		const INode& constructor = node.getDeclaration() ? *node.getDeclaration() : declaration;
 		std::vector<llvm::Value*> arguments;
-		emitArguments(node, 0, signatureOf(constructor), arguments);
+		emitArguments(node, 0, signatureOf(node.getDeclaration() ? *node.getDeclaration() : declaration), arguments);
+		return emitNewObject(declaration, node.getDeclaration(), arguments);
+	}
+
+	/// <summary>クラスのオブジェクトのメモリを確保し、コンストラクタを呼び出す。</summary>
+	/// <param name="declaration">クラス。</param>
+	/// <param name="constructor">コンストラクタ。クラスがコンストラクタを省略している場合は nullptr。</param>
+	/// <param name="arguments">コンストラクタの引数。</param>
+	llvm::Value* emitNewObject(const INode& declaration, const INode* constructor, const std::vector<llvm::Value*>& arguments)
+	{
 		llvm::Value* const object = builder_.CreateCall(module_.allocate(), { builder_.getInt64(module_.layouts().ofObject(declaration).size) });
-		emitCallTo(constructor, object, arguments, nullptr);
+		emitCallTo(constructor ? *constructor : declaration, object, arguments, nullptr);
 		return object;
 	}
 
@@ -2094,6 +2138,38 @@ void generateObjectFunctions(llvm::Module& module, const ModuleGenerator& genera
 	builder.CreateRetVoid();
 }
 
+/// <summary>オブジェクトを要素とする配列の、すべての要素を後ろから順に破棄し、メモリを解放する関数を作る。</summary>
+/// <param name="name">作る関数の名前。</param>
+/// <param name="destroyElementName">要素を破棄する関数の名前。</param>
+llvm::Function* generateArrayDrop(const ModuleGenerator& generator, const char* name, const char* destroyElementName)
+{
+	llvm::Function* const drop = generator.pointerFunction(name);
+	generator.setVisibility(*drop, false);
+	const auto createBlock = [&](const char* blockName) { return llvm::BasicBlock::Create(generator.context(), blockName, drop); };
+	llvm::BasicBlock* const entry = createBlock("entry");
+	llvm::BasicBlock* const condition = createBlock("condition");
+	llvm::BasicBlock* const body = createBlock("body");
+	llvm::BasicBlock* const end = createBlock("end");
+	llvm::IRBuilder<> builder(entry);
+	llvm::Value* const array = drop->getArg(0);
+	llvm::Value* const elements = builder.CreatePtrAdd(array, builder.getInt64(arrayHeaderSize));
+	llvm::Value* const count = builder.CreateLoad(builder.getInt64Ty(), builder.CreatePtrAdd(array, builder.getInt64(arrayLengthOffset)));
+	builder.CreateBr(condition);
+	builder.SetInsertPoint(condition);
+	llvm::PHINode* const remaining = builder.CreatePHI(builder.getInt64Ty(), 2);
+	remaining->addIncoming(count, entry);
+	builder.CreateCondBr(builder.CreateIsNull(remaining), end, body);
+	builder.SetInsertPoint(body);
+	llvm::Value* const index = builder.CreateSub(remaining, builder.getInt64(1));
+	builder.CreateCall(generator.pointerFunction(destroyElementName), { builder.CreateLoad(builder.getPtrTy(), builder.CreateInBoundsGEP(builder.getPtrTy(), elements, { index })) });
+	remaining->addIncoming(index, body);
+	builder.CreateBr(condition);
+	builder.SetInsertPoint(end);
+	builder.CreateCall(generator.pointerFunction(freeName), { array });
+	builder.CreateRetVoid();
+	return drop;
+}
+
 /// <summary>配列を作る関数と、配列の型の情報を作る。</summary>
 void generateArrayFunctions(const ModuleGenerator& generator)
 {
@@ -2117,10 +2193,15 @@ void generateArrayFunctions(const ModuleGenerator& generator)
 	builder.CreateStore(count, builder.CreatePtrAdd(array, builder.getInt64(arrayLengthOffset)));
 	builder.CreateRet(array);
 
+	const auto defineType = [&](ValueType element, llvm::Function* drop) {
+		llvm::GlobalVariable* const type = generator.arrayType(element);
+		type->setInitializer(drop);
+		generator.setVisibility(*type, false);
+	};
 	// 要素がオブジェクトではない配列は、メモリを解放するだけで破棄できる
-	llvm::GlobalVariable* const type = generator.arrayType();
-	type->setInitializer(generator.pointerFunction(freeName));
-	generator.setVisibility(*type, false);
+	defineType(ValueType::Int8, generator.pointerFunction(freeName));
+	defineType(ValueType::Class, generateArrayDrop(generator, dropObjectArrayName, destroyName));
+	defineType(ValueType::Interface, generateArrayDrop(generator, dropInterfaceArrayName, destroyInterfaceName));
 }
 
 /// <summary>2 つの文字列の長さと内容を比べる関数を作る。</summary>
