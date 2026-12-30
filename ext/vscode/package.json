@@ -3,8 +3,12 @@
   "displayName": "y-lang",
   "description": "y-lang（.y）のシンタックスハイライト",
   "version": "0.0.1",
-  "publisher": "y-lang",
-  "private": true,
+  "publisher": "IshinaYum",
+	"license": "Apache-2.0",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/IshinaYum/y-lang.git"
+	},
   "engines": {
     "vscode": "^1.75.0"
   },

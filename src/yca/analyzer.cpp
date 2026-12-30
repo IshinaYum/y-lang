@@ -59,6 +59,7 @@ public:
 	/// <summary>解析の後で、ソースごとのエラーと警告から、公開する診断の一覧を作る。</summary>
 	void complete(AnalysisStage stage)
 	{
+		diagnostics_.clear();
 		stage_ = stage;
 		for (size_t i = 0; i < sources_.size(); ++i) {
 			for (const SourceError& error : sources_[i].errors) {
@@ -140,7 +141,7 @@ private:
 };
 
 /// <summary>IAnalyzer の実装。</summary>
-class Analyzer final : public IAnalyzer {
+class Analyzer final : public IEditableAnalyzer {
 public:
 	/// <summary>解析の指定を渡して作る。</summary>
 	explicit Analyzer(const Options& options) : options_(options), result_(sources_, references_)
@@ -176,6 +177,59 @@ public:
 		analyzed_ = true;
 		return guarded([&] {
 			for (Source& source : sources_) {
+				analyzeSource(source);
+			}
+			result_.complete(analyzeAllSemantics());
+			*result = &result_;
+			return Status::Ok;
+		});
+	}
+
+	/// <summary>IEditableAnalyzer::appendSource の実装。</summary>
+	Status appendSource(const char* name, uint32_t nameLength, const char* text, uint32_t textLength) noexcept override
+	{
+		if ((!name && nameLength != 0) || (!text && textLength != 0)) return Status::InvalidArgument;
+		return guarded([&] {
+			Source source;
+			if (nameLength != 0) source.name.assign(name, nameLength);
+			if (textLength != 0) source.text.assign(text, textLength);
+			sources_.push_back(std::move(source));
+			return Status::Ok;
+		});
+	}
+
+	/// <summary>IEditableAnalyzer::updateSource の実装。</summary>
+	Status updateSource(uint32_t sourceIndex, const char* text, uint32_t textLength) noexcept override
+	{
+		if (sourceIndex >= sources_.size() || (!text && textLength != 0)) return Status::InvalidArgument;
+		return guarded([&] {
+			std::string replacement;
+			if (textLength != 0) replacement.assign(text, textLength);
+			sources_[sourceIndex].text.swap(replacement);
+			return Status::Ok;
+		});
+	}
+
+	/// <summary>IEditableAnalyzer::removeSource の実装。</summary>
+	Status removeSource(uint32_t sourceIndex) noexcept override
+	{
+		if (sourceIndex >= sources_.size()) return Status::InvalidArgument;
+		sources_.erase(sources_.begin() + sourceIndex);
+		return Status::Ok;
+	}
+
+	/// <summary>IEditableAnalyzer::reanalyze の実装。</summary>
+	Status reanalyze(const IResult** result) noexcept override
+	{
+		if (!result) return Status::InvalidArgument;
+		*result = nullptr;
+		if (!analyzed_) return analyze(result);
+		return guarded([&] {
+			for (Source& source : sources_) {
+				source.errors.clear();
+				source.tokens.clear();
+				source.ast = Ast{};
+				source.astDump.reset();
 				analyzeSource(source);
 			}
 			result_.complete(analyzeAllSemantics());
@@ -276,4 +330,14 @@ yca::Status ycaCreateAnalyzer(uint32_t apiVersion, const yca::Options* options, 
 		*analyzer = new yca::Analyzer(copied);
 		return yca::Status::Ok;
 	});
+}
+
+yca::Status ycaCreateEditableAnalyzer(uint32_t apiVersion, const yca::Options* options, yca::IEditableAnalyzer** analyzer) noexcept
+{
+	if (!analyzer) return yca::Status::InvalidArgument;
+	*analyzer = nullptr;
+	yca::IAnalyzer* created = nullptr;
+	const yca::Status status = ycaCreateAnalyzer(apiVersion, options, &created);
+	if (status == yca::Status::Ok) *analyzer = static_cast<yca::IEditableAnalyzer*>(created);
+	return status;
 }

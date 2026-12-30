@@ -476,6 +476,43 @@ public:
 		assertStatus(yca::Status::InvalidState, analysis.analyzer().analyze(&result));
 	}
 
+	/// <summary>編集と削除の後で診断とトークンが更新されること。</summary>
+	TEST_METHOD(EditableAnalyzer)
+	{
+		const yca::Options options;
+		yca::IEditableAnalyzer* created = nullptr;
+		assertStatus(yca::Status::Ok, ycaCreateEditableAnalyzer(YCA_API_VERSION, &options, &created));
+		const std::unique_ptr<yca::IAnalyzer, Releaser> analyzer(created);
+		const std::string first = "package p; public func f() { }";
+		const std::string invalid = "";
+		assertStatus(yca::Status::Ok, created->addSource("a", 1, first.data(), static_cast<uint32_t>(first.size())));
+		assertStatus(yca::Status::Ok, created->addSource("b", 1, invalid.data(), 0));
+		const yca::IResult* result = nullptr;
+		assertStatus(yca::Status::Ok, created->reanalyze(&result));
+		const yca::Diagnostic* diagnostics = nullptr;
+		uint32_t count = 0;
+		assertStatus(yca::Status::Ok, result->getDiagnostics(&diagnostics, &count));
+		Assert::AreEqual(uint32_t{ 1 }, count);
+		const std::string fixed = "package p;";
+		assertStatus(yca::Status::Ok, created->updateSource(1, fixed.data(), static_cast<uint32_t>(fixed.size())));
+		assertStatus(yca::Status::Ok, created->reanalyze(&result));
+		assertStatus(yca::Status::Ok, result->getDiagnostics(&diagnostics, &count));
+		Assert::AreEqual(uint32_t{ 0 }, count);
+		const yca::Token* tokens = nullptr;
+		assertStatus(yca::Status::Ok, result->getTokens(1, &tokens, &count));
+		Assert::IsTrue(count > 0);
+		assertStatus(yca::Status::Ok, created->removeSource(0));
+		assertStatus(yca::Status::Ok, created->reanalyze(&result));
+		assertStatus(yca::Status::Ok, result->getTokens(0, &tokens, &count));
+		Assert::IsTrue(count > 0);
+		assertStatus(yca::Status::InvalidArgument, result->getTokens(1, &tokens, &count));
+		assertStatus(yca::Status::Ok, created->appendSource("c", 1, invalid.data(), 0));
+		assertStatus(yca::Status::Ok, created->reanalyze(&result));
+		assertStatus(yca::Status::Ok, result->getDiagnostics(&diagnostics, &count));
+		Assert::AreEqual(uint32_t{ 1 }, count);
+		Assert::AreEqual(uint32_t{ 1 }, diagnostics[0].sourceIndex);
+	}
+
 	/// <summary>ソースが 0 件でも成功すること。</summary>
 	TEST_METHOD(NoSources)
 	{

@@ -24,12 +24,12 @@ yls.exe  ---+      （構文解析・意味解析）
 |------------|------|------|------|
 | `yc`  | EXE | `src/yc`  | コンパイラ本体。`yca` を呼び出す |
 | `yca` | DLL | `src/yca` | 字句解析・構文解析・意味解析 |
-| `yls` | EXE | `src/yls` | 言語サーバー。`yca` の解析結果を LSP でエディターに渡す（未作成） |
+| `yls` | EXE | `src/yls` | 言語サーバー。標準入出力の LSP で診断とセマンティックトークンを渡す |
 | VSCode 拡張機能 | TypeScript | `ext/vscode` | TextMate 文法による色分けと、`yls` の起動（起動は未実装） |
 
 - 依存の向きは `yc`・`yls` から `yca` への一方向です。`yca` は `yc` と `yls` に依存しません。`yc` と `yls` も互いに依存しません。
 - `yca.dll` は、ビルド時に `yc.exe` と同じフォルダへコピーします。`yls.exe` も同じ方法にします。
-- VSCode 拡張機能は `yls.exe` を起動し、LSP で通信します（`yls` の作成後に実装）。`yca.dll` は直接使いません。
+- VSCode 拡張機能は `yls.exe` を起動し、LSP で通信します。拡張機能側の起動処理は未実装です。`yca.dll` は直接使いません。
 - `yc`・`yca`・`yls` は C++20、x64 専用です。
 - ツールセットは ClangCL です。MSVC（`cl.exe`）は使いません。
 

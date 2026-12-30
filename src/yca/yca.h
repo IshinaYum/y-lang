@@ -412,6 +412,22 @@ protected:
 	~IAnalyzer() = default;
 };
 
+/// <summary>編集後の再解析を行う。追加・編集・削除の後、以前の IResult とその参照は無効になる。</summary>
+class IEditableAnalyzer : public IAnalyzer {
+public:
+	/// <summary>解析済みのコンパイル単位にもソースを追加する。ソース番号は末尾になる。</summary>
+	virtual Status appendSource(const char* name, uint32_t nameLength, const char* text, uint32_t textLength) noexcept = 0;
+
+	/// <summary>指定したソースの内容を置き換える。次の reanalyze で反映する。</summary>
+	virtual Status updateSource(uint32_t sourceIndex, const char* text, uint32_t textLength) noexcept = 0;
+
+	/// <summary>指定したソースを削除する。後続のソース番号は 1 つ減る。</summary>
+	virtual Status removeSource(uint32_t sourceIndex) noexcept = 0;
+
+	/// <summary>現在のソースを再解析する。以前の IResult とその参照は無効になる。</summary>
+	virtual Status reanalyze(const IResult** result) noexcept = 0;
+};
+
 } // namespace yca
 
 /// <summary>IAnalyzer を作る。</summary>
@@ -419,3 +435,6 @@ protected:
 /// <param name="options">解析の指定。</param>
 /// <param name="analyzer">作成した IAnalyzer。使い終わったら release() を呼ぶ。</param>
 extern "C" YCA_API yca::Status ycaCreateAnalyzer(uint32_t apiVersion, const yca::Options* options, yca::IAnalyzer** analyzer) noexcept;
+
+/// <summary>編集後の再解析に対応する IEditableAnalyzer を作る。</summary>
+extern "C" YCA_API yca::Status ycaCreateEditableAnalyzer(uint32_t apiVersion, const yca::Options* options, yca::IEditableAnalyzer** analyzer) noexcept;

@@ -304,5 +304,11 @@ virtual Status addReference(const char* name, uint32_t nameLength, const void* m
 
 ## 10. 未確定事項
 
+### 編集後の再解析 API
+
+`ycaCreateEditableAnalyzer` で `IEditableAnalyzer` を作る。既存の `IAnalyzer` の仮想関数は変更しない。`appendSource` は解析済みのコンパイル単位にもソースを追加する。`updateSource` は指定番号の本文を置き換え、`removeSource` はそのソースを削除して後続の番号を詰める。`reanalyze` は現在の全ソースを解析し、診断とトークンを更新する。最初の解析にも使用できる。追加・編集・削除の後は、以前の `IResult` とそこから取得したポインタを使用せず、`reanalyze` の結果を取得し直す。
+
+現時点では、再解析時に全ソースの字句・構文・意味解析をやり直す。変更のないソースの解析結果を再利用する最適化は未実装。
+
 - 字句解析など、公開 API から直接呼べない内部処理を単体テストする方法。
-- 増分解析でソースの変更を識別する方法、ソースの更新・削除を行う API、および意味解析結果を無効化する範囲。
+- 増分解析で変更のないソースの解析結果を再利用する方法と、意味解析結果を無効化する範囲。
