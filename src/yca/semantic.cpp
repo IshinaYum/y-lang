@@ -1899,6 +1899,7 @@ private:
 			return expected;
 		}
 		if (expected.kind == ValueType::Array) {
+			if (node.children.empty()) return expected; // 要素のない配列
 			checkElementCount(node);
 			selectElementConstructor(node, elementOf(expected).type);
 			return expected;
@@ -1922,7 +1923,7 @@ private:
 			argument->convertedType = ValueType::Int64;
 		}
 		if (!isValid) {
-			report(ErrorCode::ConstructorNotFound, node.position, "配列を作る new() には、int64 へ暗黙的に変換できる要素数を 1 つ指定します");
+			report(ErrorCode::ConstructorNotFound, node.position, "配列を作る new() に指定できるのは、int64 へ暗黙的に変換できる要素数 1 つだけです");
 		}
 	}
 
@@ -2472,11 +2473,17 @@ private:
 		for (size_t i = count; i > 0; --i) {
 			if (type == ValueType::Unknown) return {};
 			Node& member = *members[i - 1];
-			if (type.kind == ValueType::Array && member.text == "length") {
+			if (type.kind == ValueType::Array && (member.text == "length" || member.text == "handle")) {
+				const bool isHandle = member.text == "handle";
+				if (isHandle && isObject(elementOf(type).type)) {
+					report(ErrorCode::NameNotFound, member.namePosition, "要素がオブジェクトの配列に、メンバー 'handle' はありません");
+					return {};
+				}
 				classify(member, TokenKind::Property, TokenModifierReadonly);
-				resolved = { nullptr, nullptr, ValueType::Int64 };
+				const Type result = isHandle ? ValueType::Handle : ValueType::Int64;
+				resolved = { nullptr, nullptr, result };
 				isSelf = false;
-				if (i > 1) member.type = type = ValueType::Int64;
+				if (i > 1) member.type = type = result;
 				continue;
 			}
 			const Node* const field = type.kind == ValueType::Struct ? findField(type.declaration, member.text)
@@ -2713,7 +2720,7 @@ private:
 		// 構造体のフィールドの場合は、構造体を持つ変数・プロパティ・配列の要素を変更できるかどうかで決まる
 		const Node* storage = &node;
 		if (node.kind == NodeKind::Member && !node.declaration) {
-			report(ErrorCode::ReadonlyPropertyModified, node.position, "配列の length は読み取り専用です");
+			report(ErrorCode::ReadonlyPropertyModified, node.position, "配列の " + node.text + " は読み取り専用です");
 			return {};
 		}
 		while (storage->kind == NodeKind::Member && storage->declaration->kind == NodeKind::Field) storage = &withoutParentheses(*storage->children[0]);

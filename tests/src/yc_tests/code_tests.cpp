@@ -1735,10 +1735,62 @@ public:
 		program.run();
 	}
 
+	/// <summary>要素のない配列と、引数の無いコンストラクタがないクラスでの使用。</summary>
+	TEST_METHOD(EmptyArrays)
+	{
+		CheckProgram program(std::string(traceDeclarations)
+			+ "internal interface Item { }\n"
+			"internal class Node { public prop $kids: array<$Node> = []; public prop $items: array<$Item> = new(); public prop $t: T; public Node(n: uint32) { t = new(n); } }\n"
+			"internal func $empty(n: int32): int32[] { if (n == 0) { return new(); } else if (n == 1) { return []; } [n] }\n"
+			"internal func tree(): int64 { const $r: Node = new(1u32); r.kids = [new(2u32), new(3u32)]; r.kids[1].kids = [new(4u32)]; r.kids[0].kids = new(); r.kids.length + r.kids[0].kids.length + r.items.length }\n");
+		program.statement("var $a: int32[] = []; var $b: int32[] = new(); const $c: array<$Item> = []; const $d: array<const $Node> = new();");
+		program.check("a.length == 0i64 && b.length == 0i64 && c.length == 0i64 && d.length == 0i64");
+		program.statement("a = [1, 2]; b = $a; const first = b.length; b = []; const second = b.length; b = new();");
+		program.check("first == 2i64 && second == 0i64 && b.length == 0i64");
+		program.check("empty(0).length == 0i64 && empty(1).length == 0i64 && empty(2)[0] == 2");
+		program.statement("Log.order = 0u64; const count = tree();");
+		program.check("count == 2i64 && Log.order == 1342u64 && Log.live == 0");
+		program.run();
+	}
+
+	/// <summary>配列の要素の並びを、外部関数と受け渡しできること。</summary>
+	TEST_METHOD(Handle)
+	{
+		CheckProgram program(
+			"import \"kernel32.dll\" { internal func copy(to: handle, from: handle, size: uint64) as \"RtlMoveMemory\"; internal func lstrlenA(text: handle): int32;\n"
+			"	internal func MultiByteToWideChar(page: uint32, flags: uint32, text: handle, size: int32, buffer: handle, count: int32): int32; }\n"
+			"internal struct Pair { a: int8; b: int32; }\ninternal enum Kind { A = 1, B }\n"
+			"internal class Box { public prop $items: int16[] = new(4); public method fill(from: handle) { copy(items.handle, from, 8u64); } }\n"
+			"internal func $make(n: int32): int32[] { [n, n + 1, n + 2] }\n"
+			"internal func pass(a: array<const int32>): handle { a.handle }\n");
+		program.statement("const $a: int32[] = [1, 2, 3]; const $b: int32[] = new(3); const zero = b[0]; copy(b.handle, a.handle, 12u64);");
+		program.check("zero == 0 && b[0] == 1 && b[1] == 2 && b[2] == 3 && b.length == 3i64 && pass(a) == a.handle && a.handle != b.handle");
+		// 一時的な配列は、呼び出しが終わるまで破棄しない
+		program.statement("copy(b.handle, make(7).handle, 12u64);");
+		program.check("b[0] == 7 && b[1] == 8 && b[2] == 9");
+		program.statement("copy(cast<handle>(cast<uint64>(b.handle) + 4u64), a.handle, 4u64);");
+		program.check("b[0] == 7 && b[1] == 1 && b[2] == 9");
+		program.nextFunction();
+		program.statement("const $p: Pair[] = [{ a = 1i8, b = 2 }, { a = 3i8, b = 4 }]; const $q: Pair[] = new(2); copy(q.handle, p.handle, cast<uint64>(sizeof(Pair)) * 2u64);");
+		program.check("q[0].a == 1i8 && q[0].b == 2 && q[1].a == 3i8 && q[1].b == 4");
+		program.statement("const $k: Kind[] = [Kind.B]; const $l: Kind[] = [Kind.A]; copy(l.handle, k.handle, cast<uint64>(sizeof(Kind)));");
+		program.check("l[0] == Kind.B");
+		// 0 と 1 以外を書き込まれた bool
+		program.statement("const $n: int8[] = [2i8, 0i8]; const $f: bool[] = [false, true]; copy(f.handle, n.handle, 2u64);");
+		program.check("f[0] && !f[1]");
+		program.statement("const $s: int16[] = [5i16, 6i16, 7i16, 8i16]; const $x: Box = new(); x.fill(s.handle);");
+		program.check("x.items[0] == 5i16 && x.items[3] == 8i16");
+		program.statement("const $t: array<const uint8> = [97u8, 98u8, 99u8, 0u8]; const $w: uint16[] = new(8); const size = MultiByteToWideChar(65001u32, 0u32, t.handle, -1, w.handle, 8);");
+		program.check("lstrlenA(t.handle) == 3 && size == 4 && w[0] == 97u16 && w[2] == 99u16 && w[3] == 0u16");
+		program.statement("const $e: int32[] = []; copy(e.handle, make(1).handle, 0u64);");
+		program.check("e.handle != cast<handle>(0)");
+		program.run();
+	}
+
 	/// <summary>範囲外の添え字と要素数で、異常終了すること。</summary>
 	TEST_METHOD(Traps)
 	{
-		const std::vector<std::string> cases = { "a[n + 2];", "a[-n];", "a[n + 2] = 1;", "a[-n] += 1;", "a[n + 2]++;", "a[9223372036854775807i64];", "a[-9223372036854775808i64] = 1;", "s[n + 2].y;", "s[n + 2].y = 1i8;",
+		const std::vector<std::string> cases = { "z[0];", "z[n] = 1;", "a[n + 2];", "a[-n];", "a[n + 2] = 1;", "a[-n] += 1;", "a[n + 2]++;", "a[9223372036854775807i64];", "a[-9223372036854775808i64] = 1;", "s[n + 2].y;", "s[n + 2].y = 1i8;",
 			"s[-n] = { x = 1 };", "a[3];", "e[0];", "e[n - 1] = 1;", "make(0i64)[0];",
 			// 範囲の検査は、右側の式より先
 			"a[n + 2] = quit();",
@@ -1746,7 +1798,7 @@ public:
 		std::string source = "package t;\n"
 			"import \"kernel32.dll\" { internal func GetEnvironmentVariableW(name: string16, buffer: handle, size: uint32): uint32; internal func ExitProcess(code: uint32); internal func MulDiv(a: int32, b: int32, c: int32): int32; }\n"
 			"internal struct S { x: int32; y: int8; }\ninternal func quit(): int32 { ExitProcess(9u32); 0 }\ninternal func $make(n: int64): int64[] { new(n) }\ninternal class O { public prop x: int32 = 1; }\ninternal func objects(n: int64) { const $a: array<$O> = new(n); }\n"
-			"public func entrypoint(): int32 {\n	const n = MulDiv(1, 1, 1); const $a: int32[] = new(3); const $s: S[] = new(3); const $e: int32[] = new(0); const $o: array<$O> = new(3); o[n + 1].x = 1; a[n + 1] = 1; s[n - 1].y = 1i8;\n"
+			"public func entrypoint(): int32 {\n	const n = MulDiv(1, 1, 1); const $a: int32[] = new(3); const $s: S[] = new(3); const $e: int32[] = new(0); const $z: int32[] = []; const $o: array<$O> = new(3); o[n + 1].x = 1; a[n + 1] = 1; s[n - 1].y = 1i8;\n"
 			"	const number = GetEnvironmentVariableW(\"YC_TEST_CASE\"u16, cast<handle>(0), 0u32);\n";
 		for (size_t i = 0; i < cases.size(); ++i) source += "\tif (number == " + std::to_string(i + 2) + "u32) { " + cases[i] + " }\n";
 		source += "\t0\n}\n";

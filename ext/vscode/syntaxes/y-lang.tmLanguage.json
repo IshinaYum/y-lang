@@ -229,6 +229,11 @@
     "keywords": {
       "patterns": [
         {
+          "comment": "配列の handle。型の名前ではなく、メンバーとして扱う。",
+          "name": "variable.other.y-lang",
+          "match": "(?<=\\.)handle\\b"
+        },
+        {
           "name": "keyword.control.import.y-lang",
           "match": "\\b(?:using|import|package)\\b"
         },

@@ -1183,6 +1183,7 @@ private:
 	llvm::Value* emitNew(const INode& node)
 	{
 		if (node.getType() == ValueType::Array) {
+			if (node.getChildCount() == 0) return emitNewArray(node, builder_.getInt64(0));
 			llvm::Value* const count = emitValue(*node.getChild(0));
 			llvm::Value* const array = emitNewArray(node, count);
 			if (elementOf(node).getType() == ValueType::Class) emitNewElements(node, array, count);
@@ -1542,8 +1543,11 @@ private:
 			return module_.stringOf(textOf(node), stringUnitBits(node.getType()));
 		case NodeKind::Name:
 		case NodeKind::Member:
-			// 宣言が無いのは、配列の length だけ
-			if (!node.getDeclaration()) return emitArrayLength(emitValue(*node.getChild(0)));
+			// 宣言が無いのは、配列の length と handle だけ
+			if (!node.getDeclaration()) {
+				llvm::Value* const array = emitValue(*node.getChild(0));
+				return node.getType() == ValueType::Handle ? builder_.CreatePtrToInt(fieldAddress(array, arrayHeaderSize), type) : emitArrayLength(array);
+			}
 			if (node.getDeclaration()->getKind() == NodeKind::EnumMember) {
 				return llvm::ConstantInt::get(type, node.getDeclaration()->getIntegerValue());
 			}

@@ -242,7 +242,7 @@ enum class NodeKind : uint32_t {
 	Method = 55, // メソッド名 [ParameterList, 戻り値の型?, Block]
 	ClassFunction = 56, // 関数名 [ParameterList, 戻り値の型?, Block]
 	This = 57,
-	New = 58, // [引数...]。getDeclaration は、呼び出すコンストラクタ。クラスがコンストラクタを省略している場合は nullptr。型が Array の場合は、要素数 1 つを引数に持ち、getDeclaration は要素ごとに呼び出すコンストラクタ
+	New = 58, // [引数...]。getDeclaration は、呼び出すコンストラクタ。クラスがコンストラクタを省略している場合は nullptr。型が Array の場合は、要素数 1 つを引数に持ち（要素のない配列を作る場合は、引数を持たないことがある）、getDeclaration は要素ごとに呼び出すコンストラクタ
 	Move = 59, // [式]。所有権を移す「$x」（Name または Member）と、所有権を受け取る「$f()」（Call）
 	Interface = 60, // インタフェース名 [BaseList?, InterfaceMethod・InterfaceProperty...]
 	InterfaceMethod = 61, // メソッド名 [ParameterList, 戻り値の型?]
@@ -252,7 +252,7 @@ enum class NodeKind : uint32_t {
 	ReferenceProperty = 65, // プロパティ名 [型, nullptr, nullptr, Setter?]。getIntegerValue は、オブジェクトの先頭からの位置
 	ReferenceConstructor = 66, // クラス名 [ParameterList]
 	ReferenceMethod = 67, // メソッド名または関数名 [ParameterList, 戻り値の型?]。クラスの関数の場合は NodeFlagStatic
-	ArrayLiteral = 68, // [要素...]
+	ArrayLiteral = 68, // [要素...]。要素が無いこともある
 };
 
 /// <summary>アクセス修飾子。Publicted 以降は、クラスのメンバーだけに使う。</summary>

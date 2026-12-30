@@ -127,6 +127,8 @@ const cases = [
     ["a: int32[]", "int32", "support.type.primitive"],
     ["a: myPoint[] = b", "myPoint", "entity.name.type"],
     ["a[i].length", "length", "variable.other"],
+    ["f(buff.handle)", "handle", "variable.other"],
+    ["a: handle = b", "handle", "support.type.primitive"],
     ["sizeof(myType)", "sizeof", "keyword.operator.word"],
     ["sizeof(myType)", "myType", "entity.name.type"],
     ["sizeof(int32)", "sizeof", "keyword.operator.word"],

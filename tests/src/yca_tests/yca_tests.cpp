@@ -730,8 +730,10 @@ public:
 		// 文の先頭の [ はリテラル、式の直後の [ は、改行の後でも添え字
 		assertExpression("ArrayLiteral[ArrayLiteral[Integer 1], StructInitializer[FieldInitializer x[Integer 2]]]", "[[1], { x = 2 }]");
 		assertExpression("Index[Name a, Integer 1]", "a\n[1]");
+		assertExpression("Variable $ a[Type array[Type int8[(none)]], ArrayLiteral]", "var $a: int8[] = [];");
+		assertExpression("Member handle[Member b[Name a]]", "a.b.handle");
 		assertExpression("Move[Index[Name a, Integer 0]]", "$a[0]");
-		for (const char* body : { "a = [];", "a = [1,];", "a = [1;", "a[];", "a[1;", "a[1, 2];", "var b: int8[1];", "var b: int8[;", "var b: array;", "var b: array<>;",
+		for (const char* body : { "a = [,];", "a = [;", "a = [1,];", "a = [1;", "a[];", "a[1;", "a[1, 2];", "var b: int8[1];", "var b: int8[;", "var b: array;", "var b: array<>;",
 			"var b: array<const>;", "var b: array<$const int8>;", "var b: handle<const int8>;", "var b: const int8[];" }) {
 			Assert::IsFalse(Analysis({ inFunction(body) }).syntaxErrors().empty(), std::wstring(body, body + strlen(body)).c_str());
 		}
@@ -2758,8 +2760,52 @@ public:
 		check("", "own([1, n]); own(new(n)); own(new(3u8)); var $a: int32[] = [n]; a = [1]; a = new(1); const $s: S[] = [{ x = 1 }, { x = n }];");
 		check("30068@3 30068@4 30068@5 30068@6", "var $a = [1];\nn = [1];\n[1];\n[1][0];");
 		check("3000c@3 3000c@4 3000c@5", "own([true]);\nown([1, 1.5, 2]);\nconst $s: S[] = [1];");
-		check("3004a@3 3004a@4 3004a@5 3004a@6", "own(new());\nown(new(1, 2));\nown(new(u));\nown(new(true));");
+		check("3004a@3 3004a@4 3004a@5", "own(new(1, 2));\nown(new(u));\nown(new(true));");
 		assertCodes("30062@2 30062@3", "package p; public class C {\npublic static prop $a: int32[] = [1];\npublic static prop $b: int8[] = new(1); }");
+	}
+
+	/// <summary>空のリテラルと、引数の無い new()。</summary>
+	TEST_METHOD(EmptyArrays)
+	{
+		const std::string declarations = "package p; public struct S { x: int32; } public interface I { } public class D { public D(n: int8) { } } public class P { private P() { } }\n"
+			"public class H { public prop $a: array<$D> = []; public prop $b: int32[] = new(); public H() { } public H($v: int32[]) { } public H(n: int8, m: int8) { } }\n"
+			"public func own($a: int32[]) { } public func read(a: int32[]) { } public func $empty(b: bool): int32[] { if (b) { return new(); } [] } public func f(b: bool) {\n";
+		const auto check = [&](std::string_view expected, std::string_view body) { assertCodes(expected, declarations + std::string(body) + "\n}"); };
+		check("", "var $a: int32[] = []; a = new(); const $s: S[] = [ ]; const $c: array<const int32> = new(); own([]); own(new()); own(if (b) [] else new()); const $h: H = new([]);");
+		// 引数の無いコンストラクタを使えないクラスと、インタフェース
+		check("", "const $a: array<$D> = []; const $w: array<$D> = new(); const $c: array<$P> = []; const $d: array<const $P> = new(); const $e: array<$I> = []; const $g: array<$I> = new();");
+		check("30068@4 30068@5 30068@6", "var $a = [];\n[];\nconst n: int32 = [];");
+		check("3003b@4 3003b@5 3003b@6", "const a: int32[] = [];\nread([]);\nread(new());");
+		check("30069@4", "const $a: int32[][] = [];");
+		assertCodes("30062@2 30062@3", "package p; public class C {\npublic static prop $a: int32[] = [];\npublic static prop $b: int8[] = new(); }");
+		assertCodes("30061@3", "package p; public class C { public C($a: int8[]) { } public C($a: int16[]) { } } public func f() {\n\nconst $c: C = new([]); }");
+	}
+
+	/// <summary>配列の先頭の要素のアドレス。</summary>
+	TEST_METHOD(Handle)
+	{
+		const std::string declarations = "package p; import \"a.dll\" { public func read(b: handle, n: int64); } public struct S { x: int32; } public interface I { }\n"
+			"public class C { public static prop shared: int8[] { get { shared } } public prop $items: int16[] = new(1); public method m() { read(items.handle, 1); read(this.items.handle, 1); } }\n"
+			"public func $make(): int8[] { [] } public func f(a: int8[], c: array<const S>, s: string[], k: array<$C>, i: array<$I>, o: C, x: S) {\n";
+		const auto check = [&](std::string_view expected, std::string_view body) { assertCodes(expected, declarations + std::string(body) + "\n}"); };
+		check("", "read(a.handle, a.length); read(c.handle, 1); read(s.handle, 1); read(o.items.handle, 1); read(C.shared.handle, 1); read(k[0].items.handle, 1); read(make().handle, 1); const h = (a).handle; const g: handle = h; cast<uint64>(a.handle);");
+		check("30049@4 30049@5", "a.handle = cast<handle>(0);\n(c.handle) = a.handle;");
+		check("30007@4 30007@5", "k.handle;\ni.handle;");
+		check("30007@4 30007@5 30007@6 30007@7", "x.handle;\no.handle;\na.length.handle;\na.handle.length;");
+		check("30060@4", "a.$handle;");
+		check("3000c@4", "const n: int64 = a.handle;");
+		// '.' の後ろ以外では、今までどおりキーワード
+		assertCodes("20006@2", "package p; public struct S {\nhandle: int8; }");
+		assertCodes("20006@2", "package p; public func f(a: int8[]) {\na.string; }");
+
+		const Analysis analysis({ "package p; public func f(a: int8[]) { a.handle; const h: handle = a.handle; }" });
+		Assert::AreEqual(std::string(), analysis.errors());
+		const yca::INode* root = nullptr;
+		assertStatus(yca::Status::Ok, analysis.result().getRoot(0, &root));
+		const yca::INode* const member = root->getChild(1)->getChild(2)->getChild(0)->getChild(0);
+		Assert::IsTrue(member->getKind() == yca::NodeKind::Member && member->getType() == yca::ValueType::Handle && !member->getDeclaration());
+		Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::Property), static_cast<uint32_t>(analysis.token("handle", 0).kind));
+		Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::PrimitiveType), static_cast<uint32_t>(analysis.token("handle", 1).kind));
 	}
 
 	/// <summary>型の一致と、const の要素への変換。</summary>
@@ -2815,7 +2861,7 @@ public:
 		const auto check = [&](std::string_view expected, std::string_view body) { assertCodes(expected, declarations + std::string(body) + "\n}"); };
 		check("", "a[0].v = 1i8; a[n].v += a[0].m(); i[0].m(); k[0].v = 2i8; a[0].kids[1].kids = new(3); const $d: C = a[0].$dup(); const w: I = a[0]; const s = a[0].kids.length;");
 		check("", "const $x: array<$C> = new(n); const $y: array<$Q> = new(2); const $z: array<$R> = new(2); const $w: array<const $C> = new(1); const $e: array<$D> = [new(1i8)];");
-		check("3004a@4 30009@5 3004a@6 3004a@7", "const $x: array<$D> = new(n);\nconst $y: array<$P> = new(1);\nconst $z: array<$I> = new(1);\nconst $w: array<$C> = new();");
+		check("3004a@4 30009@5 3004a@6 3004a@7", "const $x: array<$D> = new(n);\nconst $y: array<$P> = new(1);\nconst $z: array<$I> = new(1);\nconst $w: array<$D> = new(0);");
 		check("30067@4 30067@5", "k[0] = new();\nk[n] = a[0].$dup();");
 		check("3005a@4", "a[0] == a[1];");
 		// 要素の型が違う配列どうしは、派生クラスでも変換できない

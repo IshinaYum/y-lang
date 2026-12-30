@@ -414,6 +414,14 @@ private:
 		return take();
 	}
 
+	/// <summary>'.' に続くメンバーの名前を読む。キーワードのうち handle だけは、配列のメンバーの名前として使える。</summary>
+	const LexToken& parseMemberName()
+	{
+		if (current().kind != LexKind::Keyword || current().text != "handle") return parseName();
+		classify(current(), TokenKind::Identifier, TokenModifierNone);
+		return take();
+	}
+
 	/// <summary>宣言の名前を読み、公開するトークンに種類を付ける。</summary>
 	const LexToken& parseDeclaredName(TokenKind kind, uint32_t modifiers = TokenModifierNone)
 	{
@@ -1044,6 +1052,7 @@ private:
 	Node* parseArrayLiteral()
 	{
 		Node* const node = ast_.create(NodeKind::ArrayLiteral, take().begin);
+		if (accept("]")) return node;
 		do {
 			node->children.push_back(parseExpression());
 		} while (accept(","));
@@ -1307,7 +1316,7 @@ private:
 			} else if (accept(".")) {
 				const LexToken& mark = current();
 				const bool isMove = accept("$");
-				const LexToken& name = parseName();
+				const LexToken& name = parseMemberName();
 				node = setName(ast_.create(NodeKind::Member, node->position, name.text, { node }), name);
 				if (!isMove) continue;
 				if (accept("(")) {
