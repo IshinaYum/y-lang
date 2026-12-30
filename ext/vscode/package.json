@@ -3,7 +3,7 @@
   "displayName": "y-lang",
   "description": "y-lang（.y）の構文ハイライト、診断、セマンティックトークン",
   "version": "0.0.1",
-  "publisher": "IshinaYum",
+  "publisher": "yumcommunication",
 	"license": "Apache-2.0",
 	"repository": {
 		"type": "git",
