@@ -906,10 +906,26 @@ private:
 	/// <param name="value">変換する値。</param>
 	/// <param name="from">変換する前の型の宣言。</param>
 	/// <param name="to">変換した後の型の宣言。</param>
-	llvm::Value* convertObject(llvm::Value* value, const INode& from, const INode& to)
+	/// <param name="isNullable">値が null（0）のことがあるかどうか。null は、変換しても null のままにする。</param>
+	llvm::Value* convertObject(llvm::Value* value, const INode& from, const INode& to, bool isNullable)
 	{
 		// 基底クラスのオブジェクトは先頭にあるので、クラスどうしの変換では値が変わらない
 		if (&from == &to || !isInterface(to)) return value;
+		if (isNullable) {
+			llvm::BasicBlock* const start = builder_.GetInsertBlock();
+			llvm::BasicBlock* const object = createBlock("convert.object");
+			llvm::BasicBlock* const end = createBlock("convert.end");
+			builder_.CreateCondBr(builder_.CreateIsNull(value), end, object);
+			builder_.SetInsertPoint(object);
+			llvm::Value* const converted = convertObject(value, from, to, false);
+			llvm::BasicBlock* const objectEnd = builder_.GetInsertBlock();
+			builder_.CreateBr(end);
+			builder_.SetInsertPoint(end);
+			llvm::PHINode* const result = builder_.CreatePHI(builder_.getPtrTy(), 2);
+			result->addIncoming(llvm::ConstantPointerNull::get(builder_.getPtrTy()), start);
+			result->addIncoming(converted, objectEnd);
+			return result;
+		}
 		if (!isInterface(from)) return fieldAddress(value, module_.layouts().interfaceOffset(from, to));
 		const std::vector<const INode*> bases = interfacesOf(from);
 		const auto index = static_cast<uint32_t>(std::find(bases.begin(), bases.end(), &to) - bases.begin());
@@ -1040,7 +1056,7 @@ private:
 		if (node.getKind() == NodeKind::Name) return this_;
 		llvm::Value* const object = emitValue(*node.getChild(0));
 		const INode& type = *withoutParentheses(*node.getChild(0)).getTypeDeclaration();
-		return isInterface(type) ? convertObject(object, type, module_.program().memberOwnerOf(*node.getDeclaration())) : object;
+		return isInterface(type) ? convertObject(object, type, module_.program().memberOwnerOf(*node.getDeclaration()), false) : object;
 	}
 
 	/// <summary>値を保持するプロパティの領域を返す。</summary>
@@ -1186,7 +1202,8 @@ private:
 			if (node.getChildCount() == 0) return emitNewArray(node, builder_.getInt64(0));
 			llvm::Value* const count = emitValue(*node.getChild(0));
 			llvm::Value* const array = emitNewArray(node, count);
-			if (elementOf(node).getType() == ValueType::Class) emitNewElements(node, array, count);
+			const INode& element = elementOf(node);
+			if (element.getType() == ValueType::Class && !hasFlag(element, yca::NodeFlagNullable)) emitNewElements(node, array, count);
 			return array;
 		}
 		const INode& declaration = *node.getTypeDeclaration();
@@ -1431,7 +1448,7 @@ private:
 		}
 		llvm::Value* const value = emitExpression(node);
 		if (!value) return nullptr;
-		if (isClassOrInterface(node.getType())) return convertObject(value, *node.getTypeDeclaration(), *node.getConvertedTypeDeclaration());
+		if (isClassOrInterface(node.getType())) return convertObject(value, *node.getTypeDeclaration(), *node.getConvertedTypeDeclaration(), hasFlag(node, yca::NodeFlagNullable));
 		return convert(value, node.getType(), node.getConvertedType());
 	}
 
@@ -1579,6 +1596,12 @@ private:
 		case NodeKind::Swap:
 			emitSwap(node);
 			return nullptr;
+		case NodeKind::NullLiteral:
+			return llvm::Constant::getNullValue(type);
+		case NodeKind::NullTest: {
+			llvm::Value* const value = emitValue(*node.getChild(0));
+			return textOf(node) == "is null" ? builder_.CreateIsNull(value) : builder_.CreateIsNotNull(value);
+		}
 		case NodeKind::Call: {
 			llvm::Value* const value = emitCall(node, nullptr);
 			// $ の無い呼び出しで返されたオブジェクトは、式全体の評価が終わった後に破棄する
@@ -1588,7 +1611,7 @@ private:
 		case NodeKind::Cast:
 			if (isClassOrInterface(node.getType())) {
 				const INode& operand = *node.getChild(1);
-				return convertObject(emitValue(operand), *operand.getConvertedTypeDeclaration(), *node.getTypeDeclaration());
+				return convertObject(emitValue(operand), *operand.getConvertedTypeDeclaration(), *node.getTypeDeclaration(), hasFlag(operand, yca::NodeFlagNullable));
 			}
 			return convert(emitValue(*node.getChild(1)), node.getChild(1)->getConvertedType(), node.getType());
 		case NodeKind::IfStatement:

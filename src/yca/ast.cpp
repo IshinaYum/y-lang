@@ -71,6 +71,8 @@ std::string_view kindName(NodeKind kind)
 	case NodeKind::ArrayLiteral: return "ArrayLiteral";
 	case NodeKind::Move: return "Move";
 	case NodeKind::Swap: return "Swap";
+	case NodeKind::NullLiteral: return "NullLiteral";
+	case NodeKind::NullTest: return "NullTest";
 	case NodeKind::Interface: return "Interface";
 	case NodeKind::InterfaceMethod: return "InterfaceMethod";
 	case NodeKind::InterfaceProperty: return "InterfaceProperty";
@@ -150,6 +152,7 @@ void appendNode(std::string& out, const Node& node)
 		out += ' ';
 		out += node.text;
 	}
+	if (node.has(NodeFlagNullable)) out += '?';
 	if (!node.detail.empty()) {
 		if (node.kind == NodeKind::ExternFunction) {
 			out += " as ";
@@ -252,7 +255,7 @@ const INode* Node::getTypeDeclaration() const noexcept
 
 uint32_t Node::getFlags() const noexcept
 {
-	return flags;
+	return type.isNullable ? flags | NodeFlagNullable : flags;
 }
 
 const INode* Node::getConvertedTypeDeclaration() const noexcept

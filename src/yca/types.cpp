@@ -110,8 +110,20 @@ bool Type::isSameArray(const Type& other) const
 	return element.type == otherElement.type && element.isConst == otherElement.isConst && element.has(NodeFlagOwner) == otherElement.has(NodeFlagOwner);
 }
 
+Type withoutNull(Type type)
+{
+	type.isNullable = false;
+	return type;
+}
+
+bool acceptsNull(Type type)
+{
+	return type.isNullable || isString(type);
+}
+
 std::string typeName(Type type)
 {
+	if (type.isNullable) return typeName(withoutNull(type)) + "?";
 	if (type.kind == ValueType::Array) {
 		const Node& element = elementOf(type);
 		return std::string("array<") + (element.isConst ? "const " : "") + (element.has(NodeFlagOwner) ? "$" : "") + typeName(element.type) + ">";
@@ -176,6 +188,8 @@ uint32_t integerBits(Type type)
 bool canConvert(Type from, Type to)
 {
 	if (from == to || from == ValueType::Unknown || to == ValueType::Unknown) return true;
+	if (from.isNullable && !to.isNullable) return false;
+	if (to.isNullable) return canConvert(withoutNull(from), withoutNull(to));
 	if (from == ValueType::Float) return to == ValueType::Double;
 	if (isPointer(from)) return to == ValueType::Handle;
 	if (from.kind == ValueType::Class && to.kind == ValueType::Class) return isSameOrDerived(*from.declaration, *to.declaration);
@@ -211,6 +225,7 @@ bool canCast(Type from, Type to)
 std::optional<Type> commonType(Type left, Type right)
 {
 	if (left == ValueType::Unknown || right == ValueType::Unknown) return ValueType::Unknown;
+	left.isNullable = right.isNullable = left.isNullable || right.isNullable;
 	if (canConvert(left, right)) return right;
 	if (canConvert(right, left)) return left;
 	return std::nullopt;

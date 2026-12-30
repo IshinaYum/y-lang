@@ -168,7 +168,7 @@
           }
         },
         {
-          "match": "\\b(array)\\s*(<)\\s*(?:(const)\\s+)?(\\$)?\\s*((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|addressof|sizeof|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)\\s*(>)",
+          "match": "\\b(array)\\s*(<)\\s*(?:(const)\\s+)?(\\$)?\\s*((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|addressof|sizeof|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)\\s*(\\?)?\\s*(>)",
           "captures": {
             "1": {
               "name": "support.type.primitive.y-lang"
@@ -186,12 +186,15 @@
               "name": "entity.name.type.y-lang"
             },
             "6": {
+              "name": "keyword.operator.other.y-lang"
+            },
+            "7": {
               "name": "punctuation.definition.typeparameters.y-lang"
             }
           }
         },
         {
-          "match": "\\b(cast)\\s*(<)\\s*((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|addressof|sizeof|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)\\s*(>)",
+          "match": "\\b(cast)\\s*(<)\\s*((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|addressof|sizeof|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)\\s*(\\?)?\\s*(>)",
           "captures": {
             "1": {
               "name": "keyword.operator.word.y-lang"
@@ -203,12 +206,15 @@
               "name": "entity.name.type.y-lang"
             },
             "4": {
+              "name": "keyword.operator.other.y-lang"
+            },
+            "5": {
               "name": "punctuation.definition.typeparameters.y-lang"
             }
           }
         },
         {
-          "match": "\\b(sizeof)\\s*(\\()\\s*((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|addressof|sizeof|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)\\s*(\\))",
+          "match": "\\b(sizeof)\\s*(\\()\\s*((?!(?:using|import|package|if|else|loop|while|for|foreach|in|switch|case|default|continue|break|return|try|catch|finally|throw|lock|override|abstract|public|publicted|internal|protected|intected|instance|inside|private|owner|readonly|static|const|class|struct|interface|enum|prop|method|func|var|new|is|as|and|or|not|cast|addressof|sizeof|null|true|false|this|object|array|bool|int8|int16|int32|int64|uint8|uint16|uint32|uint64|char8|char16|char32|float|double|string|string8|string16|string32|int|uint|char|handle)\\b)[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)\\s*(\\?)?\\s*(\\))",
           "captures": {
             "1": {
               "name": "keyword.operator.word.y-lang"
@@ -220,6 +226,9 @@
               "name": "entity.name.type.y-lang"
             },
             "4": {
+              "name": "keyword.operator.other.y-lang"
+            },
+            "5": {
               "name": "punctuation.bracket.y-lang"
             }
           }

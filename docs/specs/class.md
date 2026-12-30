@@ -810,11 +810,11 @@ null_expression = expression "is" [ "not" ] "null" ;
 
 ```y
 public class Node {
-    public prop value: int32;
+    public prop id: int32;
     public prop $next: Node? = null;    // 次のノードがない場合は null
 
     public Node(v: int32) {
-        value = v;
+        id = v;
     }
 }
 
@@ -822,7 +822,7 @@ public func sum(first: Node?): int32 {
     var total: int32 = 0;
     var n: Node? = first;
     while (n is not null) {
-        total += n.value;               // ここでは、n を Node として使える
+        total += n.id;               // ここでは、n を Node として使える
         n = n.next;
     }
     total
@@ -884,7 +884,7 @@ public method printNext() {
     }
 
     const n: Node? = next;      // 所有権は next に残る
-    if (n is null || n.value == 0) {
+    if (n is null || n.id == 0) {
         return;
     }
     n.print();                  // OK：ここに進むのは、null でない場合だけ

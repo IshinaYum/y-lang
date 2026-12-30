@@ -710,6 +710,8 @@ public:
 			"a || b ^^ c && d | e ^ f & g != h < i << j");
 		assertExpression("Binary *[Parenthesized[Binary +[Name a, Name b]], Name c]", "(a + b) * c");
 		assertExpression("Prefix -[Integer 128i8]", "-128i8");
+		assertExpression("Binary ||[NullTest is null[Name a], Binary &&[NullTest is not null[Binary +[Name b, Name c]], Name d]]", "a is null || b + c is not null && d");
+		assertExpression("Binary ==[NullTest is null[Prefix ![Name a]], NullTest is null[Binary <[Name b, NullLiteral]]]", "!a is null == b < null is null");
 	}
 
 	/// <summary>cast と型引数。</summary>
@@ -718,6 +720,7 @@ public:
 		assertExpression("Cast[Type handle[(none)], Integer 0]", "cast<handle>(0)");
 		assertExpression("Variable a[Type array[Type array[Type int[(none)]]], Integer 1]", "var a: array<array<int>>= 1;");
 		assertBody("0:20004(2,6)", "cast<1>(a);");
+		assertExpression("Variable a[Type array?[Type array[Type $ b?[(none)]]], Integer 1]", "var a: array<$b?>[]?= 1;");
 	}
 
 	/// <summary>配列の型、リテラル、添え字。</summary>
@@ -844,7 +847,7 @@ public:
 		assertSource("0:20002(1,19) 0:2000c(1,60)", "package p; public abstract class C { method x(): int32; }  func f() {}");
 		assertBody("0:20002(2,1) 0:20005(3,5)", "switch (a) { case 1: b; }\na = ;");
 		assertBody("0:20002(2,1)", "try { a; } catch (e) { b; } finally { }");
-		assertBody("0:20002(2,5)", "a = null;");
+		assertBody("0:20002(2,3)", "a is b;");
 	}
 
 	/// <summary>文の誤りと、その後ろの解析の継続。</summary>
@@ -1668,7 +1671,7 @@ public:
 		}
 		check(yca::Status::InvalidMetadata, valid + '\0');
 		check(yca::Status::UnsupportedMetadata, metadataOf({}, 0));
-		check(yca::Status::UnsupportedMetadata, metadataOf({}, 5));
+		check(yca::Status::UnsupportedMetadata, metadataOf({}, 6));
 		// ヘッダー：magic、totalLength、recordCount、reserved
 		for (const size_t offset : { 0, 7, 12, 15, 16, 19, 20, 23 }) {
 			std::string broken = valid;
@@ -3060,6 +3063,320 @@ public:
 				addReference(*analyzer, "a.dll", broken);
 			}
 		}
+	}
+};
+
+/// <summary>null のテスト。</summary>
+TEST_CLASS(NullTests)
+{
+public:
+	/// <summary>仕様書の例が、エラーにならないこと。</summary>
+	TEST_METHOD(Examples)
+	{
+		assertCodes("3006e@5", "package p; public class Node { public prop id: int32; public prop $next: Node? = null; public Node(v: int32) { id = v; } public method print() { }\n"
+			"	public method printNext() {\n"
+			"		if (next is not null) {\n"
+			"\n"
+			"			next.print();\n"
+			"		}\n"
+			"		const n: Node? = next; if (n is null || n.id == 0) { return; } n.print(); var m = n; var k: Node? = n; m = new2(); k = null; } }\n"
+			"public func new2(): Node { new2() }\n"
+			"public func sum(first: Node?): int32 { var total: int32 = 0; var n: Node? = first; while (n is not null) { total += n.id; n = n.next; } total }\n"
+			"public func take($c: Node) { var $node: Node = $c; var $taken: Node? = null; node.next $$ taken;\n"
+			"	var $ary7: array<$Node?> = new(4); ary7[0] = new(1); var $s: Node? = null; ary7[0] $$ s; if (s is not null) { s.print(); } }");
+	}
+
+	/// <summary>「?」を付けられる型。</summary>
+	TEST_METHOD(NullableTypes)
+	{
+		const std::string types = "package p; import \"a.dll\" { public func ext(s: string); } public class C { } public interface I { } public struct S { a: int8; } public enum E { A }\n";
+		assertCodes("", types + "public func f(a: C?, b: I?, c: int32[]?, d: array<$C?>, e: array<const $I?>?, g: S[]?): C? { a }");
+		assertCodes("3006d@2 3006d@3 3006d@4 3006d@5 3006d@6 3006d@7", types + "public func f(a: int32?,\nb: string?,\nc: handle?,\nd: S?,\ne: E?,\ng: array<int8?>) { }");
+		assertCodes("30052@2 30069@3 30006@4", types + "public func f(a: C?[],\nb: int32[]?[],\nc: X?) { }");
+		assertCodes("3006d@2 3006d@3 3006d@4", types + "public class D: C? { }\npublic class F: I? { }\npublic interface J: I? { }");
+		assertCodes("3006d@2 30054@3 30063@4 3006d@5", types + "public struct T: S? { }\npublic struct U { a: C?; }\npublic func f() { sizeof(C?);\nsizeof(int8?); }");
+		assertCodes("30064@1", "package p; import \"a.dll\" { internal func g(a: C?); } internal class C { }");
+		assertCodes("3005b@2", types + "public func f(a: H?) { } internal class H { }");
+	}
+
+	/// <summary>null の型。</summary>
+	TEST_METHOD(NullLiteral)
+	{
+		check("", "var x: C? = null; x = null; var $y: C? = (null); y = null; var i: I? = null; var $z: int32[]? = null; const $k: array<$C?> = [null, new(), null]; const t: string8 = null; own(null); borrow(null); back(null);");
+		check("", "const $u: string[] = [null, \"a\"]; const p: T = { s = null }; const t: string = if (b) \"a\" else null; text(null);");
+		check("3006c@6 3006c@7 3006c@8 3006c@9 3006c@10 3006c@11", "var x = null;\nnull;\nnull.x;\nc == null;\nnull != \"a\";\ncast<C?>(null);");
+		check("3000c@6 3000c@7 3000c@8 3000c@9 3000c@10", "var x: C = null;\nvar y: int32 = null;\nconst z: handle = null;\nstrict(null);\nconst $k: array<$C> = [null];");
+		check("30012@6", "const v: C? = nothing();");
+		assertCodes("", "package p; public class C { public static prop s: string = null; public static readonly prop t: string8 = (null); }");
+		assertCodes("30062@2 3000c@3", "package p; public class C {\npublic static prop $c: C? = null;\npublic static prop n: int32 = null; }");
+		assertCodes("30036@2", "package p; public class C { public prop $c: C?;\npublic C() { } }");
+		assertCodes("3000e@2", "package p; public class C { } public func f(c: C?): C {\nc }");
+	}
+
+	/// <summary>「is null」と「is not null」。</summary>
+	TEST_METHOD(NullTest)
+	{
+		check("", "const t: bool = n is null; s is not null; a is null; o.next is null; l[0] is not null; back(n) is null; (n) is null; $made() is null == b; !(n is null);", "3003b@6");
+		check("3006f@6 3006f@7 3006f@8 3006f@9 3006f@10", "c is null;\nb is not null;\n1 is null;\n!b is null;\nn is null is null;");
+		check("3001b@6", "!n is null;");
+		check("30007@6", "zzz is null;");
+		check("30040@7", "own($k2);\nk2 is null;");
+		// 比較の規則は変わらない
+		check("3005a@6 3005a@7", "n == n;\nn != c;");
+		check("", "s == s; s != \"a\";");
+	}
+
+	/// <summary>null を許す型と許さない型の変換。</summary>
+	TEST_METHOD(Conversions)
+	{
+		check("", "var x: C? = c; var i: I? = c; i = n; borrow(c); var $k: C? = $q; const w: array<const int32>? = a; back(c); cast<C?>(c); cast<I?>(n);");
+		check("3000c@6 3000d@7 3000c@8 30028@9 3000c@10 3000c@11", "var x: C = n;\nstrict(n);\nvar i: I = n;\ncast<C>(n);\nconst w: int32[] = a;\nvar y: C? = o;");
+		check("3000c@6", "const x: array<$C> = l;");
+		check("", "var $x: C? = null; var $y: C? = new(); x $$ y; l[0] $$ x; o.next $$ y;");
+		check("3000c@6", "var $x: C? = null; q $$ x;");
+		// if の値
+		check("", "var $x: C? = if (b) $q else null; x = if (b) null else new(); var i: I? = if (b) null else if (b) c else null; const t: string = if (b) null else null; own(if (b) null else null);");
+		check("", "var x = if (b) c else n; x = null;");
+		check("3000c@6", "var x = if (b) c else c; x = null;");
+		check("40001@6", "var x: I? = if (b) n else j;");
+		check("3006c@6", "var x = if (b) c else null;");
+		check("3000c@6", "var x: C = if (b) c else null;");
+		check("30023@6", "var x: C? = if (b) 1 else null;");
+	}
+
+	/// <summary>確認していない値の使用。</summary>
+	TEST_METHOD(PossiblyNull)
+	{
+		check("3006e@6 3006e@7 3006e@8 3006e@9 3006e@10 3006e@11", "n.x;\nn.go();\na[0];\na.length;\na.handle;\nback(n).x = 1;");
+		check("3006e@6 3006e@7 3006e@8 3006e@9", "o.next.x;\nl[0].x;\nif (o.next is not null) { o.next.x; }\nif (l[0] is not null) l[0].x;");
+		check("", "if (n is not null) { n.x = 1; n.go(); strict(n); const z: C = n; var w = n; w.x; } if (a is not null) { a[0] = a.length3(); }", "30007@6");
+	}
+
+	/// <summary>条件による確認。</summary>
+	TEST_METHOD(Conditions)
+	{
+		check("", "if (n is null) { } else { n.x; } if (n is null) { return; } n.x;");
+		check("", "if (!(n is null)) n.x; if (!!(n is not null)) n.x; if (n is not null && n.x == 0) { n.x; } if (n is null || n.x == 0) { } else n.x;");
+		check("", "const t = n is not null && n.x == 1 && b && n.x == 2; const u = b || n is null || n.x == 1; const v = if (n is not null) n.x else 0;");
+		check("", "if (n is not null && m is not null) { n.x + m.x; } if (n is null || m is null) { return; } n.x + m.x;");
+		check("", "if (!(n is null || m is null) && n.x == m.x) { n.x + m.x; }");
+		check("", "if (b) { if (n is null) { return; } } else { if (n is null) { return; } } n.x;");
+		check("", "if (b) { n = new2(); } else if (n is null) { return; } n.x;");
+		check("3006e@6 3006e@7 3006e@8 3006e@9 3006e@10", "if (n is not null) { } n.x;\nif (n is null) n.x;\nif (n is not null || b) n.x;\nif (n is not null) { } else n.x;\nif (n is null && b) { return; } n.x;");
+		check("3006e@6 3006e@7 3006e@8 3006e@9", "const t = n is not null; if (t) n.x;\nif ((n is null) == false) n.x;\nif (n is not null ^^ b) n.x;\nn is null && n.x == 1;");
+		check("3006e@7", "if (b) { if (n is null) { return; } }\nn.x;");
+		check("3006e@7", "n is not null && b;\nn.x;");
+		// 確認済みの変数をもう一度調べても、確認は残る
+		check("", "if (n is null) { return; } if (n is null) { } n.x; n is not null; n.x;");
+		// 到達しない場所では報告しない
+		check("", "return; n.x;");
+		// 所有権の追跡は、これまでと同じ
+		check("30040@7", "if (b && eat($q)) { }\nq.x;");
+		check("30040@6", "if (eat($q) && q.x == 1) { }");
+	}
+
+	/// <summary>代入と交換による、確認の変化。</summary>
+	TEST_METHOD(AssignmentsAndSwap)
+	{
+		check("", "n = c; n.x; n = new2(); n.x; var $k: C? = new(); k.x; k = $q; k.x; var $e: int32[]? = [1]; e[0]; e = new(3); e[1]; var z: C? = c; z.x;");
+		check("3006e@6 3006e@7 3006e@8", "n = c; n = null; n.x;\nn = c; n = m; n.x;\nvar z: C? = m; z.x;");
+		check("3006e@6 3006e@6", "var $k: C? = new(); var $e: C? = new(); k $$ e; k.x; e.x;");
+		check("", "if (n is not null) { n = n.next2(); }", "30007@6");
+		check("", "if (n is not null) { n = null; } if (n is not null && (n = c).x == 1) { n.x; }", "3006e@6");
+		check("3006e@6", "if (n is not null && (n = m) is null) { n.x; }");
+		check("", "if (k2 is null) { return; } $k2;", "3003b@6");
+		check("30040@6", "if (k2 is null) { return; } own($k2); k2.x;");
+		check("30040@6", "own($k2); k2 is null;");
+	}
+
+	/// <summary>繰り返しと確認。</summary>
+	TEST_METHOD(Loops)
+	{
+		check("", "while (n is not null) { n.x; n = n.next; }");
+		check("", "for (var i: C? = n; i is not null; i = i.next) { i.x; if (b) { continue; } if (i.x == 1) { break; } }");
+		check("", "while (n is null) { n = o.next; } n.x;");
+		check("", "loop { n = o.next; } while (n is null); n.x;");
+		check("3006e@6", "if (n is null) { return; } loop { n.x; } while ((n = m) is null);");
+		check("", "if (n is null) { return; } loop { n.x; m = n; if (b) { break; } } n.x;");
+		check("", "if (n is null) { return; } for (;;) { while (b) { n.x; } if (b) { break; } } n.x;");
+		check("", "for (n = c; b; ) { n.x; }");
+		check("3006e@6", "if (n is null) { return; } loop { n.x; n = o.next; }");
+		check("3006e@6 3006e@7 3006e@8", "if (n is null) { return; } while (b) { n.x; while (b) { n = null; } }\nn = c; for (; b; n = null) { n.x; }\nn = c; while (n.x == 1) { n = m; }");
+		check("3006e@6", "var $k: C? = new(); var $e: C? = null; while (b) { k.x; k $$ e; }");
+		check("3006e@7", "while (n is not null) { if (b) { break; } n = n.next; }\nn.x;");
+		check("3006e@7", "while (b) { if (n is null) { break; } n.x; return; }\nn.x;");
+		check("", "loop { if (n is not null) { break; } n = o.next; } n.x;");
+		check("", "loop { if (n is null) { n = c; continue; } n.x; break; } n.x;");
+		// 本体で宣言した変数は、繰り返しのたびに初期化される
+		check("", "while (b) { var i: C? = n; if (i is null) { continue; } i.x; i = null; }");
+		check("", "if (n is null) { return; } while (b) { var i: C? = n; i = null; n.x; }");
+		assertCodes("3006e@2", "package p; public class C { public prop x: int8 = 0i8; public prop n: C? { get { null } set {\nloop { value.x; value = null; } } } }");
+	}
+
+	/// <summary>深い入れ子と長い式でも、時間が増えすぎないこと。</summary>
+	TEST_METHOD(LargeSources)
+	{
+		std::string loops = "if (n is null) { return; } ";
+		for (int i = 0; i < 100; ++i) loops += "while (b) { n.x; ";
+		loops += "m = null; " + std::string(100, '}');
+		check("", loops + " n.x;");
+		std::string chain = "if (n is not null";
+		for (int i = 0; i < 2000; ++i) chain += " && n.x == 1";
+		check("", chain + ") { n.x; }");
+		std::string conditions = "if (n is not null && ";
+		for (int i = 0; i < 30; ++i) conditions += "!(n.x == 1 || ";
+		check("", conditions + "b" + std::string(30, ')') + ") { n.x; }");
+		std::string statements;
+		for (int i = 0; i < 1000; ++i) statements += "var v" + std::to_string(i) + ": C? = n; if (v" + std::to_string(i) + " is null) { return; } while (b) { v" + std::to_string(i) + ".x; } ";
+		check("", statements);
+	}
+
+	/// <summary>配列の要素。</summary>
+	TEST_METHOD(Arrays)
+	{
+		const std::string types = "package p; public class D { public prop x: int8 = 0i8; public D(n: int8) { } } public interface I { }\n";
+		assertCodes("", types + "public func f() { const $a: array<$D?> = new(3); const $b: array<$I?> = new(2); a[0] = new(1i8); a[0] = null; const d = a[0]; const $c: array<const $D?>? = [null]; const $e: array<$D?> = []; for (var i: int64 = 0; i < a.length; ++i) { const v: D? = a[i]; if (v is not null) v.x; } }");
+		assertCodes("3004a@3 3004a@4 3003c@5 3000c@6", types + "public func f(a: array<$D?>) {\nconst $b: array<$D> = new(3);\nconst $c: array<$I>? = new(3);\nconst $d: D? = $a[0];\nconst e: array<$D> = a; }");
+		assertCodes("30041@3 3003b@4", types + "public func f(a: array<$D?>) {\nconst $d: D? = a[0];\nconst e: D? = new(1i8); }");
+	}
+
+	/// <summary>null を許す引数を持つコンストラクタ。</summary>
+	TEST_METHOD(Constructors)
+	{
+		const auto classOf = [](std::string_view members, std::string_view body) {
+			return "package p; public class A { } public class B: A { } public class C {\n" + std::string(members) + " }\npublic func f(n: A?, a: A, b: B, t: bool) {\n" + std::string(body) + " }";
+		};
+		assertCodes("3004b@2", classOf("public C(a: A) { } public C(a: A?) { }", ""));
+		assertCodes("3004b@2", classOf("public C(a: int8[]?) { } public C($a: int8[]) { }", ""));
+		assertCodes("", classOf("public C($a: array<$A>) { } public C($a: array<$A?>) { }", ""));
+		assertCodes("", classOf("public C(a: A?) { } public C(n: int32) { }", "var $c: C = new(n); c = new(a); c = new(b); c = new(null); c = new(1); c = new(if (t) a else null);"));
+		assertCodes("3004a@4", classOf("public C(a: A) { } public C(n: int32) { }", "var $c: C = new(n);"));
+		assertCodes("30061@4", classOf("public C(a: A?) { } public C(s: string) { }", "var $c: C = new(null);"));
+		assertCodes("", classOf("public C(a: A) { } public C(s: string) { }", "var $c: C = new(null);"));
+	}
+
+	/// <summary>インタフェースの実装とオーバーライドでは、「?」の有無も一致させること。</summary>
+	TEST_METHOD(Interfaces)
+	{
+		const std::string declarations = "package p; public class A { } public interface I { method m(a: A?): A?; prop x: A?; }\n";
+		assertCodes("", declarations + "public class C: I { public method m(a: A?): A? { a } public prop $x: A? = null; }");
+		assertCodes("30044@2 3004f@2", declarations + "public class C: I { public method m(a: A): A? { a } public prop $x: A = new(); }");
+		assertCodes("30044@2", declarations + "public class C: I { public method m(a: A?): A { new2() } public prop $x: A? = null; } public func new2(): A { new2() }");
+	}
+
+	/// <summary>構文。</summary>
+	TEST_METHOD(Syntax)
+	{
+		const auto errors = [](std::string_view body) { return Analysis({ "package p; internal func f() {\n" + std::string(body) + "\n}" }).syntaxErrors(); };
+		for (const char* body : { "a is null;", "a is not null && b;", "var a: b.c?;", "var a: b.c? = null;", "var a: int32[]?= d;", "var a: array<$c?>= d;", "a\nis\nnot\nnull;", "f(null, null);", "return null;" }) {
+			Assert::AreEqual(std::string(std::string_view(body).starts_with("var a: b.c?;") || std::string_view(body).find("b.c") != std::string_view::npos ? "error" : ""),
+				errors(body).empty() ? std::string() : std::string("error"), std::wstring(body, body + strlen(body)).c_str());
+		}
+		for (const char* body : { "a is;", "a is not;", "a is C;", "a is not C;", "a not null;", "is null;", "var a: C?? = b;", "var a: ?C = b;", "var a: C[?] = b;", "a is null null;" }) {
+			Assert::IsFalse(errors(body).empty(), std::wstring(body, body + strlen(body)).c_str());
+		}
+	}
+
+	/// <summary>構文木の型と修飾。</summary>
+	TEST_METHOD(Nodes)
+	{
+		const Analysis analysis({ "package p; public class C { } public func f(a: C?, b: array<$C?>) { const $n: C? = null; if (a is not null) a; a; b[0]; const s: string = null; }" });
+		Assert::AreEqual(std::string(), analysis.errors());
+		const yca::INode* root = nullptr;
+		assertStatus(yca::Status::Ok, analysis.result().getRoot(0, &root));
+		const auto isNullable = [](const yca::INode* node) { return (node->getFlags() & yca::NodeFlagNullable) != 0; };
+		const yca::INode* const structure = root->getChild(1);
+		const yca::INode* const function = root->getChild(2);
+		const yca::INode* const parameter = function->getChild(0)->getChild(0);
+		Assert::IsTrue(isNullable(parameter) && isNullable(parameter->getChild(0)) && parameter->getTypeDeclaration() == structure);
+		const yca::INode* const array = function->getChild(0)->getChild(1)->getChild(0);
+		Assert::IsTrue(!isNullable(array) && isNullable(array->getChild(0)));
+		const yca::INode* const body = function->getChild(2);
+		const yca::INode* const literal = body->getChild(0)->getChild(1);
+		Assert::IsTrue(literal->getKind() == yca::NodeKind::NullLiteral && literal->getType() == yca::ValueType::Class && isNullable(literal) && literal->getTypeDeclaration() == structure);
+		const yca::INode* const test = body->getChild(1)->getChild(0);
+		Assert::IsTrue(test->getKind() == yca::NodeKind::NullTest && textOf(test) == "is not null" && test->getType() == yca::ValueType::Bool && isNullable(test->getChild(0)));
+		Assert::IsFalse(isNullable(body->getChild(1)->getChild(1)->getChild(0)));
+		Assert::IsTrue(isNullable(body->getChild(2)->getChild(0)) && isNullable(body->getChild(3)->getChild(0)));
+		const yca::INode* const text = body->getChild(4)->getChild(1);
+		Assert::IsTrue(text->getKind() == yca::NodeKind::NullLiteral && text->getType() == yca::ValueType::String16 && !isNullable(text));
+	}
+
+	/// <summary>参照する DLL の、null を許す型。</summary>
+	TEST_METHOD(References)
+	{
+		const std::string base = metadataOf({ packageRecord("a"), classRecord(0, 1, "K", 16, { { "x", 1, "int32", 0, 1, 8 } }, { { 1, {} } }, {}) }, 3);
+		const std::string library = metadataOf({ packageRecord("b"), externalRecord("0.dll", "a", "K"),
+			interfaceRecord(0, 1, "I", {}, {}, { { "m", 1, 0, { "a.K?" }, "" } }),
+			classRecord(0, 1, "B", 24, { { "next", 1, "b.B?", 1, 1, 8 }, { "k", 1, "a.K?", 1, 1, 16 } }, { { 1, { "a.K?" } } }, {}),
+			functionRecord(0, 1, "find", { "array<$a.K?>", "array<int32>?" }, "a.K?") }, 5);
+		const auto codes = [&](std::string_view source, const std::string& first) { return Analysis({ "package p; using a; using b;\n" + std::string(source) }, {}, { first, library }).codes(); };
+		Assert::AreEqual(std::string(), codes("public func f() { const $b: B = new(null); const $l: array<$K?> = [null]; const k = find(l, null); if (k is not null) k.x; const n: B? = b.next; if (n is null) { return; } n.next; b.k = new(); b.next = null; }\n"
+			"public class C: I { public method m(k: K?) { } }", base));
+		Assert::AreEqual(std::string("3006e@2 3006e@3 3000d@4 30044@5"), codes("public func f(b: B, l: array<$K?>, m: array<$K>) { find(l, null).x;\nb.k.x;\nfind(m, null); }\npublic class C: I { public method m(k: K) { } }", base));
+		// クラスではない型に変わった場合
+		Assert::AreEqual(std::string("3005c@2"), codes("public func f(b: B) { b.k; }", metadataOf({ packageRecord("a"), structRecord(0, 1, "K", "", { { "x", "int32" } }) }, 2)));
+	}
+
+	/// <summary>壊れたメタデータを拒否すること。</summary>
+	TEST_METHOD(InvalidMetadata)
+	{
+		const yca::Options options;
+		yca::IAnalyzer* created = nullptr;
+		assertStatus(yca::Status::Ok, ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
+		const std::unique_ptr<yca::IAnalyzer, Releaser> analyzer(created);
+		const auto check = [&](yca::Status expected, const std::string& metadata, std::string_view name = "") {
+			Assert::AreEqual(static_cast<int>(expected), static_cast<int>(addReference(*analyzer, "a.dll", metadata)), std::wstring(name.begin(), name.end()).c_str());
+		};
+		const auto library = [](std::string_view type, uint16_t version = 5) {
+			return metadataOf({ packageRecord("p"), externalRecord("b.dll", "q", "X"), structRecord(0, 1, "S", "", { { "x", "int8" } }),
+				classRecord(0, 1, "C", 8, {}, { { 1, {} } }, {}), functionRecord(0, 1, "f", { std::string(type) }) }, version);
+		};
+		for (const char* type : { "p.C?", "q.X?", "array<int32>?", "array<$p.C?>", "array<const $q.X?>?", "p.C", "int32" }) check(yca::Status::Ok, library(type), type);
+		for (const char* type : { "?", "int32?", "string16?", "p.S?", "p.C??", "p.C ?", "p.?C", "array<int32?>", "array<p.C?>", "array<$p.C>??", "array<int32>?>", "array?<int32>", "array<$p.C?", "$p.C?", "p.Z?", "array<array<int8>?>", "array<$array<int8>?>" }) {
+			check(yca::Status::InvalidMetadata, library(type), type);
+		}
+		for (const uint16_t version : { uint16_t{ 3 }, uint16_t{ 4 } }) check(yca::Status::InvalidMetadata, library("p.C?", version));
+		check(yca::Status::UnsupportedMetadata, library("p.C?", 6));
+		// 構造体のフィールドと、継承元
+		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), externalRecord("b.dll", "q", "X"), classRecord(0, 1, "C", 8, {}, { { 1, {} } }, {}, "q.X?") }, 5));
+		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("p"), externalRecord("b.dll", "q", "X"), interfaceRecord(0, 1, "I", { "q.X?" }, {}, {}) }, 5));
+		// 「?」の有無だけが違うコンストラクタ
+		const auto constructors = [](std::string_view first, std::string_view second) {
+			return metadataOf({ packageRecord("p"), classRecord(0, 1, "C", 8, {}, { { 1, { std::string(first) } }, { 1, { std::string(second) } } }, {}) }, 5);
+		};
+		check(yca::Status::InvalidMetadata, constructors("p.C", "p.C?"));
+		check(yca::Status::Ok, constructors("array<$p.C>", "array<$p.C?>"));
+
+		const std::string valid = library("array<const $p.C?>?");
+		for (size_t length = 24; length < valid.size(); ++length) {
+			std::string cut = valid.substr(0, length);
+			cut.replace(12, 4, little(static_cast<uint32_t>(length)));
+			check(yca::Status::InvalidMetadata, cut);
+		}
+		for (size_t i = 0; i < valid.size(); ++i) {
+			for (const char mask : { '\xFF', '\x01', '\x02' }) {
+				std::string broken = valid;
+				broken[i] ^= mask;
+				addReference(*analyzer, "a.dll", broken);
+			}
+		}
+	}
+
+private:
+	/// <summary>クラスや引数の宣言を付けて、関数の本体のエラーを調べる。本体は 6 行目から始まる。</summary>
+	/// <param name="expected">エラーのコードと行。</param>
+	/// <param name="body">本体。</param>
+	/// <param name="known">本体に、確認の仕組みとは関係のないエラーが含まれる場合の、コードと行。</param>
+	static void check(std::string_view expected, std::string_view body, std::string_view known = "")
+	{
+		std::string codes(known);
+		if (!codes.empty() && !expected.empty()) codes += ' ';
+		assertCodes(codes + std::string(expected), "package p; public interface I { } public class C: I { public prop x: int32 = 0; public prop $next: C? = null; public method go() { } } public struct T { s: string; }\n"
+			"public class O { public prop $next: C? = null; } public func new2(): C { new2() } public func $made(): C? { null } public func nothing() { } public func text(s: string) { }\n"
+			"public func own($c: C?) { } public func borrow(c: C?) { } public func strict(c: C) { } public func back(c: C?): C? { c } public func eat($c: C): bool { true }\n"
+			"public func f(b: bool, c: C, n: C?, m: C?, $q: C, $k2: C?, j: I, a: int32[]?, l: array<$C?>, o: O, s: string) {\n\n"
+			+ std::string(body) + "\n}");
 	}
 };
 

@@ -13,6 +13,9 @@ constexpr int maxDepth = 256;
 struct SyntaxError {
 };
 
+/// <summary>「is null」と「is not null」の優先順位。大小比較と同じ。</summary>
+constexpr int nullTestPrecedence = 8;
+
 /// <summary>二項演算子の優先順位を返す（大きいほど強く結合する）。二項演算子でない場合は 0。</summary>
 int binaryPrecedence(const LexToken& token)
 {
@@ -1040,10 +1043,12 @@ private:
 			expectTypeClose();
 		}
 		Node* node = setName(ast_.create(NodeKind::Type, name.begin, name.text, { argument }), name);
+		if (accept("?")) node->flags |= NodeFlagNullable;
 		while (accept("[")) {
 			// 「T[]」は「array<T>」と同じ
 			expect("]");
 			node = ast_.create(NodeKind::Type, name.begin, "array", { node });
+			if (accept("?")) node->flags |= NodeFlagNullable;
 		}
 		return node;
 	}
@@ -1276,12 +1281,29 @@ private:
 		const DepthGuard guard(depth_);
 		Node* left = parsePrefix();
 		for (;;) {
+			if (current().is("is") && nullTestPrecedence >= minimum) {
+				left = parseNullTest(left);
+				continue;
+			}
 			const int precedence = binaryPrecedence(current());
 			if (precedence < minimum) return left;
 			const LexToken& op = take();
 			Node* right = parseBinary(precedence + 1);
 			left = setName(ast_.create(NodeKind::Binary, left->position, op.text, { left, right }), op);
 		}
+	}
+
+	/// <summary>「is null」または「is not null」を読む。</summary>
+	/// <param name="operand">左側の式。</param>
+	Node* parseNullTest(Node* operand)
+	{
+		const bool isNegated = next().is("not");
+		// 型を調べる「is」は、まだ仕様が決まっていない
+		if (!ahead(isNegated ? 2 : 1).is("null")) failUnsupported();
+		const LexToken& op = take();
+		if (isNegated) take();
+		take();
+		return setName(ast_.create(NodeKind::NullTest, operand->position, isNegated ? "is not null" : "is null", { operand }), op);
 	}
 
 	/// <summary>前置の単項演算を読む。</summary>
@@ -1484,7 +1506,10 @@ private:
 			parseArguments(*node);
 			return node;
 		}
-		if (token.is("null")) failUnsupported();
+		if (token.is("null")) {
+			take();
+			return ast_.create(NodeKind::NullLiteral, token.begin);
+		}
 		failMissingExpression();
 	}
 

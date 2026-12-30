@@ -120,20 +120,40 @@ struct Unusable {
 	size_t scope = 0;
 };
 
-/// <summary>プログラムのある位置で、使えない変数とプロパティ。</summary>
+/// <summary>プログラムのある位置で、使えない変数とプロパティと、null でないことを確認した変数。</summary>
 /// <remarks>所有権を移した変数・プロパティと、コンストラクタで初期化していないプロパティを、同じ方法で扱う。</remarks>
 struct FlowState {
 	/// <summary>この位置に到達することがあるかどうか。</summary>
 	bool isReachable = true;
 	/// <summary>使えないものの宣言と、その情報。</summary>
 	std::map<const Node*, Unusable> items;
+	/// <summary>null でないことを確認した変数と引数の宣言と、宣言した有効範囲の番号。</summary>
+	std::map<const Node*, size_t> confirmed = {};
 };
 
-/// <summary>2 つの経路が合わさった後の状態を返す。どちらかで使えないものは、使えない。</summary>
+/// <summary>条件が成り立つ場合と、成り立たない場合の状態。</summary>
+struct Branches {
+	/// <summary>成り立つ場合。</summary>
+	FlowState whenTrue;
+	/// <summary>成り立たない場合。</summary>
+	FlowState whenFalse;
+};
+
+/// <summary>関数の中で代入または交換をしている変数の名前と、出てくる順番。</summary>
+struct Assignments {
+	/// <summary>名前ごとの、関数の中での順番。小さい順に並べる。</summary>
+	std::unordered_map<std::string_view, std::vector<size_t>> names;
+	/// <summary>繰り返しの文ごとの、その中にある順番の範囲。終わりの値は範囲に含まない。</summary>
+	std::unordered_map<const Node*, std::pair<size_t, size_t>> loops;
+};
+
+/// <summary>2 つの経路が合わさった後の状態を返す。どちらかで使えないものは、使えない。null でないことは、両方で確認したものだけを残す。</summary>
 FlowState join(FlowState left, FlowState right)
 {
 	if (!left.isReachable) return right;
-	if (right.isReachable) left.items.merge(right.items);
+	if (!right.isReachable) return left;
+	left.items.merge(right.items);
+	std::erase_if(left.confirmed, [&](const auto& item) { return !right.confirmed.contains(item.first); });
 	return left;
 }
 
@@ -194,6 +214,12 @@ struct Flow {
 bool isExit(FlowKind kind)
 {
 	return kind == FlowKind::Break || kind == FlowKind::Continue || kind == FlowKind::Return;
+}
+
+/// <summary>右側の式を評価しないことがある演算子かどうかを返す。</summary>
+bool isShortCircuit(std::string_view op)
+{
+	return op == "&&" || op == "||";
 }
 
 /// <summary>if 文または if 式かどうかを返す。</summary>
@@ -546,6 +572,9 @@ private:
 		for (const Reference& reference : references_) {
 			for (const ExternalType& external : reference.externalTypes) {
 				external.node->type = findExternalType(external);
+				const bool isNullable = external.node->has(NodeFlagNullable);
+				if (isNullable && !isObject(external.node->type)) external.node->type = ValueType::Unknown;
+				external.node->type.isNullable = isNullable && external.node->type != ValueType::Unknown;
 				if (external.isOwner ? !isObject(external.node->type) : external.isElement && isObject(external.node->type)) external.node->type = ValueType::Unknown;
 				if (external.node->type == ValueType::Unknown) missing.emplace(external.node, external.library);
 			}
@@ -782,7 +811,9 @@ private:
 		for (Node* base : bases) {
 			const Type type = resolveType(*base);
 			if (type == ValueType::Unknown) continue;
-			if (!isClassOrInterface(type) || (isInterfaceNode && type.kind == ValueType::Class)) {
+			if (type.isNullable) {
+				report(ErrorCode::InvalidNullableType, base->position, "継承元に '?' は付けられません");
+			} else if (!isClassOrInterface(type) || (isInterfaceNode && type.kind == ValueType::Class)) {
 				report(ErrorCode::TypeNotFound, base->position, "継承元の " + quoted(type) + (isInterfaceNode ? " はインタフェースではありません" : " はクラスまたはインタフェースではありません"));
 			} else if (type.kind == ValueType::Class && base != bases.front()) {
 				report(ErrorCode::InvalidBaseClass, base->position, "継承元のクラス " + quoted(type) + " は、1 つだけを先頭に書きます");
@@ -933,7 +964,8 @@ private:
 	void addConstructor(ClassInfo& info, const Definition& constructor)
 	{
 		const bool isDuplicate = std::any_of(info.constructors.begin(), info.constructors.end(), [&](const Definition* other) {
-			return other->parameters == constructor.parameters;
+			return std::equal(other->parameters.begin(), other->parameters.end(), constructor.parameters.begin(), constructor.parameters.end(),
+				[](Type left, Type right) { return withoutNull(left) == withoutNull(right); });
 		});
 		const bool isKnown = std::find(constructor.parameters.begin(), constructor.parameters.end(), Type(ValueType::Unknown)) == constructor.parameters.end();
 		if (isDuplicate && isKnown) {
@@ -1100,7 +1132,20 @@ private:
 	/// <summary>型のノードが表す型を返す。</summary>
 	Type resolveType(Node& node)
 	{
-		if (node.text == "array") return resolveArrayType(node);
+		const Type type = node.text == "array" ? resolveArrayType(node) : resolveNamedType(node);
+		if (!node.has(NodeFlagNullable) || type == ValueType::Unknown) return type;
+		if (isObject(type)) {
+			node.type.isNullable = true;
+		} else {
+			report(ErrorCode::InvalidNullableType, node.position, "'?' を付けられるのは、クラス・インタフェース・配列だけです。" + quoted(type) + " には付けられません");
+			node.type = ValueType::Unknown;
+		}
+		return node.type;
+	}
+
+	/// <summary>配列ではない型のノードが表す、「?」を除いた型を返す。</summary>
+	Type resolveNamedType(Node& node)
+	{
 		node.type = ValueType::Unknown;
 		std::optional<Type> type = findType(resolveAlias(node.text));
 		if (!type) {
@@ -1128,7 +1173,7 @@ private:
 		return node.type;
 	}
 
-	/// <summary>配列の型のノードが表す型を返す。</summary>
+	/// <summary>配列の型のノードが表す、「?」を除いた型を返す。</summary>
 	Type resolveArrayType(Node& node)
 	{
 		node.type = ValueType::Unknown;
@@ -1219,6 +1264,7 @@ private:
 		scopes_.clear();
 		scopes_.emplace_back();
 		loops_.clear();
+		assignments_ = {};
 		state_ = {};
 		exitState_ = { false, {} };
 		depth_ = 0;
@@ -1234,6 +1280,7 @@ private:
 	{
 		beginBody(function.sourceIndex, owner, kind);
 		function_ = &function;
+		collectAssignments(block);
 		for (const Node* parameter : parameters) {
 			// 重複は宣言を集めるときに報告している
 			scopes_.back().locals.insert_or_assign(parameter->text, Local{ parameter, parameter->type, parameter->isConst, true });
@@ -1367,6 +1414,8 @@ private:
 			return true;
 		case NodeKind::Member:
 			return node->declaration && node->declaration->kind == NodeKind::EnumMember;
+		case NodeKind::NullLiteral:
+			return isString(node->type);
 		default:
 			return false;
 		}
@@ -1380,8 +1429,7 @@ private:
 		if (expected == ValueType::None) {
 			report(ErrorCode::UnexpectedReturnValue, value.position, "戻り値の型を省略した関数で、値を返しています");
 		} else if (!canConvert(type, expected)) {
-			report(ErrorCode::ReturnTypeMismatch, value.position,
-				"戻り値の型 " + quoted(expected) + " へ、" + quoted(type) + " から暗黙的に変換できません");
+			reportConversion(ErrorCode::ReturnTypeMismatch, value.position, "戻り値の型 ", type, expected);
 		} else {
 			value.convertedType = expected;
 			checkReceiver(value, function_->node->has(NodeFlagOwner) ? Receiver::OwnerReturn : Receiver::BorrowerReturn);
@@ -1411,6 +1459,7 @@ private:
 	static void leaveScope(FlowState& state, size_t scope)
 	{
 		std::erase_if(state.items, [&](const auto& item) { return item.second.scope >= scope; });
+		std::erase_if(state.confirmed, [&](const auto& item) { return item.second >= scope; });
 	}
 
 	/// <summary>ブロックを調べる。</summary>
@@ -1496,6 +1545,32 @@ private:
 
 		if (findLocal(node.text)) reportDuplicateVariable(node);
 		scopes_.back().locals.insert_or_assign(node.text, Local{ &node, node.type, node.isConst, false, scopes_.size() - 1 });
+		updateConfirmed(node, initial);
+	}
+
+	/// <summary>代入または初期化した後の変数を、値の型によって、null でないことを確認した状態、または確認していない状態にする。</summary>
+	/// <param name="declaration">変数・引数・プロパティの宣言。変数と引数以外の場合は何もしない。</param>
+	/// <param name="value">代入した値の型。誤りがある場合は、後のエラーを抑えるために、確認した状態にする。</param>
+	void updateConfirmed(const Node& declaration, Type value)
+	{
+		if (isProperty(declaration) || !declaration.type.isNullable) return;
+		state_.confirmed.erase(&declaration);
+		if (!value.isNullable) confirm(state_, declaration);
+	}
+
+	/// <summary>変数または引数を、null でないことを確認した状態にする。</summary>
+	void confirm(FlowState& state, const Node& declaration) const
+	{
+		state.confirmed.emplace(&declaration, findLocal(declaration.text)->scope);
+	}
+
+	/// <summary>暗黙的に変換できないことを報告する。</summary>
+	/// <param name="receiver">受け取る側の説明。変換先の型の前に付ける。</param>
+	void reportConversion(ErrorCode code, const SourcePosition& position, std::string_view receiver, Type from, Type to)
+	{
+		std::string message = std::string(receiver) + quoted(to) + " へ、" + quoted(from) + " から暗黙的に変換できません";
+		if (from.isNullable && canConvert(withoutNull(from), to)) message += "。変数で受け取り、null でないことを 'is not null' で確認してから渡してください";
+		report(code, position, std::move(message));
 	}
 
 	/// <summary>値を使わない式を調べる。</summary>
@@ -1513,18 +1588,125 @@ private:
 			value.convertedType = to;
 			return true;
 		}
-		report(ErrorCode::AssignmentTypeMismatch, value.position,
-			"受け取り先の型 " + quoted(to) + " へ、" + quoted(from) + " から暗黙的に変換できません");
+		reportConversion(ErrorCode::AssignmentTypeMismatch, value.position, "受け取り先の型 ", from, to);
 		return false;
 	}
 
-	/// <summary>条件式を調べる。</summary>
-	void checkCondition(Node& node)
+	/// <summary>条件式を調べる。調べた後の状態は、呼び出した側が戻り値から選んで決める。</summary>
+	Branches checkCondition(Node& node)
 	{
-		const Type type = checkValue(node);
+		Branches branches = checkBranches(node);
+		const Type type = node.type;
 		if (type != ValueType::Bool && type != ValueType::Unknown) {
 			report(ErrorCode::ConditionNotBool, node.position, "条件式の型が " + quoted(type) + " です。bool が必要です");
 		}
+		return branches;
+	}
+
+	/// <summary>値を条件として使うことがある式を調べ、成り立つ場合と成り立たない場合の状態を返す。</summary>
+	/// <remarks>null かどうかの判定と、それを ! ・ && ・ || とかっこで組み合わせたもの以外では、2 つの状態は同じになる。</remarks>
+	Branches checkBranches(Node& node)
+	{
+		const DepthGuard guard(depth_);
+		if (node.kind == NodeKind::Parenthesized) {
+			Branches branches = checkBranches(*node.children[0]);
+			node.type = node.children[0]->type;
+			return branches;
+		}
+		if (node.kind == NodeKind::Prefix && node.text == "!") {
+			Branches branches = checkBranches(*node.children[0]);
+			node.type = checkedValueType(*node.children[0]);
+			if (node.type != ValueType::Bool && node.type != ValueType::Unknown) {
+				reportOperand(ErrorCode::LogicalOperand, node, "bool", node.type);
+				node.type = ValueType::Unknown;
+			}
+			std::swap(branches.whenTrue, branches.whenFalse);
+			return branches;
+		}
+		if (node.kind == NodeKind::Binary && isShortCircuit(node.text)) return checkBinaryChain(node);
+		if (node.kind == NodeKind::NullTest) return checkNullTest(node);
+		checkValue(node);
+		return { state_, state_ };
+	}
+
+	/// <summary>checkBranches と同じ式を、条件以外の場所で調べる。成り立つ場合と成り立たない場合を合わせた状態にする。</summary>
+	Type conditionalType(Node& node)
+	{
+		Branches branches = checkBranches(node);
+		state_ = join(std::move(branches.whenTrue), std::move(branches.whenFalse));
+		return node.type;
+	}
+
+	/// <summary>「is null」または「is not null」を調べる。</summary>
+	Branches checkNullTest(Node& node)
+	{
+		Node& operand = *node.children[0];
+		const Node& target = withoutParentheses(operand);
+		// 確認した変数も、もう一度調べられる
+		if (target.kind == NodeKind::Name) declaredTypeTarget_ = &target;
+		const Type type = checkValue(operand);
+		declaredTypeTarget_ = nullptr;
+		checkReceiver(operand, Receiver::Use);
+		node.type = ValueType::Bool;
+		if (type != ValueType::Unknown && !acceptsNull(type)) {
+			report(ErrorCode::NullTestOfNonNullable, operand.position, "型 " + quoted(type) + " の値は null にならないので、'" + node.text + "' で調べられません");
+		}
+		Branches branches{ state_, state_ };
+		if (type.isNullable && target.kind == NodeKind::Name && !isProperty(*target.declaration)) {
+			confirm(node.text == "is null" ? branches.whenFalse : branches.whenTrue, *target.declaration);
+		}
+		return branches;
+	}
+
+	/// <summary>関数の中で代入または交換をしている変数を集める。繰り返しを調べる前に、その中で変わる変数を知るために使う。</summary>
+	/// <remarks>構文木が深い場合があるので、再帰を使わない。</remarks>
+	void collectAssignments(Node& body)
+	{
+		enum class Step { Visit, Begin, End };
+		size_t count = 0;
+		std::vector<std::pair<Node*, Step>> stack{ { &body, Step::Visit } };
+		while (!stack.empty()) {
+			const auto [node, step] = stack.back();
+			stack.pop_back();
+			if (!node) continue;
+			if (step == Step::Begin) {
+				assignments_.loops[node].first = count;
+				continue;
+			}
+			if (step == Step::End) {
+				assignments_.loops[node].second = count;
+				continue;
+			}
+			if (node->kind == NodeKind::Assignment || node->kind == NodeKind::Swap) {
+				for (size_t i = 0; i < (node->kind == NodeKind::Swap ? 2u : 1u); ++i) {
+					const Node& target = withoutParentheses(*node->children[i]);
+					if (target.kind == NodeKind::Name) assignments_.names[target.text].push_back(count++);
+				}
+			}
+			const bool isLoop = node->kind == NodeKind::While || node->kind == NodeKind::Loop || node->kind == NodeKind::For;
+			if (isLoop) stack.emplace_back(node, Step::End);
+			for (size_t i = node->children.size(); i > 0; --i) {
+				// for の初期化は 1 回だけなので、繰り返す範囲に含めない
+				if (isLoop && node->kind == NodeKind::For && i == 1) stack.emplace_back(node, Step::Begin);
+				stack.emplace_back(node->children[i - 1], Step::Visit);
+			}
+			if (isLoop && node->kind != NodeKind::For) stack.emplace_back(node, Step::Begin);
+		}
+	}
+
+	/// <summary>繰り返しの始まりで、その中で代入または交換をする変数を、null でないことを確認していない状態にする。</summary>
+	void forgetAssigned(const Node& loop)
+	{
+		if (state_.confirmed.empty()) return;
+		const auto found = assignments_.loops.find(&loop);
+		std::erase_if(state_.confirmed, [&](const auto& item) {
+			if (found == assignments_.loops.end()) return true;
+			const auto name = assignments_.names.find(item.first->text);
+			if (name == assignments_.names.end()) return false;
+			const auto [first, last] = found->second;
+			const auto position = std::lower_bound(name->second.begin(), name->second.end(), first);
+			return position != name->second.end() && *position < last;
+		});
 	}
 
 	/// <summary>繰り返しの本体を調べる。調べた後の状態は、本体の終わりと continue を合わせたものになる。</summary>
@@ -1559,23 +1741,26 @@ private:
 	/// <summary>while 文を調べる。</summary>
 	void checkWhile(Node& node)
 	{
+		forgetAssigned(node);
 		const FlowState start = state_;
-		checkCondition(*node.children[0]);
-		FlowState exit = state_;
+		Branches branches = checkCondition(*node.children[0]);
+		state_ = std::move(branches.whenTrue);
 		Loop loop = checkLoopBody(*node.children[1]);
-		finishLoop(start, std::move(exit), std::move(loop));
+		finishLoop(start, std::move(branches.whenFalse), std::move(loop));
 	}
 
 	/// <summary>loop 文を調べる。</summary>
 	Flow checkLoop(Node& node)
 	{
+		forgetAssigned(node);
 		const FlowState start = state_;
 		Loop loop = checkLoopBody(*node.children[0]);
 		const bool hasBreak = loop.hasBreak;
 		FlowState exit{ false, {} };
 		if (node.children[1]) {
-			checkCondition(*node.children[1]);
-			exit = state_;
+			Branches branches = checkCondition(*node.children[1]);
+			state_ = std::move(branches.whenTrue);
+			exit = std::move(branches.whenFalse);
 		}
 		finishLoop(start, std::move(exit), std::move(loop));
 		if (node.children[1]) return {};
@@ -1594,11 +1779,13 @@ private:
 				checkDiscarded(*initializer);
 			}
 		}
+		forgetAssigned(node);
 		const FlowState start = state_;
 		FlowState exit{ false, {} };
 		if (node.children[1]) {
-			checkCondition(*node.children[1]);
-			exit = state_;
+			Branches branches = checkCondition(*node.children[1]);
+			state_ = std::move(branches.whenTrue);
+			exit = std::move(branches.whenFalse);
 		}
 		Loop loop = checkLoopBody(*node.children[3]);
 		if (node.children[2]) checkDiscarded(*node.children[2]);
@@ -1643,9 +1830,10 @@ private:
 	Flow checkIf(Node& node, bool isHead, Type expected)
 	{
 		const DepthGuard guard(depth_);
-		checkCondition(*node.children[0]);
-		FlowState other = state_;
-		const Flow thenFlow = checkBody(*node.children[1], expected);
+		Branches branches = checkCondition(*node.children[0]);
+		state_ = std::move(branches.whenTrue);
+		FlowState other = std::move(branches.whenFalse);
+		Flow thenFlow = checkBody(*node.children[1], expected);
 		Node* elseBody = node.children[2];
 		if (!elseBody) {
 			state_ = join(std::move(state_), std::move(other));
@@ -1658,7 +1846,7 @@ private:
 
 		const bool isElseIf = isIf(*elseBody);
 		std::swap(state_, other);
-		const Flow elseFlow = isElseIf ? checkIf(*elseBody, false, expected) : checkBody(*elseBody, expected);
+		Flow elseFlow = isElseIf ? checkIf(*elseBody, false, expected) : checkBody(*elseBody, expected);
 		state_ = join(std::move(state_), std::move(other));
 		const FlowKind elseExit = isElseIf ? elseFlow.uniformExit : elseFlow.kind;
 		if (isExit(thenFlow.kind) && thenFlow.kind == elseExit) {
@@ -1685,13 +1873,25 @@ private:
 			return { FlowKind::Value, node.type };
 		}
 
+		const bool isThenNull = isNullValue(*node.children[1]);
+		const bool isElseNull = isNullValue(*elseBody);
+		if (isThenNull != isElseNull) {
+			// null の型は、もう片方の型に ? を付けたものにする
+			Flow& nullFlow = isThenNull ? thenFlow : elseFlow;
+			Type other = isThenNull ? elseFlow.type : thenFlow.type;
+			if (isObject(other) && nullFlow.type != ValueType::Unknown) {
+				other.isNullable = true;
+				setNullType(isThenNull ? *node.children[1] : *elseBody, other);
+				nullFlow.type = other;
+			}
+		}
 		const std::optional<Type> type = commonType(thenFlow.type, elseFlow.type);
 		if (!type) {
 			report(ErrorCode::IfTypeMismatch, node.position,
 				"if の値の型 " + quoted(thenFlow.type) + " と else の値の型 " + quoted(elseFlow.type) + " を揃えられません");
 			return unknownIfValue(node);
 		}
-		if (thenFlow.type != elseFlow.type && *type != ValueType::Unknown) {
+		if (withoutNull(thenFlow.type) != withoutNull(elseFlow.type) && *type != ValueType::Unknown) {
 			report(ErrorCode::IfTypeConverted, node.position, "if の値の型 " + quoted(thenFlow.type) + " と else の値の型 "
 				+ quoted(elseFlow.type) + " が異なるため、" + quoted(*type) + " に変換して揃えます");
 		}
@@ -1705,6 +1905,32 @@ private:
 	static Node& valueNode(Node& body)
 	{
 		return body.kind == NodeKind::Block ? *body.children.back() : body;
+	}
+
+	/// <summary>値が必ず null になる本体や式かどうかを返す。</summary>
+	static bool isNullValue(Node& value)
+	{
+		Node& node = withoutParentheses(value);
+		if (node.kind == NodeKind::Block) return !node.children.empty() && isNullValue(*node.children.back());
+		if (isIf(node)) return node.children[2] && isNullValue(*node.children[1]) && isNullValue(*node.children[2]);
+		return node.kind == NodeKind::NullLiteral;
+	}
+
+	/// <summary>isNullValue が true を返した本体や式の、null の型を決め直す。</summary>
+	static void setNullType(Node& value, Type type)
+	{
+		if (value.kind == NodeKind::Block) {
+			setNullType(*value.children.back(), type);
+			return;
+		}
+		value.type = type;
+		value.convertedType = {};
+		if (value.kind == NodeKind::Parenthesized) {
+			setNullType(*value.children[0], type);
+		} else if (isIf(value)) {
+			setNullType(*value.children[1], type);
+			setNullType(*value.children[2], type);
+		}
 	}
 
 	/// <summary>エラーのある if の結果を返す。後のエラーを抑えるため、型の分からない値とする。</summary>
@@ -1741,6 +1967,7 @@ private:
 		const bool isOwnerReceiver = receiver == Receiver::OwnerVariable || receiver == Receiver::OwnerArgument || receiver == Receiver::OwnerReturn;
 		switch (node.kind) {
 		case NodeKind::Variable:
+		case NodeKind::NullLiteral: // 所有権が無いので、どのようにも受け取れる
 			return;
 		case NodeKind::IfStatement:
 		case NodeKind::IfExpression:
@@ -1894,6 +2121,7 @@ private:
 	/// <summary>new() の型を返す。</summary>
 	Type newType(Node& node, Type expected)
 	{
+		expected = withoutNull(expected);
 		if (expected.kind == ValueType::Class) {
 			selectConstructor(node, *expected.declaration);
 			return expected;
@@ -1932,6 +2160,7 @@ private:
 	/// <param name="element">要素の型。</param>
 	void selectElementConstructor(Node& node, Type element)
 	{
+		if (element.isNullable) return; // 要素は null
 		if (element.kind == ValueType::Interface) {
 			report(ErrorCode::ConstructorNotFound, node.position, "要素が" + quotedObject(element) + " の配列は、生成するクラスが決まらないので、new(要素数) では作れません");
 			return;
@@ -2026,7 +2255,7 @@ private:
 		const NodeKind kind = withoutParentheses(argument).kind;
 		const bool isStructure = kind == NodeKind::StructInitializer;
 		// 受け取る型が決まらないと、型が決まらない式かどうか
-		const bool needsType = isStructure || kind == NodeKind::New || kind == NodeKind::ArrayLiteral;
+		const bool needsType = isStructure || kind == NodeKind::New || kind == NodeKind::ArrayLiteral || kind == NodeKind::NullLiteral;
 		if (candidates.empty()) return ValueType::Unknown;
 		Type result = candidates.front()->parameters[index];
 		if (candidates.size() == 1) return result;
@@ -2035,6 +2264,7 @@ private:
 		for (const Definition* candidate : candidates) {
 			const Type type = candidate->parameters[index];
 			const bool isUsable = isStructure ? type.kind == ValueType::Struct
+				: kind == NodeKind::NullLiteral ? acceptsNull(type)
 				: (type.kind == ValueType::Array || (type.kind == ValueType::Class && kind != NodeKind::ArrayLiteral));
 			if (!isUsable || type == result) continue;
 			if (result != ValueType::None) {
@@ -2473,6 +2703,10 @@ private:
 		for (size_t i = count; i > 0; --i) {
 			if (type == ValueType::Unknown) return {};
 			Node& member = *members[i - 1];
+			if (type.isNullable) {
+				reportPossiblyNull(member.namePosition, *member.children[0]);
+				return {};
+			}
 			if (type.kind == ValueType::Array && (member.text == "length" || member.text == "handle")) {
 				const bool isHandle = member.text == "handle";
 				if (isHandle && isObject(elementOf(type).type)) {
@@ -2509,13 +2743,31 @@ private:
 		return resolved;
 	}
 
+	/// <summary>null でないことを確認していない値の、メンバーまたは要素を使っていることを報告する。</summary>
+	/// <param name="position">報告する位置。</param>
+	/// <param name="value">値の式。</param>
+	void reportPossiblyNull(const SourcePosition& position, Node& value)
+	{
+		const Node& node = withoutParentheses(value);
+		const bool isVariable = node.kind == NodeKind::Name && node.declaration && !isProperty(*node.declaration);
+		report(ErrorCode::PossiblyNull, position, isVariable ? "'" + node.text + "' は null のことがあります。'is not null' で確認してから使ってください"
+			: "値が null のことがあります。変数で受け取り、'is not null' で確認してから使ってください");
+	}
+
 	// ---- 式 ----
 
 	/// <summary>値が必要な場所の式を調べる。</summary>
 	/// <param name="expected">値を受け取る型。決まらない場合は None、エラーのため分からない場合は Unknown。</param>
 	Type checkValue(Node& node, Type expected = {})
 	{
-		if (checkExpression(node, expected) == ValueType::None) {
+		checkExpression(node, expected);
+		return checkedValueType(node);
+	}
+
+	/// <summary>調べた式の型を返す。値が無い場合は報告する。</summary>
+	Type checkedValueType(Node& node)
+	{
+		if (node.type == ValueType::None) {
 			report(ErrorCode::NoValue, node.position, withoutParentheses(node).kind == NodeKind::Swap ? "'$$' による交換は値を返さないので、値として使えません"
 				: "値を返さない関数の呼び出しを、値として使っています");
 			node.type = ValueType::Unknown;
@@ -2557,7 +2809,13 @@ private:
 		case NodeKind::Postfix:
 			return incrementType(node);
 		case NodeKind::Binary:
-			return binaryChainType(node);
+			if (isShortCircuit(node.text)) return conditionalType(node);
+			checkBinaryChain(node);
+			return node.type;
+		case NodeKind::NullTest:
+			return conditionalType(node);
+		case NodeKind::NullLiteral:
+			return nullType(node, expected);
 		case NodeKind::Assignment:
 			return assignmentType(node);
 		case NodeKind::Swap:
@@ -2642,7 +2900,11 @@ private:
 	/// <summary>名前を値として使う式の型を返す。</summary>
 	Type nameType(const Node& node, const Resolved& resolved)
 	{
-		if (resolved.local) return resolved.local->type;
+		if (resolved.local) {
+			// 到達しない場所では、余分なエラーを出さないように、確認したものとする
+			const bool isConfirmed = &node != declaredTypeTarget_ && (!state_.isReachable || state_.confirmed.contains(resolved.local->declaration));
+			return isConfirmed ? withoutNull(resolved.local->type) : resolved.local->type;
+		}
 		if (resolved.definition) {
 			report(ErrorCode::NameNotFound, node.position, "'" + node.text + "' は" + (isFunction(*resolved.definition) ? "関数" : "型")
 				+ "なので、変数のように値として使えません");
@@ -2651,12 +2913,26 @@ private:
 		return resolved.memberType == ValueType::None ? ValueType::Unknown : resolved.memberType;
 	}
 
+	/// <summary>null の型を返す。受け取る型から決まる。</summary>
+	Type nullType(const Node& node, Type expected)
+	{
+		if (acceptsNull(expected)) return expected;
+		if (expected == ValueType::None) {
+			report(ErrorCode::NullTypeUnknown, node.position, "null を受け取る型が決まりません。値が null かどうかは 'is null'・'is not null' で調べます");
+		} else if (expected != ValueType::Unknown) {
+			report(ErrorCode::AssignmentTypeMismatch, node.position, "受け取り先の型 " + quoted(expected) + " では、null を使えません"
+				+ (isObject(expected) ? "。null を許す型は '" + typeName(expected) + "?' と書きます" : ""));
+		}
+		return ValueType::Unknown;
+	}
+
 	/// <summary>前置の単項演算の型を返す。</summary>
 	Type prefixType(Node& node)
 	{
 		const std::string& op = node.text;
 		Node& operand = *node.children[0];
 		if (op == "++" || op == "--") return incrementType(node);
+		if (op == "!") return conditionalType(node);
 		if (op == "-" && operand.kind == NodeKind::IntegerLiteral) {
 			operand.type = integerLiteralType(operand, true);
 			return operand.type;
@@ -2664,10 +2940,7 @@ private:
 
 		const Type type = checkValue(operand);
 		if (type == ValueType::Unknown) return type;
-		if (op == "!") {
-			if (type == ValueType::Bool) return type;
-			reportOperand(ErrorCode::LogicalOperand, node, "bool", type);
-		} else if (op == "~") {
+		if (op == "~") {
 			if (isInteger(type)) return type;
 			reportOperand(ErrorCode::BitOperand, node, "整数", type);
 		} else {
@@ -2712,8 +2985,10 @@ private:
 		initializationTarget_ = isInitialization ? &node : nullptr;
 		if (node.kind == NodeKind::Name) {
 			const Resolved resolved = resolveName(node);
+			declaredTypeTarget_ = &node;
 			if (resolved.definition) reportNotAssignable(node);
 			node.type = resolved.definition ? ValueType::Unknown : nameType(node, resolved);
+			declaredTypeTarget_ = nullptr;
 		} else {
 			checkValue(node);
 		}
@@ -2835,8 +3110,9 @@ private:
 		report(ErrorCode::NotAssignable, node.position, "変更できる式ではありません");
 	}
 
-	/// <summary>左に連なる二項演算の型を返す。長い式で再帰が深くならないように、左側は繰り返しで処理する。</summary>
-	Type binaryChainType(Node& node)
+	/// <summary>左に連なる二項演算を調べ、値が true の場合と false の場合の状態を返す。長い式で再帰が深くならないように、左側は繰り返しで処理する。</summary>
+	/// <remarks>最後の演算が && と || 以外の場合は、調べた後の状態を state_ に入れ、空の状態を返す。</remarks>
+	Branches checkBinaryChain(Node& node)
 	{
 		std::vector<Node*> chain;
 		Node* first = &node;
@@ -2844,22 +3120,43 @@ private:
 			chain.push_back(first);
 			first = first->children[0];
 		}
-		Type type = checkValue(*first);
-		for (auto item = chain.rbegin(); item != chain.rend(); ++item) {
-			const Type right = checkRight(*(*item)->children[1], (*item)->text);
-			type = binaryType(**item, (*item)->text, type, right);
-			(*item)->type = type;
+		std::optional<Branches> branches; // 直前の演算の値が、true の場合と false の場合の状態
+		if (isShortCircuit(chain.back()->text)) {
+			branches = checkBranches(*first);
+		} else {
+			checkValue(*first);
 		}
-		return type;
+		Type type = first->type;
+		for (auto item = chain.rbegin(); item != chain.rend(); ++item) {
+			Node& operation = **item;
+			Node& right = *operation.children[1];
+			if (isShortCircuit(operation.text)) {
+				if (!branches) branches = Branches{ state_, state_ };
+				// 右側を評価するのは、&& では左側が true の場合、|| では false の場合
+				const bool isAnd = operation.text == "&&";
+				state_ = std::move(isAnd ? branches->whenTrue : branches->whenFalse);
+				Branches rightBranches = checkBranches(right);
+				FlowState& joined = isAnd ? rightBranches.whenFalse : rightBranches.whenTrue;
+				joined = join(std::move(joined), std::move(isAnd ? branches->whenFalse : branches->whenTrue));
+				branches = std::move(rightBranches);
+			} else {
+				if (branches) state_ = join(std::move(branches->whenTrue), std::move(branches->whenFalse));
+				branches.reset();
+				checkValue(right);
+			}
+			type = binaryType(operation, operation.text, type, right.type);
+			operation.type = type;
+		}
+		return branches ? std::move(*branches) : Branches{};
 	}
 
-	/// <summary>二項演算または代入の、右側の式を調べる。評価されない場合があるときは、両方の場合を合わせた状態にする。</summary>
+	/// <summary>代入の、右側の式を調べる。評価されない場合があるときは、両方の場合を合わせた状態にする。</summary>
 	/// <param name="node">右側の式。</param>
 	/// <param name="op">演算子。複合代入の場合は '=' を除いたもの。</param>
 	/// <param name="expected">値を受け取る型。決まらない場合は None。</param>
 	Type checkRight(Node& node, std::string_view op, Type expected = {})
 	{
-		if (op != "&&" && op != "||") return checkValue(node, expected);
+		if (!isShortCircuit(op)) return checkValue(node, expected);
 		FlowState skipped = state_;
 		const Type type = checkValue(node, expected);
 		state_ = join(std::move(state_), std::move(skipped));
@@ -2982,6 +3279,7 @@ private:
 				checkReceiver(value, isElement || target.declaration->has(NodeFlagOwner) ? Receiver::OwnerVariable
 					: target.declaration->has(NodeFlagAccessor) ? Receiver::Use : Receiver::BorrowerVariable);
 			}
+			if (target.declaration) updateConfirmed(*target.declaration, right);
 			return left;
 		}
 		const Type result = binaryType(node, op, left, right);
@@ -3000,6 +3298,10 @@ private:
 		const Target first = checkSwapTarget(*node.children[0]);
 		const bool wasUsable = first.root && !state_.items.contains(first.root);
 		const Target second = checkSwapTarget(right);
+		// 交換の後は、相手が持っていた null を持つことがある
+		for (const Target& target : { first, second }) {
+			if (target.declaration) state_.confirmed.erase(target.declaration);
+		}
 		if (wasUsable && state_.items.erase(first.root) != 0) {
 			report(ErrorCode::MoveToSelf, right.position, "左側の '" + first.root->text + "' の所有権を、右側の式で移しています");
 			return ValueType::None;
@@ -3111,8 +3413,7 @@ private:
 			if (canConvert(type, function->parameters[i])) {
 				checkArgument(argument, *function, i);
 			} else {
-				report(ErrorCode::ArgumentTypeMismatch, argument.position,
-					"引数の型 " + quoted(function->parameters[i]) + " へ、" + quoted(type) + " から暗黙的に変換できません");
+				reportConversion(ErrorCode::ArgumentTypeMismatch, argument.position, "引数の型 ", type, function->parameters[i]);
 			}
 		}
 		if (!function) return ValueType::Unknown;
@@ -3181,6 +3482,10 @@ private:
 			report(ErrorCode::IndexTypeMismatch, index.position, "添え字の型 " + quoted(position) + " は、int64 へ暗黙的に変換できません");
 		}
 		if (array == ValueType::Unknown) return ValueType::Unknown;
+		if (array.isNullable) {
+			reportPossiblyNull(node.namePosition, *node.children[0]);
+			return ValueType::Unknown;
+		}
 		if (array.kind != ValueType::Array) {
 			report(ErrorCode::IndexOfNonArray, node.namePosition, quoted(array) + " は配列ではないので、添え字は付けられません");
 			return ValueType::Unknown;
@@ -3191,6 +3496,7 @@ private:
 	/// <summary>配列リテラルの型を返す。</summary>
 	Type arrayLiteralType(Node& node, Type expected)
 	{
+		expected = withoutNull(expected);
 		const bool isKnown = expected.kind == ValueType::Array;
 		if (!isKnown && expected != ValueType::Unknown) {
 			report(ErrorCode::ArrayTypeUnknown, node.position, expected == ValueType::None
@@ -3268,6 +3574,8 @@ private:
 	FlowState state_;
 	FlowState exitState_; // コンストラクタの、すべての return を合わせた状態
 	const Node* initializationTarget_ = nullptr; // 元の値を読まずに代入する対象
+	const Node* declaredTypeTarget_ = nullptr; // null でないことを確認していても、宣言した型で扱う変数の名前
+	Assignments assignments_;
 	int depth_ = 0;
 };
 

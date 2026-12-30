@@ -17,6 +17,7 @@ constexpr uint16_t functionMajorVersion = 1;
 constexpr uint16_t typeMajorVersion = 2;
 constexpr uint16_t classMajorVersion = 3;
 constexpr uint16_t arrayMajorVersion = 4;
+constexpr uint16_t nullableMajorVersion = 5;
 
 constexpr uint16_t packageKind = 1;
 constexpr uint16_t functionKind = 2;
@@ -182,9 +183,10 @@ public:
 		Reader reader(metadata);
 		require(reader.bytes(magic.size()) == magic);
 		const uint16_t majorVersion = reader.integer<uint16_t>();
-		if (majorVersion < functionMajorVersion || majorVersion > arrayMajorVersion) throw MetadataError{ Status::UnsupportedMetadata };
+		if (majorVersion < functionMajorVersion || majorVersion > nullableMajorVersion) throw MetadataError{ Status::UnsupportedMetadata };
 		allowsOwner_ = majorVersion >= classMajorVersion;
 		allowsArray_ = majorVersion >= arrayMajorVersion;
+		allowsNullable_ = majorVersion >= nullableMajorVersion;
 		const uint16_t lastKind = allowsOwner_ ? interfaceKind : majorVersion == typeMajorVersion ? externalTypeKind : functionKind;
 		allowsUnknown_ = reader.integer<uint16_t>() != 0;
 		require(reader.integer<uint32_t>() == metadata.size());
@@ -404,14 +406,14 @@ private:
 		Node* bases = nullptr;
 		if (payload.boolean()) {
 			bases = create(NodeKind::BaseList, {});
-			bases->children = { readType(payload, true) };
+			bases->children = { readBaseType(payload) };
 		}
 		const uint32_t size = payload.integer<uint32_t>();
 		require(size >= objectHeaderSize && size <= INT32_MAX && size % objectHeaderSize == 0);
 		const uint32_t interfaceCount = payload.integer<uint32_t>();
 		for (uint32_t i = 0; i < interfaceCount; ++i) {
 			if (!bases) bases = create(NodeKind::BaseList, {});
-			Node* const type = readType(payload, true);
+			Node* const type = readBaseType(payload);
 			type->integerValue = payload.integer<uint32_t>();
 			// 基底クラスの位置は 0 なので、位置で区別できる
 			require(type->integerValue >= objectHeaderSize);
@@ -478,7 +480,7 @@ private:
 		const uint32_t baseCount = payload.integer<uint32_t>();
 		for (uint32_t i = 0; i < baseCount; ++i) {
 			if (!bases) bases = create(NodeKind::BaseList, {});
-			bases->children.push_back(readType(payload, true));
+			bases->children.push_back(readBaseType(payload));
 		}
 		std::vector<Node*> children{ bases };
 		std::set<std::string_view> names;
@@ -575,6 +577,7 @@ private:
 		for (Node* node : unresolved_) {
 			if (const auto type = types_.find(node->text); type != types_.end()) {
 				node->type = type->second;
+				node->type.isNullable = node->has(NodeFlagNullable);
 				continue;
 			}
 			const auto external = externalTypes_.find(node->text);
@@ -587,6 +590,7 @@ private:
 		}
 		for (const Node* node : ownerTypes_) require(isObject(node->type) || node->type == ValueType::Unknown);
 		for (const Node* node : elements_) require(!isObject(node->type));
+		for (const Node* node : nullableTypes_) require(isObject(node->type) || node->type == ValueType::Unknown);
 	}
 
 	/// <summary>public な宣言が、internal な型を使っていないことを調べる。</summary>
@@ -712,14 +716,39 @@ private:
 	Node* readType(Reader& payload, bool isOwner = false)
 	{
 		const std::string_view text = payload.text();
-		Node* const node = text.starts_with(arrayBegin) ? createArrayType(text) : createType(text);
-		typeTexts_.emplace(node, text);
+		Node* const node = createType(text);
+		// 「?」の有無だけが違う引数は、同じ引数とする
+		typeTexts_.emplace(node, node->has(NodeFlagNullable) ? text.substr(0, text.size() - 1) : text);
 		if (isOwner) ownerTypes_.insert(node);
 		return node;
 	}
 
+	/// <summary>クラスまたはインタフェースの継承元の型を読み、Type のノードを作る。</summary>
+	Node* readBaseType(Reader& payload)
+	{
+		Node* const node = readType(payload, true);
+		require(!node->has(NodeFlagNullable));
+		return node;
+	}
+
+	/// <summary>型の、Type のノードを作る。</summary>
+	/// <param name="text">型の名前。null を許す型の場合は、後ろに「?」を付ける。</param>
+	Node* createType(std::string_view text)
+	{
+		const bool isNullable = text.ends_with('?');
+		require(allowsNullable_ || !isNullable);
+		if (isNullable) text.remove_suffix(1);
+		Node* const node = text.starts_with(arrayBegin) ? createArrayType(text) : createNamedType(text);
+		if (isNullable) {
+			node->flags |= NodeFlagNullable;
+			node->type.isNullable = true;
+			nullableTypes_.push_back(node);
+		}
+		return node;
+	}
+
 	/// <summary>配列ではない型の、Type のノードを作る。</summary>
-	Node* createType(std::string_view name)
+	Node* createNamedType(std::string_view name)
 	{
 		const std::optional<Type> type = findType(name);
 		Node* const node = create(NodeKind::Type, name);
@@ -743,6 +772,7 @@ private:
 		if (isConst) text.remove_prefix(constMark.size());
 		const bool isOwner = text.starts_with('$');
 		if (isOwner) text.remove_prefix(1);
+		require(!text.starts_with(arrayBegin));
 		Node* const element = createType(text);
 		element->isConst = isConst;
 		if (isOwner) element->flags |= NodeFlagOwner;
@@ -766,8 +796,10 @@ private:
 	std::set<const Node*> ownerTypes_; // クラスまたはインタフェースでなければならない箇所の、Type のノード
 	std::unordered_map<const Node*, std::string_view> typeTexts_; // readType で作ったノードの、メタデータの中での書き方
 	std::set<const Node*> elements_; // 「$」の無い配列の要素の型の、Type のノード
+	std::vector<const Node*> nullableTypes_; // 「?」の付いた型の、Type のノード
 	bool allowsOwner_ = false; // クラスを含むバージョンかどうか
 	bool allowsArray_ = false; // 配列を含むバージョンかどうか
+	bool allowsNullable_ = false; // null を許す型を含むバージョンかどうか
 };
 
 } // namespace

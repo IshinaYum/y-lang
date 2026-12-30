@@ -654,6 +654,41 @@ public:
 		}
 	}
 
+	/// <summary>null を許す値を、DLL と EXE の間で受け渡すこと。</summary>
+	TEST_METHOD(NullableValues)
+	{
+		constexpr std::string_view library = "package lib;\n"
+			"public class Trace { public static prop order: int64 = 0; public func add(n: int64) { order = order * 10 + n; } }\n"
+			"public interface Item { method id(): int32; prop link: Item?; }\n"
+			"public class Node: Item { public prop x: int32; public prop $next: Node? = null; public prop $link: Item? = null; public Node(n: int32) { x = n; } public Node(n: int32, $next: Node?) { x = n; this.next = $next; }\n"
+			"	public Node($kids: array<$Node?>) { x = 0; for (var i: int64 = 0; i < kids.length; ++i) { const k: Node? = kids[i]; if (k is not null) x += k.x; } } public Node($kids: array<$Node>) { x = cast<int32>(cast<uint32>(cast<uint64>(kids.length))) * 100; }\n"
+			"	public method id(): int32 { x } public ~Node() { Trace.add(x); } }\n"
+			"public func $find(n: int32): Node? { if (n == 0) null else new(n) }\n"
+			"public func sum(first: Node?): int32 { var total = 0; var n: Node? = first; while (n is not null) { total += n.x; n = n.next; } total }\n"
+			"public func idOf(i: Item?): int32 { if (i is null) -1 else i.id() }\npublic func drop($i: Item?) { }\npublic func $slots(n: int64): array<$Node?> { new(n) }\npublic func count(a: int32[]?): int64 { if (a is null) -1i64 else a.length }\n";
+		constexpr std::string_view main = "package app; using lib;\n"
+			"internal func countOwned($a: int32[]): int64 { count(a) }\n"
+			"internal class Own: Node { public Own(n: int32): base(n, null) { } public override method id(): int32 { x * 10 } }\n"
+			"internal func same(n: int64): bool { const o = Trace.order; Trace.order = 0; o == n }\n"
+			"internal func a1(): int32 { const $l: Node = new(1, new(2, new(3, null))); var $rest: Node? = null; l.next $$ rest; const s = sum(l) * 10 + sum(rest); const $k: Node = new(4); l.link = $k; l.link = null; s }\n"
+			"internal func a2(): int32 { const $o: Own? = new(5); const n = idOf(o) + idOf(null) + idOf(find(0)) + idOf(find(7)); drop($o); drop(null); drop($find(6)); n }\n"
+			"internal func a3(): int32 { const $s: array<$Node?> = $slots(3); s[1] = new(8); var $t: Node? = null; s[1] $$ t; s[2] = $t; const $p: array<$Node?> = [null, new(9), null]; const $q: array<$Node> = [new(1)]; const $n: Node = new($p); const $m: Node = new($q); n.x + m.x }\n"
+			"public func entrypoint(): int32 {\n"
+			"	if (a1() != 15 || !same(4231i64)) { return 1; }\n"
+			"	if (a2() != 55 || !same(756i64)) { return 2; }\n"
+			"	if (a3() != 109) { return 3; }\n"
+			"	if (count(null) != -1i64 || countOwned([1, 2]) != 2i64 || sum(null) != 0) { return 4; } 0\n"
+			"}\n";
+		for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"lib.y", library);
+			directory.write(L"main.y", main);
+			compile(option + L"--target=dll lib.y", directory);
+			compile(option + L"-r lib.dll main.y", directory);
+			Assert::AreEqual(0, run(L"main.exe", directory), option.c_str());
+		}
+	}
+
 	/// <summary>メタデータが壊れている、または対応していないバージョンの DLL。</summary>
 	TEST_METHOD(BrokenMetadata)
 	{
@@ -666,7 +701,7 @@ public:
 		Assert::IsTrue(position != std::string::npos);
 
 		std::string content = library;
-		content[position + 8] = 5; // majorVersion
+		content[position + 8] = 6; // majorVersion
 		directory.write(L"version.dll", content);
 		assertFailure(3, "対応していません", L"-r version.dll main.y", directory);
 		content = library;

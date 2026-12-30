@@ -446,6 +446,36 @@ public:
 		Assert::AreEqual(std::string("package c\n0 1 f():int32\n"), describe(readMetadata(directory.path() / L"c.dll")));
 	}
 
+	/// <summary>null を許す型を記録し、宣言で使う場合だけバージョンを 5 にすること。</summary>
+	TEST_METHOD(NullableTypes)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"a.y", "package p;\n"
+			"public class C { public prop $next: C? = null; public prop $a: array<$C?> = new(1); public C(c: C?, v: int[]?) { } public C($v: array<const $C?>) { } public method $m(v: const array<$C?>?): C? { null } }\n"
+			"public interface I { prop x: I?; }\npublic func f(s: string): bool[]? { null }\n");
+		compile(L"--target=dll a.y", directory);
+		Assert::AreEqual(std::string("package p\n"
+			"interface 0 1 I\n"
+			"  prop x 1 p.I? flags=24 set=1 at=0\n"
+			"class 0 1 C size=24\n"
+			"  prop next 1 p.C? flags=1 set=1 at=8\n"
+			"  prop a 1 array<$p.C?> flags=1 set=1 at=16\n"
+			"  new 1 (c:p.C?,v:array<int32>?)\n"
+			"  new 1 ($v:array<const $p.C?>)\n"
+			"  method 1 m(v:const array<$p.C?>?):$p.C?\n"
+			"0 1 f(s:string16):array<bool>?\n"), describe(readMetadata(directory.path() / L"a.dll"), 5));
+
+		// 別の DLL の型の名前には「?」を付けない
+		directory.write(L"b.y", "package b; using p; public func f(v: C?): array<$I?>? { null }");
+		compile(L"--target=dll -r a.dll b.y", directory);
+		Assert::AreEqual(std::string("package b\nexternal a.dll p C\nexternal a.dll p I\n0 1 f(v:p.C?):array<$p.I?>?\n"), describe(readMetadata(directory.path() / L"b.dll"), 5));
+
+		// 関数の本体だけで使う場合は、今までと同じ
+		directory.write(L"c.y", "package c; internal class C { } public func f(s: string): bool { const $c: C? = null; const $a: array<$C?>? = null; c is null && s is null }");
+		compile(L"--target=dll c.y", directory);
+		Assert::IsTrue(describe(readMetadata(directory.path() / L"c.dll"), 3).ends_with("0 1 f(s:string16):bool\n"));
+	}
+
 	/// <summary>エイリアスは、オプションを適用した後の実際の型で記録すること。</summary>
 	TEST_METHOD(Aliases)
 	{

@@ -246,6 +246,11 @@ std::string Program::declaredNameOf(const yca::INode& declaration) const
 
 std::string Program::typeNameOf(const yca::INode& node) const
 {
+	return nonNullTypeNameOf(node) + (hasFlag(node, yca::NodeFlagNullable) ? "?" : "");
+}
+
+std::string Program::nonNullTypeNameOf(const yca::INode& node) const
+{
 	if (node.getType() == yca::ValueType::Array) {
 		const yca::INode& element = elementOf(node);
 		return std::string("array<") + (element.isConstant() ? "const " : "") + (hasFlag(element, yca::NodeFlagOwner) ? "$" : "") + typeNameOf(element) + ">";
@@ -256,7 +261,7 @@ std::string Program::typeNameOf(const yca::INode& node) const
 
 std::string Program::symbolTypeNameOf(const yca::INode& parameter) const
 {
-	if (parameter.getType() != yca::ValueType::Array) return typeNameOf(parameter);
+	if (parameter.getType() != yca::ValueType::Array) return nonNullTypeNameOf(parameter);
 	const yca::INode& element = elementOf(parameter);
 	// const はパッケージの名前に使えないので、ほかの型の名前と重ならない
 	return (element.isConstant() ? "const." : "") + typeNameOf(element) + "[]";

@@ -1866,4 +1866,124 @@ public:
 	}
 };
 
+/// <summary>null のテスト。</summary>
+TEST_CLASS(NullTests)
+{
+public:
+	/// <summary>判定、変数・引数・戻り値・if の値での受け渡しと、文字列の null。</summary>
+	TEST_METHOD(Values)
+	{
+		CheckProgram program(
+			"import \"kernel32.dll\" { internal func lstrlenW(text: string16): int32; internal func GetModuleHandleW(name: string16): handle; }\n"
+			"internal class C { public prop x: int32 = 5; public prop $next: C? = null; public C() { } public C(n: int32) { x = n; } }\n"
+			"internal class Texts { public static prop none: string8 = null; public static readonly prop some: string16 = \"a\"u16; public prop text: string32 = null; }\n"
+			"internal struct S { a: string16; b: int8; }\n"
+			"internal func isNull(c: C?): bool { c is null }\ninternal func value(c: C?): int32 { if (c is null || c.x == 0) -1 else c.x }\n"
+			"internal func $make(n: int32): C? { if (n == 0) null else new(n) }\ninternal func pass(c: C?): C? { c }\n"
+			"internal func sum(first: C?): int32 { var total = 0; var n: C? = first; while (n is not null) { total += n.x; n = n.next; } total }\n"
+			"internal func text(n: int32): string16 { if (n == 0) { return null; } \"abc\"u16 }\n"
+			"internal func first(a: int32[]?): int32 { if (a is not null && a.length > 0i64) a[0] else -1 }\ninternal func firstOwned($a: int32[]?): int32 { first(a) }\n");
+		program.statement("const $c: C = new(7); var n: C? = null;");
+		program.check("n is null && !(n is not null) && isNull(null) && isNull(n) && !isNull(c) && value(null) == -1 && value(c) == 7");
+		program.statement("n = c;");
+		program.check("n is not null && n.x == 7 && value(n) == 7 && value(pass(n)) == 7 && pass(null) is null");
+		program.check("make(0) is null && make(3) is not null && value(make(4)) == 4 && value(if (one() == 1) null else c) == -1 && value(if (one() == 1) c else null) == 7");
+		program.statement("const $l: C? = new(1); if (l is not null) { l.next = new(2); const m: C? = l.next; if (m is not null) { m.next = $make(3); } }");
+		program.check("sum(l) == 6 && sum(null) == 0");
+		program.nextFunction();
+		program.check("first(null) == -1 && firstOwned([]) == -1 && firstOwned(null) == -1 && firstOwned([4, 5]) == 4");
+		program.statement("const $e: int32[]? = if (one() == 1) null else [1]; const $f: int32[]? = if (one() == 1) [6] else null;");
+		program.check("e is null && f is not null && first(f) == 6");
+		program.nextFunction();
+		// 文字列
+		program.statement("const s: S = { b = 1i8 }; const t: S = { a = null }; const $a: string16[] = [null, \"\"u16, \"x\"u16]; const $o: Texts = new();");
+		program.check("s.a is null && t.a is null && s.a == t.a && a[0] is null && a[1] is not null && a[0] != a[1] && a[0] == s.a && a[2] == \"x\"u16");
+		program.check("Texts.none is null && Texts.some is not null && o.text is null && text(0) is null && text(1) == \"abc\"u16");
+		program.check("lstrlenW(null) == 0 && lstrlenW(text(0)) == 0 && GetModuleHandleW(null) != cast<handle>(0)");
+		program.statement("Texts.none = \"b\"u8; o.text = \"c\"u32; o.text = null;");
+		program.check("Texts.none is not null && o.text is null");
+		program.run();
+	}
+
+	/// <summary>null を許す所有者が、オブジェクトをちょうど 1 回だけ破棄すること。</summary>
+	TEST_METHOD(Ownership)
+	{
+		CheckProgram program(std::string(traceDeclarations)
+			+ "internal class N { public prop $t: T; public prop $next: N? = null; public N(n: uint32) { t = new(n); } }\n"
+			"internal func $maybe(n: uint32): T? { if (n == 0u32) { return null; } new(n) }\ninternal func eat($t: T?) { log(9u32); }\n"
+			"internal func $list(n: uint32): N? { var $head: N? = null; for (var i: uint32 = n; i > 0u32; --i) { var $o: N? = new(i); if (o is not null) { o.next $$ head; } head $$ o; } $head }\n");
+		int number = 0;
+		const auto check = [&](const std::string& order, const std::string& body, int n = 0) {
+			const std::string name = "f" + std::to_string(number++);
+			program.declare("internal func " + name + "(n: int32) { " + body + " }\n");
+			program.statement("Log.order = 0u64; " + name + "(" + std::to_string(n) + ");");
+			program.check("Log.order == " + order + "u64 && Log.live == 0");
+		};
+		check("0", "var $a: T? = null; a = null; const $b: T? = $maybe(0u32);");
+		check("19", "var $a: T? = new(1u32); a = null; log(9u32);");
+		check("12", "var $a: T? = new(1u32); a = new(2u32); a = null;");
+		check("91", "eat(new(1u32));");
+		check("9", "eat(null);");
+		check("1", "maybe(1u32); maybe(0u32);");
+		check("21", "const $a: T? = new(1u32); if (n == 0) { const $b: T? = if (n == 0) new(2u32) else null; }");
+		check("1", "var $a: T? = new(1u32); if (n == 0) { a = null; }");
+		check("1", "var $a: T? = new(1u32); if (n == 1) { a = null; }");
+		// プロパティと、交換による取り出し
+		check("9321", "const $a: N = new(1u32); a.next = new(2u32); const b: N? = a.next; if (b is not null) { b.next = new(3u32); } log(9u32);");
+		check("2931", "const $a: N = new(1u32); a.next = new(2u32); var $taken: N? = new(3u32); a.next $$ taken; taken = null; log(9u32);");
+		check("39291", "const $a: N = new(1u32); a.next = new(2u32); var $rest: N? = null; a.next $$ rest; if (rest is not null) { rest.next = new(3u32); rest.next = null; log(9u32); rest = null; } log(9u32);");
+		// 連結リスト
+		check("4321", "const $l: N? = $list(4u32);");
+		check("921", "const $l: N? = $list(2u32); log(9u32);");
+		check("0", "const $l: N? = $list(0u32);");
+		program.run();
+	}
+
+	/// <summary>null を許す値の、インタフェースと基底クラスへの変換。</summary>
+	TEST_METHOD(Conversions)
+	{
+		CheckProgram program(
+			"internal interface A { method a(): int32; }\ninternal interface B: A { prop b: int32; }\ninternal interface Other { }\n"
+			"internal class Base { public prop pad: int64 = 1; }\n"
+			"internal class C: Base, Other, B { public method a(): int32 { b + 1 } public prop b: int32 = 10; }\n"
+			"internal func a(v: A?): int32 { if (v is null) { return -1; } v.a() }\ninternal func b(v: B?): int32 { if (v is null) -1 else v.b + a(v) }\ninternal func base(v: Base?): bool { v is null }\n"
+			"internal func $make(n: int32): A? { if (n == 0) { return null; } const $c: C? = if (n == 1) null else new(); $c }\n"
+			"internal func $create(n: int32): C? { if (n == 0) null else new() }\ninternal func $up($b: B?): A? { $b }\n"
+			"internal class Holder { public prop $v: A?; public Holder($c: C?) { v = $c; } }\n");
+		program.statement("const $c: C = new(); var n: C? = null; var i: B? = n;");
+		program.check("a(null) == -1 && a(n) == -1 && b(n) == -1 && base(n) && i is null && a(i) == -1 && a(c) == 11 && b(c) == 21 && !base(c)");
+		program.statement("n = c; i = n; const j: A? = i; const $x: C? = $create(1); const y: C? = if (one() == 1) x else null;");
+		program.check("a(n) == 11 && a(i) == 11 && b(i) == 21 && a(j) == 11");
+		program.check("make(0) is null && make(1) is null && a(make(2)) == 11 && a(create(0)) == -1 && a(create(1)) == 11");
+		program.check("a(cast<A?>(create(0))) == -1 && a(cast<B?>(create(1))) == 11 && a(y) == 11 && a(if (one() == 1) i else null) == 11");
+		program.nextFunction();
+		program.statement("const $h: Holder = new($create(0)); const $k: Holder = new($create(1)); const $l: Holder = new(null); const $u: A? = $up($create(0)); const $w: A? = $up($two());");
+		program.declare("internal func $two(): B? { const $c: C = new(); $c }\n");
+		program.check("h.v is null && k.v is not null && a(k.v) == 11 && l.v is null && u is null && w is not null");
+		program.run();
+	}
+
+	/// <summary>要素に null を許す配列。</summary>
+	TEST_METHOD(Arrays)
+	{
+		CheckProgram program(std::string(traceDeclarations)
+			+ "internal interface Item { method id(): uint32; }\ninternal class N: Item { public prop $t: T; public N(n: uint32) { t = new(n); } public method id(): uint32 { t.id } }\n"
+			"internal func $item(n: uint32): Item? { const $o: N? = if (n == 0u32) null else new(n); $o }\ninternal func isEmpty(a: array<const $T?>): bool { for (var i: int64 = 0; i < a.length; ++i) { if (a[i] is not null) { return false; } } true }\n"
+			"internal func idOf(a: array<$Item?>, i: int32): uint32 { const v: Item? = a[i]; if (v is null) 0u32 else v.id() }\n");
+		program.statement("const $a: array<$T?> = new(3); const $i: array<$Item?> = new(2);");
+		program.check("a.length == 3i64 && isEmpty(a) && idOf(i, 0) == 0u32 && idOf(i, 1) == 0u32");
+		program.statement("a[1] = new(5u32); i[1] = $item(6u32); var $x: T? = null;");
+		program.check("!isEmpty(a) && idOf(i, 1) == 6u32");
+		program.statement("Log.order = 0u64; a[1] $$ x;");
+		program.check("isEmpty(a) && x is not null && x.id == 5u32 && Log.order == 0u64");
+		program.statement("a[0] $$ x; a[0] = null;");
+		program.check("Log.order == 5u64 && x is null");
+		program.nextFunction();
+		program.declare("internal func literal() { const $a: array<$T?> = [null, new(1u32), null, null, null, null, new(2u32)]; const $e: array<$T?> = new(); const $b: array<$Item?>? = [$item(0u32), $item(3u32)]; if (b is not null) log(idOf(b, 1)); }\n");
+		program.statement("Log.order = 0u64; const live = Log.live; literal();");
+		program.check("Log.order == 3321u64 && Log.live == live");
+		program.run();
+	}
+};
+
 } // namespace yc_tests

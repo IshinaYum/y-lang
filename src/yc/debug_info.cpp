@@ -114,7 +114,7 @@ llvm::DIType* DebugInfo::arrayTypeOf(const yca::INode& node)
 	const yca::INode& element = elementOf(node);
 	// 使わない宣言に、参照していない DLL の型が残っている場合がある
 	const bool isKnown = element.getType() != yca::ValueType::Unknown;
-	const std::string name = isKnown ? program_.typeNameOf(node) : "array";
+	const std::string name = isKnown ? program_.nonNullTypeNameOf(node) : "array";
 	const yca::INode* const declaration = element.getTypeDeclaration();
 	const std::string identifier = (declaration ? std::string(program_.ownerOf(*declaration).library) : "") + "!" + name;
 	if (const auto found = arrayTypes_.find(identifier); found != arrayTypes_.end()) return found->second;

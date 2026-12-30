@@ -138,8 +138,11 @@ public:
 		return symbols_.at(&declaration);
 	}
 
-	/// <summary>式や宣言のノードが表す型の名前を返す。構造体・列挙・クラス・インタフェースの場合は「パッケージ名.型名」、配列の場合は「array&lt;const 要素の型の名前&gt;」の形。</summary>
+	/// <summary>式や宣言のノードが表す型の名前を返す。構造体・列挙・クラス・インタフェースの場合は「パッケージ名.型名」、配列の場合は「array&lt;const 要素の型の名前&gt;」の形。null を許す型の場合は、後ろに「?」を付ける。</summary>
 	std::string typeNameOf(const yca::INode& node) const;
+
+	/// <summary>式や宣言のノードが表す型の、一番外側の「?」を除いた名前を返す。それ以外は typeNameOf と同じ。</summary>
+	std::string nonNullTypeNameOf(const yca::INode& node) const;
 
 	/// <summary>構造体・列挙・クラス・インタフェースの宣言の、「パッケージ名.型名」の形の名前を返す。</summary>
 	std::string declaredNameOf(const yca::INode& declaration) const;

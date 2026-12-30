@@ -156,6 +156,10 @@ enum class ErrorCode : uint32_t {
 	NestedArray = 0x00030069,
 	IndexOfNonArray = 0x0003006a,
 	IndexTypeMismatch = 0x0003006b,
+	NullTypeUnknown = 0x0003006c,
+	InvalidNullableType = 0x0003006d,
+	PossiblyNull = 0x0003006e,
+	NullTestOfNonNullable = 0x0003006f,
 
 	IfTypeConverted = 0x00040001,
 };

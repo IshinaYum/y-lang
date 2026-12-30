@@ -18,6 +18,7 @@ constexpr uint16_t functionMajorVersion = 1;
 constexpr uint16_t typeMajorVersion = 2;
 constexpr uint16_t classMajorVersion = 3;
 constexpr uint16_t arrayMajorVersion = 4;
+constexpr uint16_t nullableMajorVersion = 5;
 constexpr uint16_t minorVersion = 0;
 constexpr size_t headerSize = 24;
 
@@ -273,6 +274,12 @@ public:
 		return usesArrays_;
 	}
 
+	/// <summary>ここまでに、宣言の中で null を許す型を使用したかどうかを返す。</summary>
+	bool usesNullable() const
+	{
+		return usesNullable_;
+	}
+
 	/// <summary>ここまでに使われた、別の DLL の型を返す。</summary>
 	const ExternalTypes& externalTypes() const
 	{
@@ -353,6 +360,7 @@ private:
 	void appendType(std::string& payload, const yca::INode& node)
 	{
 		if (node.getType() == yca::ValueType::Array) usesArrays_ = true;
+		if (hasFlag(node, yca::NodeFlagNullable) || (node.getType() == yca::ValueType::Array && hasFlag(elementOf(node), yca::NodeFlagNullable))) usesNullable_ = true;
 		const yca::INode* const declaration = (node.getType() == yca::ValueType::Array ? elementOf(node) : node).getTypeDeclaration();
 		if (declaration) addDeclaration(*declaration);
 		appendString(payload, program_.typeNameOf(node));
@@ -378,6 +386,7 @@ private:
 	ExternalTypes externalTypes_;
 	bool usesClasses_ = false;
 	bool usesArrays_ = false;
+	bool usesNullable_ = false;
 };
 
 /// <summary>すべてのソースのパッケージと宣言を、名前の UTF-8 のバイト順に集める。</summary>
@@ -458,7 +467,7 @@ std::string createMetadata(const Program& program)
 	const bool hasTypes = !structureRecords.empty() || !enumerationRecords.empty() || !externalRecords.empty();
 	const std::string records = packageRecords + externalRecords + structureRecords + enumerationRecords + interfaceRecords + classRecords + functionRecords;
 	std::string result(magic);
-	append(result, writer.usesArrays() ? arrayMajorVersion : writer.usesClasses() ? classMajorVersion : hasTypes ? typeMajorVersion : functionMajorVersion);
+	append(result, writer.usesNullable() ? nullableMajorVersion : writer.usesArrays() ? arrayMajorVersion : writer.usesClasses() ? classMajorVersion : hasTypes ? typeMajorVersion : functionMajorVersion);
 	append(result, minorVersion);
 	append(result, checkedLength(headerSize + records.size()));
 	append(result, recordCount);

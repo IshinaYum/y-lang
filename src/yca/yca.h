@@ -254,6 +254,8 @@ enum class NodeKind : uint32_t {
 	ReferenceMethod = 67, // メソッド名または関数名 [ParameterList, 戻り値の型?]。クラスの関数の場合は NodeFlagStatic
 	ArrayLiteral = 68, // [要素...]。要素が無いこともある
 	Swap = 69, // [左, 右]。所有者どうしのオブジェクトを交換する「a $$ b」。値は無い
+	NullLiteral = 70, // null
+	NullTest = 71, // 「is null」または「is not null」 [式]
 };
 
 /// <summary>アクセス修飾子。Publicted 以降は、クラスのメンバーだけに使う。</summary>
@@ -278,6 +280,7 @@ enum NodeFlag : uint32_t {
 	NodeFlagReadonly = 4,
 	NodeFlagOverride = 8, // 基底クラスの、インタフェースの実装を置き換える
 	NodeFlagAccessor = 16, // 値を保持せず、get と set で読み書きするプロパティ
+	NodeFlagNullable = 32, // 型に「?」が付いている。式の場合は、値が null のことがある。文字列型には付けない
 };
 
 /// <summary>ソースの中の行と列（1 から。列は Unicode コードポイント数）。</summary>

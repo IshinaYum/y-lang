@@ -124,6 +124,7 @@ LLVM の `shl`・`lshr`・`ashr` は、シフト量がビット数以上の場�
 | 構造体 | 値を置いた領域へのポインタ | 引数と戻り値は C の規則に合わせる。[struct-enum.md](struct-enum.md) の「6」参照 |
 | クラス | `ptr` | オブジェクトの先頭を指す。[class.md](class.md) の「3」参照 |
 | 配列 | `ptr` | オブジェクトの先頭を指す。[array.md](array.md) の「3」参照 |
+| `null` | `ptr` の 0 | [null.md](null.md) の「3」参照 |
 | `addressof` の結果 | `i64` | `handle` と同じ |
 
 ### 5.2 文と式

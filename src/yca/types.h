@@ -13,12 +13,14 @@ namespace yca {
 
 struct Node;
 
-/// <summary>式や宣言の型。種類と宣言の両方が同じ場合に、同じ型とする。配列の場合は、要素の型と、要素の const と $ が同じ場合に、同じ型とする。</summary>
+/// <summary>式や宣言の型。種類と宣言の両方が同じ場合に、同じ型とする。配列の場合は、要素の型と、要素の const と $ が同じ場合に、同じ型とする。null を許すかどうかも区別する。</summary>
 struct Type {
 	/// <summary>種類。</summary>
 	ValueType kind = ValueType::None;
 	/// <summary>Struct・Enum・Class・Interface の場合は、宣言のノード。Array の場合は、配列の型を書いた Type のノード。それ以外は nullptr。</summary>
 	const Node* declaration = nullptr;
+	/// <summary>「?」の付いた、null を許す型かどうか。文字列型は null を持てるが、常に false。</summary>
+	bool isNullable = false;
 
 	/// <summary>型の無い状態で作る。</summary>
 	constexpr Type() = default;
@@ -33,13 +35,19 @@ struct Type {
 	/// <summary>同じ型かどうかを返す。</summary>
 	bool operator==(const Type& other) const
 	{
-		return kind == other.kind && (declaration == other.declaration || (kind == ValueType::Array && isSameArray(other)));
+		return kind == other.kind && isNullable == other.isNullable && (declaration == other.declaration || (kind == ValueType::Array && isSameArray(other)));
 	}
 
 private:
 	/// <summary>どちらも配列の場合に、要素の型と、要素の const と $ が同じかどうかを返す。</summary>
 	bool isSameArray(const Type& other) const;
 };
+
+/// <summary>「?」を除いた型を返す。</summary>
+Type withoutNull(Type type);
+
+/// <summary>null を値に持てる型（「?」の付いた型と文字列型）かどうかを返す。</summary>
+bool acceptsNull(Type type);
 
 /// <summary>型の名前を返す。</summary>
 std::string typeName(Type type);
