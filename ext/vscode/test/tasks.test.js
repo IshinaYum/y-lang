@@ -1,0 +1,44 @@
+/** yc のビルドタスクの対象、出力先、診断形式を確認する。 */
+"use strict";
+
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const test = require("node:test");
+const { createTaskProvider } = require("../tasks");
+
+test("ワークスペースと現在のファイルのビルドタスク", () => {
+    const root = path.join("C:", "work", "sample");
+    const folder = { uri: { scheme: "file", fsPath: root } };
+    const file = path.join(root, "src", "main.y");
+    const vscode = {
+        workspace: {
+            workspaceFolders: [folder],
+            getWorkspaceFolder: () => folder,
+            getConfiguration: () => ({ get: () => "C:\\tools\\yc.exe" }),
+        },
+        window: { activeTextEditor: { document: { languageId: "y-lang", uri: { scheme: "file", fsPath: file } } } },
+        TaskGroup: { Build: "build" },
+        ProcessExecution: class { constructor(command, args, options) { Object.assign(this, { command, args, options }); } },
+        Task: class { constructor(definition, scope, name, source, execution, problemMatchers) { Object.assign(this, { definition, scope, name, source, execution, problemMatchers }); } },
+    };
+    const provider = createTaskProvider(vscode);
+    const [workspace, currentFile] = provider.provideTasks();
+    assert.deepEqual(workspace.execution.args, ["-o", path.join(root, "bin", "sample.exe"), `--src-dir=${root}`]);
+    assert.deepEqual(currentFile.execution.args, ["-o", path.join(root, "bin", "main.exe"), file]);
+    assert.equal(currentFile.execution.command, "C:\\tools\\yc.exe");
+    assert.deepEqual(currentFile.problemMatchers, ["$y-lang"]);
+    assert.equal(currentFile.group, "build");
+    assert.deepEqual(provider.resolveTask(currentFile).execution.args, currentFile.execution.args);
+});
+
+test("yc の診断形式を問題マッチャーが認識する", () => {
+    const manifest = require("../package.json");
+    const pattern = new RegExp(manifest.contributes.problemMatchers[0].pattern.regexp);
+    const match = pattern.exec("C:\\work\\main.y(10,5): error Y00020001: 構文エラー");
+    assert.ok(match);
+    assert.equal(match[1], "C:\\work\\main.y");
+    assert.equal(match[2], "10");
+    assert.equal(match[3], "5");
+    assert.equal(match[4], "error");
+    assert.equal(match[5], "Y00020001");
+});

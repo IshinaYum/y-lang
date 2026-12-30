@@ -1,5 +1,6 @@
 """yls の標準入出力 LSP 通信を確認する。"""
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -35,7 +36,7 @@ def notify(process, method, params=None):
 
 
 def main():
-    exe = Path(__file__).resolve().parents[2] / "src" / "yls" / "x64" / "Debug" / "yls.exe"
+    exe = Path(os.environ["YLS_EXE"]) if "YLS_EXE" in os.environ else Path(__file__).resolve().parents[2] / "src" / "yls" / "x64" / "Debug" / "yls.exe"
     process = subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         capabilities = request(process, 1, "initialize")["result"]["capabilities"]

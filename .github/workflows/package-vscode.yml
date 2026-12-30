@@ -1,0 +1,64 @@
+name: Package VS Code extension
+
+on:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+
+      - uses: microsoft/setup-msbuild@v2
+        with:
+          vs-version: '[18.0,19.0)'
+          msbuild-architecture: x64
+
+      - name: Build yls and yca (Release x64)
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -version '[18.0,19.0)' -requires Microsoft.Component.MSBuild -property installationPath
+          if (-not $vs) { throw 'Visual Studio 2026 was not found.' }
+          & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          msbuild src/yls/yls.vcxproj /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test LSP server
+        shell: pwsh
+        env:
+          YLS_EXE: ${{ github.workspace }}\src\yls\x64\Release\yls.exe
+        run: python tests/src/yls_lsp_test.py
+
+      - name: Stage native binaries
+        shell: pwsh
+        run: ./ext/vscode/scripts/stage-binaries.ps1 -Configuration Release
+
+      - name: Test extension client and tasks
+        shell: pwsh
+        working-directory: ext/vscode
+        run: node --test test/client.test.js test/tasks.test.js
+
+      - name: Package win32-x64 VSIX
+        shell: pwsh
+        working-directory: ext/vscode
+        run: |
+          New-Item -ItemType Directory -Path out -Force | Out-Null
+          npx --yes @vscode/vsce@4 package --target win32-x64 --no-dependencies --out out/y-lang-win32-x64.vsix
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/verify-vsix.ps1 -PackagePath out/y-lang-win32-x64.vsix
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: y-lang-win32-x64-vsix
+          path: ext/vscode/out/y-lang-win32-x64.vsix
+          if-no-files-found: error
