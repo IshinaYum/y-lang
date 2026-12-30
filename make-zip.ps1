@@ -4,13 +4,14 @@ param(
     [string]$OutputPath
 )
 
+$version = '0.0.1'
 $ErrorActionPreference = 'Stop'
 $repositoryRoot = $PSScriptRoot
 $buildDirectory = Join-Path $repositoryRoot "x64\$Configuration"
 $licensePath = Join-Path $repositoryRoot 'ext\vscode\LICENSE.txt'
 
 if ([string]::IsNullOrWhiteSpace($OutputPath)) {
-    $OutputPath = Join-Path $repositoryRoot 'dist\yc-win32-x64.zip'
+    $OutputPath = Join-Path $repositoryRoot "dist\yc-win32-x64-$version.zip"
 }
 elseif (-not [System.IO.Path]::IsPathRooted($OutputPath)) {
     $OutputPath = Join-Path $repositoryRoot $OutputPath
@@ -40,7 +41,7 @@ if ([string]::IsNullOrWhiteSpace($outputDirectory)) {
 New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
 
 $temporaryRoot = Join-Path ([System.IO.Path]::GetTempPath()) "y-lang-yc-$([guid]::NewGuid().ToString('N'))"
-$packageDirectory = Join-Path $temporaryRoot 'yc-win32-x64'
+$packageDirectory = Join-Path $temporaryRoot "yc-win32-x64-$version"
 $temporaryArchive = Join-Path $outputDirectory ".$([guid]::NewGuid().ToString('N')).zip"
 
 try {
