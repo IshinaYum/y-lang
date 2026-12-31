@@ -2,6 +2,10 @@ name: Package VS Code extension
 
 on:
   pull_request:
+    branches:
+      - main
+    types:
+      - closed
   workflow_dispatch:
   workflow_call:
 
@@ -10,6 +14,7 @@ permissions:
 
 jobs:
   package:
+    if: github.event_name != 'pull_request' || github.event.pull_request.merged == true
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
