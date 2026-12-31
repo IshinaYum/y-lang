@@ -25,7 +25,7 @@ constexpr int maxDepth = 512;
 
 constexpr std::string_view entrypointName = "entrypoint";
 
-/// <summary>関数・構造体・列挙・クラス・インタフェースの定義。外部関数、クラスのメソッド・関数・コンストラクタと、参照する DLL の定義を含む。</summary>
+/// <summary>関数・構造体・列挙・クラス・インタフェース・COM インタフェースの定義。外部関数、クラスのメソッド・関数・コンストラクタと、参照する DLL の定義を含む。</summary>
 struct Definition {
 	/// <summary>構文木のノード。</summary>
 	Node* node = nullptr;
@@ -329,7 +329,7 @@ uint32_t accessRange(Access access)
 /// <summary>型の宣言の使用箇所に付ける、トークンの種類を返す。</summary>
 TokenKind typeTokenKind(const Node& declaration)
 {
-	return isStruct(declaration) ? TokenKind::Struct : isEnum(declaration) ? TokenKind::Enum : isInterface(declaration) ? TokenKind::Interface : TokenKind::Class;
+	return isStruct(declaration) ? TokenKind::Struct : isEnum(declaration) ? TokenKind::Enum : isInterface(declaration) || isComInterface(declaration) ? TokenKind::Interface : TokenKind::Class;
 }
 
 /// <summary>DLL の名前が同じかどうかを返す。ASCII の大文字と小文字は区別しない。</summary>
@@ -419,7 +419,22 @@ std::string quoted(Type type)
 /// <summary>メッセージに書く、クラスまたはインタフェースの種類と名前を返す。</summary>
 std::string quotedObject(Type type)
 {
-	return (type.kind == ValueType::Interface ? "インタフェース " : type.kind == ValueType::Array ? "配列 " : "クラス ") + quoted(type);
+	return (type.kind == ValueType::Interface ? "インタフェース " : type.kind == ValueType::ComInterface ? "COM インタフェース " : type.kind == ValueType::Array ? "配列 " : "クラス ") + quoted(type);
+}
+
+/// <summary>IID の表記を調べ、小文字にして返す。8-4-4-4-12 桁の 16 進数ではない場合は空。</summary>
+std::optional<std::string> normalizeIid(std::string_view text)
+{
+	constexpr std::string_view shape = "00000000-0000-0000-0000-000000000000";
+	if (text.size() != shape.size()) return std::nullopt;
+	std::string result(text);
+	for (size_t i = 0; i < shape.size(); ++i) {
+		char& c = result[i];
+		if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
+		const bool isDigit = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+		if (shape[i] == '-' ? c != '-' : !isDigit) return std::nullopt;
+	}
+	return result;
 }
 
 /// <summary>意味解析器。</summary>
@@ -446,7 +461,9 @@ public:
 		resolveEnums();
 		resolveStructures();
 		resolveBaseClasses();
+		checkInterfaceIdentifiers();
 		for (Definition& definition : definitions_) {
+			if (definition.node->kind == NodeKind::ComInterface) resolveComInterface(definition);
 			if (definition.node->kind == NodeKind::Class || definition.node->kind == NodeKind::Interface) resolveClass(definition);
 			if (definition.node->kind == NodeKind::Function || definition.node->kind == NodeKind::ExternFunction) {
 				resolveSignature(definition, definition.node->access == Access::Public);
@@ -520,7 +537,7 @@ private:
 					definition.node = node;
 					definition.missingLibrary = missingLibraryOf(*node);
 					if (isFunction(definition)) readSignature(definition);
-					if (isClass(*node) || isInterface(*node)) collectReferencedMembers(*node);
+					if (isClass(*node) || isInterface(*node) || isComInterface(*node)) collectReferencedMembers(*node);
 					const auto [existing, inserted] = definitions.emplace(node->text, ReferencedDefinition{ &definition, reference.ast.root->text });
 					if (!inserted) existing->second.isAmbiguous = true;
 				}
@@ -602,6 +619,8 @@ private:
 				if (isNullable && !isObject(external.node->type)) external.node->type = ValueType::Unknown;
 				external.node->type.isNullable = isNullable && external.node->type != ValueType::Unknown;
 				if (external.isOwner ? !isObject(external.node->type) : external.isElement && isObject(external.node->type)) external.node->type = ValueType::Unknown;
+				// 配列の要素には使えない、COM インタフェースに変わったもの
+				if (external.isOwnedElement && external.node->type.kind == ValueType::ComInterface) external.node->type = ValueType::Unknown;
 				if (external.node->type == ValueType::Unknown) missing.emplace(external.node, external.library);
 			}
 			for (const Node* package : reference.ast.root->children) {
@@ -714,7 +733,7 @@ private:
 		Package& package = packages_[packageName];
 		for (Node* child : root.children) {
 			if (child->kind == NodeKind::Function || child->kind == NodeKind::Struct || child->kind == NodeKind::Enum || child->kind == NodeKind::Class
-				|| child->kind == NodeKind::Interface) {
+				|| child->kind == NodeKind::Interface || child->kind == NodeKind::ComInterface) {
 				declare(packageName, package, *child);
 			} else if (child->kind == NodeKind::ImportDeclaration) {
 				for (Node* function : child->children) {
@@ -844,6 +863,8 @@ private:
 			if (type == ValueType::Unknown) continue;
 			if (type.isNullable) {
 				report(ErrorCode::InvalidNullableType, base->position, "継承元に '?' は付けられません");
+			} else if (type.kind == ValueType::ComInterface) {
+				report(ErrorCode::InvalidComInheritance, base->position, quotedObject(type) + " は、クラスと通常のインタフェースの継承元には使えません");
 			} else if (!isClassOrInterface(type) || (isInterfaceNode && type.kind == ValueType::Class)) {
 				report(ErrorCode::TypeNotFound, base->position, "継承元の " + quoted(type) + (isInterfaceNode ? " はインタフェースではありません" : " はクラスまたはインタフェースではありません"));
 			} else if (type.kind == ValueType::Class && base != bases.front()) {
@@ -972,6 +993,78 @@ private:
 				break;
 			}
 		}
+	}
+
+	/// <summary>すべての COM インタフェースの、IID の表記と重複を調べる。参照する DLL どうしの重複は、直せないので報告しない。</summary>
+	void checkInterfaceIdentifiers()
+	{
+		std::unordered_map<std::string_view, const Node*> identifiers;
+		for (const Definition& definition : definitions_) {
+			Node& node = *definition.node;
+			if (node.kind == NodeKind::ComInterface) {
+				sourceIndex_ = definition.sourceIndex;
+				const std::optional<std::string> iid = normalizeIid(node.detail);
+				if (!iid) {
+					report(ErrorCode::InvalidComIid, node.detailPosition, "IID '" + node.detail + "' は、波かっこのない 8-4-4-4-12 桁の 16 進数の表記ではありません");
+					continue;
+				}
+				node.detail = *iid;
+			}
+			if (!isComInterface(node)) continue;
+			const auto [existing, inserted] = identifiers.emplace(node.detail, &node);
+			if (!inserted && node.kind == NodeKind::ComInterface) {
+				report(ErrorCode::DuplicateComIid, node.detailPosition, "IID '" + node.detail + "' は、COM インタフェース '" + existing->second->text + "' で既に使われています");
+			}
+		}
+	}
+
+	/// <summary>COM インタフェースのメソッドの、名前と型を調べる。</summary>
+	void resolveComInterface(const Definition& definition)
+	{
+		sourceIndex_ = definition.sourceIndex;
+		const Node& node = *definition.node;
+		ClassInfo& info = classes_[&node];
+		for (size_t i = 1; i < node.children.size(); ++i) {
+			Node& member = *node.children[i];
+			if (member.kind != NodeKind::InterfaceMethod) continue;
+			memberClasses_.emplace(&member, &node);
+			if (isUnknownMethodName(member.text)) {
+				report(ErrorCode::InvalidComMember, member.namePosition, "IUnknown のメソッド '" + member.text + "' は、com interface に宣言できません。vtable の先頭に必ずあります");
+			} else if (!info.members.emplace(member.text, &member).second) {
+				report(ErrorCode::InvalidComMember, member.namePosition, "メソッド '" + member.text + "' は、同じ com interface の中で既に宣言されています。オーバーロードはできません");
+			}
+			Definition& method = memberDefinitions_.emplace_back();
+			method.node = &member;
+			method.sourceIndex = definition.sourceIndex;
+			methods_.emplace(&member, &method);
+			resolveComMethod(method, node.access == Access::Public && member.access == Access::Public);
+		}
+	}
+
+	/// <summary>COM メソッドの引数と戻り値の型を決める。</summary>
+	/// <param name="method">対象の定義。</param>
+	/// <param name="isExposed">別のコンパイル単位から参照できるかどうか。</param>
+	void resolveComMethod(Definition& method, bool isExposed)
+	{
+		const Node& node = *method.node;
+		const auto resolve = [&](Node& typeNode) {
+			const Type type = resolveType(typeNode);
+			checkExposure(isExposed, node, typeNode);
+			if (!isComAbiType(type)) {
+				report(ErrorCode::InvalidComMethodType, typeNode.position, "COM メソッドの引数と戻り値の型に " + quoted(type)
+					+ " は使えません。使えるのは、整数、浮動小数、handle と、それらだけをフィールドに持つ構造体です");
+			}
+			return type;
+		};
+		for (Node* parameter : node.children[0]->children) {
+			parameter->type = resolve(*parameter->children[0]);
+			method.parameters.push_back(parameter->type);
+			if (parameter->has(NodeFlagOwner)) {
+				report(ErrorCode::InvalidComMember, parameter->namePosition, "COM メソッドの引数 '" + parameter->text + "' の名前に '$' は付けられません");
+			}
+		}
+		if (node.children[1]) method.returnType = resolve(*node.children[1]);
+		checkParameterNames(node);
 	}
 
 	/// <summary>プロパティ・メソッド・関数の名前を登録する。</summary>
@@ -1221,6 +1314,10 @@ private:
 		const Type type = resolveType(element);
 		if (type == ValueType::Unknown) return node.type;
 		const bool isOwner = element.has(NodeFlagOwner);
+		if (type.kind == ValueType::ComInterface) {
+			report(ErrorCode::ComInterfaceElement, element.position, "配列の要素の型に、" + quotedObject(type) + " は使えません");
+			return node.type;
+		}
 		if (isObject(type) && !isOwner) {
 			report(ErrorCode::ElementWithoutOwner, element.position, "配列の要素の型が" + quotedObject(type) + " の場合は、array<$" + typeName(type) + "> のように '$' が必要です");
 		} else if (isOwner && !isObject(type)) {
@@ -2286,6 +2383,16 @@ private:
 				report(ErrorCode::OwnershipNotReceived, node.position, "オブジェクトの所有権を、受け取る先がありません");
 			}
 			return;
+		case NodeKind::ComOperation:
+			if (node.text == "adopt" || node.text == "addRef") {
+				if (!isOwnerReceiver) {
+					const bool isAdopt = node.text == "adopt";
+					report(isAdopt ? ErrorCode::AdoptWithoutOwner : ErrorCode::OwnershipNotReceived, node.position,
+						"'com." + node.text + "' の結果は COM 参照を所有するので、所有権付きの変数・引数・戻り値で受け取る必要があります");
+				}
+				return;
+			}
+			break;
 		case NodeKind::Call:
 			if (const Node* const function = withoutParentheses(*node.children[0]).declaration; function && function->has(NodeFlagOwner)) {
 				// ブロックの値にすると、受け取る側が使う前に破棄される
@@ -2367,6 +2474,11 @@ private:
 	Type moveType(Node& node)
 	{
 		Node& operand = *node.children[0];
+		if (operand.kind == NodeKind::ComOperation || isComOperationCall(operand)) {
+			checkExpression(operand);
+			report(ErrorCode::MoveFromBorrower, node.namePosition, "'com." + operand.text + "' の前に '$' は書けません。所有権を渡す操作の結果は、そのまま所有者で受け取れます");
+			return ValueType::Unknown;
+		}
 		const bool isCall = operand.kind == NodeKind::Call;
 		const Node& target = isCall ? withoutParentheses(*operand.children[0]) : operand;
 		// 「o.$make()」の場合は、式の先頭と $ の位置が違う
@@ -2636,7 +2748,7 @@ private:
 	/// <param name="isSelf">自己アクセスかどうか。</param>
 	bool canAccess(const Node& member, const Node& owner, const Node* object, bool isSelf) const
 	{
-		const bool isSameUnit = owner.kind == NodeKind::Class || owner.kind == NodeKind::Interface;
+		const bool isSameUnit = owner.kind == NodeKind::Class || owner.kind == NodeKind::Interface || owner.kind == NodeKind::ComInterface;
 		uint32_t column = isSameUnit ? 4 : 7;
 		if (class_ == &owner) {
 			column = isSelf ? 0 : 1;
@@ -2646,13 +2758,19 @@ private:
 		return (accessRange(member.access) & 0x80U >> column) != 0;
 	}
 
+	/// <summary>メソッドなどのメンバーを、値を通して使える型かどうかを返す。</summary>
+	static bool hasMembers(Type type)
+	{
+		return isClassOrInterface(type) || type.kind == ValueType::ComInterface;
+	}
+
 	/// <summary>メンバーを参照する式の左側の、オブジェクトのクラスまたはクラス名のクラスを返す。</summary>
 	/// <param name="node">Name または Member のノード。左側は調べ終わっていること。</param>
 	const Node* objectClassOf(const Node& node) const
 	{
 		if (node.kind == NodeKind::Name) return class_;
 		const Node& object = withoutParentheses(*node.children[0]);
-		return isClassOrInterface(object.type) ? object.type.declaration : object.declaration;
+		return hasMembers(object.type) ? object.type.declaration : object.declaration;
 	}
 
 	/// <summary>参照できないメンバーを使っていることを報告する。</summary>
@@ -3038,7 +3156,7 @@ private:
 				continue;
 			}
 			const Node* const field = type.kind == ValueType::Struct ? findField(type.declaration, member.text)
-				: isClassOrInterface(type) ? findMember(*type.declaration, member.text) : nullptr;
+				: hasMembers(type) ? findMember(*type.declaration, member.text) : nullptr;
 			if (!field) {
 				report(ErrorCode::NameNotFound, member.namePosition, quoted(type) + " にメンバー '" + member.text + "' はありません");
 				return {};
@@ -3139,6 +3257,8 @@ private:
 			return swapType(node);
 		case NodeKind::Call:
 			return callType(node);
+		case NodeKind::ComOperation:
+			return comOperationType(node);
 		case NodeKind::Cast:
 			return castType(node);
 		case NodeKind::IfExpression:
@@ -3719,6 +3839,7 @@ private:
 	/// <summary>関数呼び出しの型を返す。</summary>
 	Type callType(Node& node)
 	{
+		if (isComOperationCall(node)) return comOperationType(node);
 		Node& callee = withoutParentheses(*node.children[0]);
 		const Definition* function = nullptr;
 		if (callee.kind == NodeKind::Name || callee.kind == NodeKind::Member) {
@@ -3747,6 +3868,108 @@ private:
 				+ std::to_string(function->parameters.size()) + " 個ですが、" + std::to_string(count) + " 個指定されています");
 		}
 		return function->returnType;
+	}
+
+	/// <summary>「com.操作名(」の形の呼び出しが、COM の組み込み操作かどうかを調べる。組み込み操作の場合は、ノードを ComOperation に変える。</summary>
+	/// <remarks>com という名前の変数・クラスや、同じ名前の関数を持つパッケージ com がある場合は、そちらを使う。</remarks>
+	bool isComOperationCall(Node& node)
+	{
+		if (node.kind != NodeKind::Call) return false;
+		Node& callee = *node.children[0];
+		if (callee.kind != NodeKind::Member || !isComOperationName(callee.text)) return false;
+		Node& prefix = *callee.children[0];
+		if (prefix.kind != NodeKind::Name || prefix.text != "com" || findLocal(prefix.text) || findOwnMember(prefix.text) || findVisible(prefix.text).definition) return false;
+		if (findDefinition(prefix.text, callee.text).definition || isInternalOfReference(prefix.text, callee.text)) return false;
+		classify(prefix, TokenKind::Keyword);
+		classify(callee, TokenKind::Function);
+		node.kind = NodeKind::ComOperation;
+		node.text = callee.text;
+		node.namePosition = callee.namePosition;
+		node.nameToken = callee.nameToken;
+		node.children[0] = nullptr;
+		return true;
+	}
+
+	/// <summary>COM の組み込み操作の型を返す。</summary>
+	Type comOperationType(Node& node)
+	{
+		const std::string name = "'com." + node.text + "'";
+		const Type target = comTargetType(node, name);
+		const bool isKnown = target != ValueType::Unknown;
+		const size_t count = node.children.size() - 1;
+		const size_t expectedCount = node.text == "iid" ? 0 : node.text == "query" ? 2 : 1;
+		if (count != expectedCount) {
+			for (size_t i = 0; i < count; ++i) checkValue(*node.children[i + 1], ValueType::Unknown);
+			report(ErrorCode::ArgumentCountMismatch, node.position, name + " の引数は " + std::to_string(expectedCount) + " 個ですが、" + std::to_string(count) + " 個指定されています");
+		} else if (node.text == "adopt" || node.text == "borrow") {
+			Node& pointer = *node.children[1];
+			const Type type = checkValue(pointer, ValueType::Handle);
+			if (canConvert(type, ValueType::Handle)) {
+				pointer.convertedType = ValueType::Handle;
+			} else {
+				report(ErrorCode::InvalidComOperand, pointer.position, name + " の引数の型は handle です。" + quoted(type) + " は渡せません");
+			}
+		} else if (count != 0) {
+			checkComValue(*node.children[1], name, node.text == "addRef" ? target : Type());
+			if (node.text == "query") checkQueryOutput(*node.children[2]);
+		}
+
+		if (node.text == "pointer" || node.text == "iid") return ValueType::Handle;
+		if (node.text == "query") return ValueType::Int32;
+		if (!isKnown) return ValueType::Unknown;
+		Type result = target;
+		result.isNullable = node.text != "addRef";
+		return result;
+	}
+
+	/// <summary>COM の組み込み操作の型引数が表す型を返す。誤りがある場合と、型引数の無い操作の場合は Unknown。</summary>
+	/// <param name="node">ComOperation のノード。</param>
+	/// <param name="name">メッセージに書く、操作の名前。</param>
+	Type comTargetType(const Node& node, const std::string& name)
+	{
+		Node* const target = node.children[0];
+		if (node.text == "pointer") {
+			if (target) report(ErrorCode::InvalidComOperand, target->position, name + " に型引数は指定できません");
+			return ValueType::Unknown;
+		}
+		if (!target) {
+			report(ErrorCode::InvalidComOperand, node.position, name + " には、" + name.substr(0, name.size() - 1) + "<型名>' のように、COM インタフェースの型引数が必要です");
+			return ValueType::Unknown;
+		}
+		const Type type = resolveType(*target);
+		if (type == ValueType::Unknown || (type.kind == ValueType::ComInterface && !type.isNullable)) return type;
+		report(ErrorCode::InvalidComOperand, target->position, name + " の型引数には、'?' の付かない COM インタフェースの型が必要です。" + quoted(type) + " は指定できません");
+		return ValueType::Unknown;
+	}
+
+	/// <summary>COM の組み込み操作に渡す、COM インタフェースの値を調べる。</summary>
+	/// <param name="value">値の式。</param>
+	/// <param name="name">メッセージに書く、操作の名前。</param>
+	/// <param name="expected">値の型。どの COM インタフェースでもよい場合は None、誤りのため分からない場合は Unknown。</param>
+	void checkComValue(Node& value, const std::string& name, Type expected)
+	{
+		const Type type = checkValue(value, expected);
+		if (type == ValueType::Unknown) return;
+		checkReceiver(value, Receiver::Use);
+		if (type.kind != ValueType::ComInterface) {
+			report(ErrorCode::InvalidComOperand, value.position, name + " に渡せるのは、COM インタフェースの値だけです。" + quoted(type) + " は渡せません");
+		} else if (type.isNullable) {
+			report(ErrorCode::InvalidComOperand, value.position, name + " に渡す値は、null のことがあります。変数で受け取り、'is not null' で確認してから渡してください");
+		} else if (expected != ValueType::None && !canConvert(type, expected)) {
+			report(ErrorCode::InvalidComOperand, value.position, name + " の型引数 " + quoted(expected) + " と、値の型 " + quoted(type) + " が異なります");
+		}
+	}
+
+	/// <summary>com.query の出力先が、書き込める handle の変数のアドレスであることを調べる。</summary>
+	void checkQueryOutput(Node& output)
+	{
+		const Type type = checkValue(output, ValueType::Handle);
+		output.convertedType = ValueType::Handle;
+		if (type == ValueType::Unknown) return;
+		const Node& address = withoutParentheses(output);
+		const Node* const variable = address.kind == NodeKind::AddressOf ? address.declaration : nullptr;
+		if (variable && variable->kind == NodeKind::Variable && variable->type == ValueType::Handle && !variable->isConst) return;
+		report(ErrorCode::InvalidComQueryOutput, output.position, "'com.query' の出力先には、addressof(変数名) の形で、const ではない handle の変数のアドレスを指定します");
 	}
 
 	/// <summary>関数ではないものを呼び出していることを報告する。</summary>

@@ -24,8 +24,10 @@ struct ExternalType {
 	std::string name;
 	/// <summary>所有者を表す箇所または継承元に使われていて、クラスまたはインタフェースでなければならないかどうか。</summary>
 	bool isOwner = false;
-	/// <summary>配列の要素の型かどうか。</summary>
+	/// <summary>「$」の付かない、配列の要素の型かどうか。</summary>
 	bool isElement = false;
+	/// <summary>「$」の付いた、配列の要素の型かどうか。</summary>
+	bool isOwnedElement = false;
 };
 
 /// <summary>参照する DLL 1 つの宣言。</summary>

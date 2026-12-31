@@ -97,9 +97,14 @@ bool isInterface(const yca::INode& node)
 	return node.getKind() == yca::NodeKind::Interface || node.getKind() == yca::NodeKind::ReferenceInterface;
 }
 
+bool isComInterface(const yca::INode& node)
+{
+	return node.getKind() == yca::NodeKind::ComInterface || node.getKind() == yca::NodeKind::ReferenceComInterface;
+}
+
 bool isObject(yca::ValueType type)
 {
-	return isClassOrInterface(type) || type == yca::ValueType::Array;
+	return isClassOrInterface(type) || type == yca::ValueType::Array || type == yca::ValueType::ComInterface;
 }
 
 bool isClassOrInterface(yca::ValueType type)
@@ -204,6 +209,7 @@ std::string_view primitiveTypeName(yca::ValueType type)
 	case ValueType::Enum:
 	case ValueType::Class:
 	case ValueType::Interface:
+	case ValueType::ComInterface:
 	case ValueType::Array:
 	case ValueType::VariablePointer:
 	case ValueType::FunctionPointer:
@@ -212,6 +218,20 @@ std::string_view primitiveTypeName(yca::ValueType type)
 		break;
 	}
 	throw FatalError(ExitCode::InternalError, "内部エラーが発生しました（名前を記録できない型です）");
+}
+
+std::string iidOf(const yca::INode& declaration)
+{
+	// 解析で、小文字の 8-4-4-4-12 桁の表記になっている
+	std::string digits(detailOf(declaration));
+	std::erase(digits, '-');
+	const auto valueOf = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+	std::string result;
+	// 先頭の 3 項目は、リトルエンディアンの整数
+	for (const size_t index : { 3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15 }) {
+		result += static_cast<char>(valueOf(digits.at(index * 2)) << 4 | valueOf(digits.at(index * 2 + 1)));
+	}
+	return result;
 }
 
 Program::Program(std::vector<const yca::INode*> sources, const std::vector<const yca::INode*>& references, const yca::INode& builtin)
@@ -259,6 +279,11 @@ Program::Program(std::vector<const yca::INode*> sources, const std::vector<const
 				typeOwners_.emplace(&child, TypeOwner{ {}, package });
 				usesExceptions_ = true;
 				addInterface(child);
+				break;
+			case yca::NodeKind::ComInterface:
+				typeOwners_.emplace(&child, TypeOwner{ {}, package });
+				usesExceptions_ = true;
+				addComInterface(child);
 				break;
 			default:
 				break;
@@ -365,6 +390,12 @@ std::optional<Dispatch> Program::dispatchOf(const yca::INode& member) const
 	throw FatalError(ExitCode::InternalError, "内部エラーが発生しました（実装したインタフェースが見つかりません）");
 }
 
+std::optional<uint32_t> Program::comSlotOf(const yca::INode& member) const
+{
+	if (!isComInterface(*memberOwners_.at(&member))) return std::nullopt;
+	return tableIndexes_.at(&member);
+}
+
 std::vector<InheritedImplementation> Program::inheritedImplementationsOf(const yca::INode& declaration) const
 {
 	std::vector<InheritedImplementation> result;
@@ -458,6 +489,17 @@ void Program::addInterface(const yca::INode& declaration)
 			tableIndexes_.emplace(&member, index);
 			index += isPropertyTurn ? 2 : 1;
 		}
+	}
+}
+
+void Program::addComInterface(const yca::INode& declaration)
+{
+	// 先頭の 3 つは、IUnknown のメソッド
+	constexpr uint32_t unknownMethodCount = 3;
+	for (uint32_t i = 1; i < declaration.getChildCount(); ++i) {
+		const yca::INode& member = *declaration.getChild(i);
+		memberOwners_.emplace(&member, &declaration);
+		tableIndexes_.emplace(&member, unknownMethodCount + i - 1);
 	}
 }
 
@@ -567,6 +609,7 @@ void Program::addReferencedTypes(const yca::INode& reference)
 			if (definition.getKind() == yca::NodeKind::ReferenceFunction) continue;
 			typeOwners_.emplace(&definition, TypeOwner{ textOf(reference), textOf(package) });
 			if (isInterface(definition)) addInterface(definition);
+			if (isComInterface(definition)) addComInterface(definition);
 			if (isClass(definition)) addMembers(definition);
 		}
 	}

@@ -27,7 +27,10 @@ bool isClass(const yca::INode& node);
 /// <summary>インタフェースの宣言かどうかを返す。</summary>
 bool isInterface(const yca::INode& node);
 
-/// <summary>オブジェクトを指す型（クラスまたはインタフェース）かどうかを返す。</summary>
+/// <summary>COM インタフェースの宣言かどうかを返す。通常のインタフェースの場合は false。</summary>
+bool isComInterface(const yca::INode& node);
+
+/// <summary>オブジェクトを指す型（クラス・インタフェース・配列・COM インタフェース）かどうかを返す。</summary>
 bool isObject(yca::ValueType type);
 
 /// <summary>クラスまたはインタフェースの型かどうかを返す。</summary>
@@ -64,6 +67,10 @@ bool isVisibleOutside(yca::Access access);
 
 /// <summary>プリミティブ型の、エイリアスではない名前を返す。それ以外の型の場合は FatalError を投げる。</summary>
 std::string_view primitiveTypeName(yca::ValueType type);
+
+/// <summary>COM インタフェースの IID を、Windows の GUID と同じ配置の 16 バイトで返す。</summary>
+/// <param name="declaration">COM インタフェースの宣言。</param>
+std::string iidOf(const yca::INode& declaration);
 
 /// <summary>Windows の構造化例外処理で、関数ごとの処理を選ぶ関数の名前。kernel32.dll にある。</summary>
 constexpr const char* exceptionHandlerName = "__C_specific_handler";
@@ -171,6 +178,10 @@ public:
 	/// <param name="member">クラスまたはインタフェースの、メソッドまたはプロパティ。</param>
 	std::optional<Dispatch> dispatchOf(const yca::INode& member) const;
 
+	/// <summary>COM メソッドの、vtable の中での番号を返す。COM メソッドではない場合は空。</summary>
+	/// <param name="member">クラスまたはインタフェースの、メソッドまたはプロパティ。</param>
+	std::optional<uint32_t> comSlotOf(const yca::INode& member) const;
+
 	/// <summary>クラスのメンバーが、インタフェースを実装したものかどうかを返す。</summary>
 	bool isImplementation(const yca::INode& member) const
 	{
@@ -268,6 +279,9 @@ private:
 	/// <summary>インタフェース 1 つのメンバーの、表の中での番号を決める。</summary>
 	void addInterface(const yca::INode& declaration);
 
+	/// <summary>COM インタフェース 1 つのメソッドの、vtable の中での番号を決める。</summary>
+	void addComInterface(const yca::INode& declaration);
+
 	/// <summary>クラス 1 つのメンバーを、名前から探せるようにする。</summary>
 	void addMembers(const yca::INode& declaration);
 
@@ -283,7 +297,7 @@ private:
 	std::unordered_map<const yca::INode*, TypeOwner> typeOwners_;
 	std::unordered_map<const yca::INode*, const yca::INode*> memberOwners_;
 	std::unordered_map<const yca::INode*, std::unordered_map<std::string_view, const yca::INode*>> members_; // クラスとインタフェースの、名前の付いたメンバー
-	std::unordered_map<const yca::INode*, uint32_t> tableIndexes_; // インタフェースのメンバーの、表の中での番号
+	std::unordered_map<const yca::INode*, uint32_t> tableIndexes_; // インタフェースのメンバーの、表の中での番号。COM メソッドの場合は、vtable の中での番号
 	std::unordered_set<const yca::INode*> implementations_; // インタフェースを実装した、クラスのメンバー
 	std::map<std::string, ImportedNames> imports_;
 	const yca::INode* entrypoint_ = nullptr;

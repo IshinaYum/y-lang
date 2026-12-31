@@ -21,6 +21,8 @@ struct Node final : INode {
 	SourcePosition position;
 	/// <summary>名前または演算子の位置。Block の場合は、閉じかっこの位置。</summary>
 	SourcePosition namePosition;
+	/// <summary>追加の文字列の位置。COM インタフェースの IID だけに使う。</summary>
+	SourcePosition detailPosition;
 	/// <summary>公開するトークンの一覧での、名前の番号。名前が無い場合は UINT32_MAX。</summary>
 	uint32_t nameToken = UINT32_MAX;
 	/// <summary>名前・演算子・リテラルなど。意味は NodeKind を参照。</summary>

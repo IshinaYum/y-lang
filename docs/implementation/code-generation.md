@@ -124,6 +124,7 @@ LLVM の `shl`・`lshr`・`ashr` は、シフト量がビット数以上の場�
 | 構造体 | 値を置いた領域へのポインタ | 引数と戻り値は C の規則に合わせる。[struct-enum.md](struct-enum.md) の「6」参照 |
 | クラス | `ptr` | オブジェクトの先頭を指す。[class.md](class.md) の「3」参照 |
 | 配列 | `ptr` | オブジェクトの先頭を指す。[array.md](array.md) の「3」参照 |
+| COM インタフェース | `ptr` | COM インタフェースポインタそのもの。[com.md](com.md) の「3」参照 |
 | `null` | `ptr` の 0 | [null.md](null.md) の「3」参照 |
 | `addressof` の結果 | `i64` | `handle` と同じ |
 
@@ -185,6 +186,7 @@ LLVM の `shl`・`lshr`・`ashr` は、シフト量がビット数以上の場�
 | `memcpy`・`memmove`・`memset` | 構造体の複製と 0 埋めで、LLVM が呼び出す処理 |
 | `$yc.allocate`・`$yc.free` | オブジェクトのメモリの確保と解放。クラスか配列を使う場合だけ作る |
 | `$yc.destroy` | 所有しているオブジェクトの破棄。クラスか配列を使う場合だけ作る |
+| `$yc.releaseCom` | 所有している COM 参照の解放。`Release` を呼び出す。[com.md](com.md) の「3.3」参照 |
 | `$yc.newArray`・`$yc.array$$type` など | 配列の生成と、配列の型の情報（[array.md](array.md) の「3.2」参照）。配列を使う場合だけ作る |
 | `$yc.throw`・`$yc.terminate` など | 例外の送出、捕捉と、異常終了（[exception.md](exception.md) の「13.1」参照）。必要な場合だけ作る |
 

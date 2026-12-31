@@ -176,6 +176,7 @@ enum class ValueType : uint32_t {
 	Class = 24, // クラス。値はオブジェクトへのポインタ。宣言は INode::getTypeDeclaration
 	Interface = 25, // インタフェース
 	Array = 26, // 配列。値はオブジェクトへのポインタ。INode::getTypeDeclaration は、要素の型を子ノードに持つ Type
+	ComInterface = 27, // COM インタフェース。値は COM インタフェースポインタ。宣言は INode::getTypeDeclaration
 };
 
 /// <summary>
@@ -260,6 +261,9 @@ enum class NodeKind : uint32_t {
 	Try = 73, // [Block, Catch..., Finally?]。値を返す場合は、最初の Block の値が Try の値
 	Catch = 74, // 変数名 [型?, Block]。変数を省略した場合は、名前が空で、型は nullptr。getType は捕捉する型。「$」付きの場合は NodeFlagOwner
 	Finally = 75, // [Block]
+	ComInterface = 76, // COM インタフェース名 [nullptr, InterfaceMethod...]。detail は、小文字にした IID（8-4-4-4-12 桁）。メソッドは vtable のスロット 3 から順に並ぶ
+	ReferenceComInterface = 77, // COM インタフェース名 [nullptr, ReferenceMethod...]。detail は ComInterface と同じ
+	ComOperation = 78, // COM の組み込み操作の名前（adopt・borrow・pointer・iid・addRef・query） [型引数?, 引数...]
 };
 
 /// <summary>アクセス修飾子。Publicted 以降は、クラスのメンバーだけに使う。</summary>
@@ -348,7 +352,7 @@ public:
 	virtual Location getEndLocation() const noexcept = 0;
 
 	/// <summary>
-	/// 型が Struct・Enum・Class・Interface の場合に、その宣言（Struct・ReferenceStruct・Enum・ReferenceEnum・Class・ReferenceClass・Interface・ReferenceInterface）を返す。
+	/// 型が Struct・Enum・Class・Interface の場合に、その宣言（Struct・ReferenceStruct・Enum・ReferenceEnum・Class・ReferenceClass・Interface・ReferenceInterface）を返す。ComInterface の場合は、ComInterface または ReferenceComInterface を返す。
 	/// Array の場合は、配列の型を書いた Type を返す。同じ型でも、書いた場所によって違うノードになるので、ポインタで比べてはならない。それ以外は nullptr。
 	/// </summary>
 	virtual const INode* getTypeDeclaration() const noexcept = 0;

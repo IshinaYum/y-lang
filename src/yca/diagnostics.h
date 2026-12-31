@@ -162,7 +162,14 @@ enum class ErrorCode : uint32_t {
 	InvalidNullableType = 0x0003006d,
 	PossiblyNull = 0x0003006e,
 	NullTestOfNonNullable = 0x0003006f,
-	// 0x00030070 〜 0x00030077 は、COM 連携（com.md）に割り振り済み
+	InvalidComIid = 0x00030070,
+	DuplicateComIid = 0x00030071,
+	InvalidComInheritance = 0x00030072,
+	InvalidComMember = 0x00030073,
+	InvalidComMethodType = 0x00030074,
+	InvalidComOperand = 0x00030075,
+	InvalidComQueryOutput = 0x00030076,
+	AdoptWithoutOwner = 0x00030077,
 	RethrowOutsideCatch = 0x00030078,
 	NotException = 0x00030079,
 	UnreachableCatch = 0x0003007a,
@@ -171,6 +178,7 @@ enum class ErrorCode : uint32_t {
 	CatchWithoutExit = 0x0003007d,
 	TryWithoutValue = 0x0003007e,
 	ReadonlyInitializationInTry = 0x0003007f,
+	ComInterfaceElement = 0x00030080,
 
 	IfTypeConverted = 0x00040001,
 };

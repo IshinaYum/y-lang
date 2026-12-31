@@ -16,6 +16,7 @@ constexpr std::string_view magic = "YLANGMD1";
 // 例外処理に対応したコンパイラが作ったことを表す。例外が伝わったときに所有者を破棄しない、前の DLL と区別するため、宣言の内容によらずに同じ値にする
 constexpr uint16_t majorVersion = 6;
 constexpr uint16_t minorVersion = 0;
+constexpr uint16_t comMinorVersion = 1; // COM インタフェースのレコードがある場合
 constexpr size_t headerSize = 24;
 
 constexpr uint16_t packageKind = 1;
@@ -25,6 +26,7 @@ constexpr uint16_t enumKind = 4;
 constexpr uint16_t externalTypeKind = 5;
 constexpr uint16_t classKind = 6;
 constexpr uint16_t interfaceKind = 7;
+constexpr uint16_t comInterfaceKind = 8;
 
 // 引数のレコードの isConst
 constexpr uint8_t constParameter = 1;
@@ -60,6 +62,8 @@ struct Package {
 	Declarations classes;
 	/// <summary>インタフェース。</summary>
 	Declarations interfaces;
+	/// <summary>COM インタフェース。</summary>
+	Declarations comInterfaces;
 	/// <summary>関数。</summary>
 	Declarations functions;
 };
@@ -256,6 +260,17 @@ public:
 		return payload + methods;
 	}
 
+	/// <summary>COM インタフェースのレコードの payload を作る。</summary>
+	/// <param name="packageIndex">所属パッケージのレコード番号。</param>
+	/// <param name="declaration">ComInterface のノード。</param>
+	std::string comInterfaceRecord(uint32_t packageIndex, const yca::INode& declaration)
+	{
+		std::string payload = begin(packageIndex, declaration);
+		payload += iidOf(declaration);
+		append(payload, declaration.getChildCount() - 1);
+		for (uint32_t i = 1; i < declaration.getChildCount(); ++i) appendMethod(payload, *declaration.getChild(i));
+		return payload;
+	}
 
 	/// <summary>ここまでに使われた、別の DLL の型を返す。</summary>
 	const ExternalTypes& externalTypes() const
@@ -386,6 +401,9 @@ std::map<std::string_view, Package> collectPackages(const std::vector<const yca:
 			case yca::NodeKind::Interface:
 				package->interfaces.emplace(textOf(child), &child);
 				break;
+			case yca::NodeKind::ComInterface:
+				package->comInterfaces.emplace(textOf(child), &child);
+				break;
 			case yca::NodeKind::Function:
 				package->functions.emplace(textOf(child), &child);
 				break;
@@ -412,6 +430,7 @@ std::string createMetadata(const Program& program)
 	std::string structureRecords;
 	std::string enumerationRecords;
 	std::string interfaceRecords;
+	std::string comInterfaceRecords;
 	std::string classRecords;
 	std::string functionRecords;
 	PayloadWriter writer(program);
@@ -423,6 +442,7 @@ std::string createMetadata(const Program& program)
 		for (const auto& [structureName, structure] : package.structures) add(structureRecords, structKind, writer.structure(packageIndex, *structure));
 		for (const auto& [enumerationName, enumeration] : package.enumerations) add(enumerationRecords, enumKind, writer.enumeration(packageIndex, *enumeration));
 		for (const auto& [interfaceName, declaration] : package.interfaces) add(interfaceRecords, interfaceKind, writer.interfaceRecord(packageIndex, *declaration));
+		for (const auto& [interfaceName, declaration] : package.comInterfaces) add(comInterfaceRecords, comInterfaceKind, writer.comInterfaceRecord(packageIndex, *declaration));
 		for (const auto& [className, declaration] : package.classes) add(classRecords, classKind, writer.classRecord(packageIndex, *declaration));
 		for (const auto& [functionName, function] : package.functions) add(functionRecords, functionKind, writer.function(packageIndex, *function));
 		++packageIndex;
@@ -436,10 +456,11 @@ std::string createMetadata(const Program& program)
 		add(externalRecords, externalTypeKind, payload);
 	}
 
-	const std::string records = packageRecords + externalRecords + structureRecords + enumerationRecords + interfaceRecords + classRecords + functionRecords;
+	const std::string records = packageRecords + externalRecords + structureRecords + enumerationRecords + interfaceRecords + comInterfaceRecords + classRecords + functionRecords;
 	std::string result(magic);
 	append(result, majorVersion);
-	append(result, minorVersion);
+	// 追加した種類のレコードが無い場合は、以前のコンパイラでも読める
+	append(result, comInterfaceRecords.empty() ? minorVersion : comMinorVersion);
 	append(result, checkedLength(headerSize + records.size()));
 	append(result, recordCount);
 	append(result, uint32_t{ 0 }); // reserved

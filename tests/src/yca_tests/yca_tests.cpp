@@ -215,6 +215,13 @@ std::string interfaceRecord(uint32_t package, uint8_t visibility, std::string_vi
 	return metadataRecord(7, payload + propertyItems(properties) + methodItems(methods));
 }
 
+/// <summary>COM インタフェースのレコードを作る。</summary>
+/// <param name="iid">Windows の GUID の配置の 16 バイト。</param>
+std::string comInterfaceRecord(uint32_t package, uint8_t visibility, std::string_view name, std::string_view iid, const std::vector<MethodItem>& methods)
+{
+	return metadataRecord(8, little(package) + metadataText(name) + little(visibility) + std::string(iid) + methodItems(methods));
+}
+
 /// <summary>レコードにヘッダーを付けて、メタデータを作る。</summary>
 std::string metadataOf(const std::vector<std::string>& records, uint16_t majorVersion = 6, uint16_t minorVersion = 0)
 {
@@ -3810,6 +3817,167 @@ private:
 		std::string codes(known);
 		if (!codes.empty() && !expected.empty()) codes += ' ';
 		assertCodes(codes + std::string(expected), prelude + std::string(before) + std::string(body) + "\n}");
+	}
+};
+
+/// <summary>COM インタフェースのテスト。</summary>
+TEST_CLASS(ComTests)
+{
+public:
+	/// <summary>宣言の構文。com と iid は、宣言の中だけでキーワードになる。</summary>
+	TEST_METHOD(Syntax)
+	{
+		const auto check = [](std::string_view expected, std::string_view declaration) {
+			assertCodes(expected, "package p;\n" + std::string(declaration) + "\npublic func after(): int32 { 0 }");
+		};
+		const std::string head = "public com interface I iid \"12345678-1234-1234-1234-123456789abc\" {\n";
+		check("", head + "}");
+		check("", head + "public method f(); internal method g(a: int8, b: const handle): double; }");
+		check("2000c@2", "com interface I iid \"12345678-1234-1234-1234-123456789abc\" { }");
+		check("20001@2", "public com interface I { }");
+		check("20001@2", "public com interface I iid { }");
+		check("20001@2 20001@2", "public com interface I iid \"12345678-1234-1234-1234-123456789abc\" public method f(); }");
+		// 継承元は、報告して読み飛ばす
+		check("30072@2", "public com interface I: J iid \"12345678-1234-1234-1234-123456789abc\" { }");
+		check("30072@2", "public com interface I iid \"12345678-1234-1234-1234-123456789abc\": J, K { }");
+		// 宣言できないメンバー。後ろのメンバーの解析を続ける
+		check("30073@3 30073@4 30073@5 30073@6", head + "public prop a: int32;\npublic static method s();\npublic func h();\npublic method $m(): int32;\npublic method ok(a: bool);\n}");
+		check("20002@3", head + "public method f() { }\n}");
+		// ほかの宣言の閉じかっこが無い場合も、宣言の始まりとして扱う
+		check("20001@2", "public class A {\npublic com interface I iid \"12345678-1234-1234-1234-123456789abc\" { }");
+		// 名前としても使える
+		check("", "public struct com { iid: int32; } public class adopt { public prop com: int32 = 0; } public func f(com: int32, iid: int32): bool { const interface1 = com + iid; com < iid }");
+	}
+
+	/// <summary>宣言の検査。</summary>
+	TEST_METHOD(Declarations)
+	{
+		const auto withIid = [](std::string_view iid) { return "package p;\npublic com interface I iid\n" + std::string(iid) + " { }"; };
+		assertCodes("", withIid("\"12345678-ABCD-abcd-1234-123456789AbC\""));
+		for (const char* iid : { "\"\"", "\"{12345678-1234-1234-1234-123456789abc}\"", "\"123456781234123412341234567890ab\"", "\"12345678-1234-1234-1234-123456789abg\"",
+			"\"12345678-1234-1234-1234-123456789abcd\"", "\"1234567-81234-1234-1234-123456789abc\"", "\"12345678-1234-1234-1234-123456789abc\"u8" }) {
+			assertCodes("30070@3", withIid(iid));
+		}
+		const std::string iid = " iid \"12345678-1234-1234-1234-12345678900";
+		// 大文字と小文字の違いは、同じ IID とする
+		assertCodes("30071@3", "package p;\ninternal com interface I iid \"abcdef00-1234-1234-1234-123456789abc\" { }\ninternal com interface J iid \"ABCDEF00-1234-1234-1234-123456789ABC\" { }");
+		assertCodes("30005@3", "package p;\npublic com interface I" + iid + "1\" { }\npublic com interface I" + iid + "2\" { }");
+		assertCodes("30073@2 30073@3 30073@4 30073@6", "package p; public com interface I" + iid + "1\" {\npublic method QueryInterface();\npublic method AddRef(): uint32;\npublic method Release();\n"
+			"public method f();\npublic method f(a: int32); }");
+		const std::string types = "package p; public struct Good { a: int8; b: Inner; } public struct Inner { c: handle; d: double; } public struct Derived: Good { e: uint64; }\n"
+			"public struct Bad { a: Good; b: bool; } public struct FromBad: Bad { } public enum E { a } public class C { } public interface N { } internal struct Hidden { a: int8; }\n"
+			"public com interface I" + iid + "1\" {\n";
+		assertCodes("", types + "public method f(a: int8, b: uint64, c: float, d: double, e: handle, f: Good, g: Derived): Derived; internal method g(a: Hidden); }");
+		for (const char* type : { "bool", "char16", "string", "array<int8>", "C", "C?", "N", "I", "E", "Bad", "FromBad" }) {
+			assertCodes("30074@5", types + "public method f(a:\n" + type + "); }");
+			assertCodes("30074@5", types + "public method f():\n" + type + "; }");
+		}
+		assertCodes("3005b@5", types + "public method f(a:\nHidden); }");
+		assertCodes("30073@5 30073@6", types + "public method f(\n$a: handle);\npublic method g($b: int32); }");
+		// COM インタフェースを使えない箇所
+		assertCodes("30072@3 30072@4 30064@5 30054@6 30080@7 30080@8", "package p; public com interface I" + iid + "1\" { public method f(); }\n"
+			"public class Base { }\npublic class A: Base, I { }\npublic interface J: I { }\nimport \"a.dll\" { public func e(i: I); }\npublic struct S { i: I; }\npublic func f(a: array<I>) { }\npublic func g(a: array<$I?>) { }");
+		assertCodes("3005b@3", "package p; internal com interface I" + iid + "1\" { }\npublic func f(\ni: I) { }");
+	}
+
+	/// <summary>組み込み操作の検査。</summary>
+	TEST_METHOD(Operations)
+	{
+		const auto check = [](std::string_view expected, const std::string& body) {
+			assertCodes(expected, "package p; public com interface I iid \"12345678-1234-1234-1234-123456789001\" { public method f(a: int32): int32; internal method h(); }\n"
+				"public com interface J iid \"12345678-1234-1234-1234-123456789002\" { } public class C { } public func $make(): I? { com.adopt<I>(cast<handle>(1)) } public func take($i: I) { }\n"
+				"public func f(i: I, n: I?, c: C, p: handle, $o: I) {\n" + body + "\n}");
+		};
+		check("", "var q: handle = p; const h: int32 = com.query<J>(i, addressof(q)); const $a: J? = com.adopt<J>(q); const b: I? = com.borrow<I>(p); const e: handle = com.pointer(i);"
+			" const g: handle = com.iid<I>(); const $r: I = com.addRef<I>(i); take(com.addRef<I>(o)); if (b is not null) { b.f(1); b.h(); com.pointer(b); }");
+		check("30006@4", "com.iid<Unknown>();");
+		check("30075@4 30075@5 30075@6 30075@7", "com.iid<int32>();\ncom.borrow<C>(p);\ncom.borrow<I?>(p);\ncom.iid();");
+		check("30075@4 30075@5 30075@6 30075@7 30075@8", "com.borrow<I>(1);\ncom.pointer(n);\ncom.pointer(p);\ncom.pointer<I>(i);\nconst $x: J = com.addRef<J>(i);");
+		check("30076@4 30076@5 30076@7", "com.query<J>(i, p);\ncom.query<J>(i, addressof(f));\nconst q: handle = p; var z: int64 = 0i64;\ncom.query<J>(i, addressof(q));");
+		check("30076@4", "var z: int64 = 0i64; com.query<J>(i, addressof(z));");
+		check("30077@4 30077@5 30077@6 3003b@7", "com.adopt<I>(p);\nconst x: I? = com.adopt<I>(p);\nif (com.adopt<I>(p) is null) { }\ncom.addRef<I>(i);");
+		// 所有権
+		check("3003d@4 3003e@5 3003e@6", "const x: I? = make();\nconst $y: I? = com.borrow<I>(p);\ntake(i);");
+		check("3003e@4", "const h = com.$pointer(i);");
+		check("30040@4", "take($o); o.f(1);");
+		// null と変換
+		check("3006e@4", "n.f(1);");
+		check("3000d@4 3000c@5", "take($make());\nconst j: J = i;");
+		check("3005a@4", "i == i;");
+		check("30063@4", "sizeof(I);");
+	}
+
+	/// <summary>com という名前の宣言がある場合に、既存のソースの意味が変わらないこと。</summary>
+	TEST_METHOD(ExistingNames)
+	{
+		assertCodes("", "package p; public class T { public method pointer(n: int32): int32 { n } public prop adopt: int32 = 1; } public func f(com: T, a: int32, b: int32): int32 { if (com.adopt < a) { com.pointer(1) } else 0 }");
+		assertCodes("", "package p; public class com { public func pointer(n: int32): int32 { n } } public func f(): int32 { com.pointer(1) }");
+		const Analysis analysis({ "package p; public func f(): int32 { com.pointer(1) }", "package com; public func pointer(n: int32): int32 { n }" });
+		Assert::AreEqual(std::string(), analysis.errors());
+	}
+
+	/// <summary>ノードとトークン。</summary>
+	TEST_METHOD(Nodes)
+	{
+		const Analysis analysis({ "package p; public com interface I iid \"ABCDEF78-1234-1234-1234-123456789abc\" { public method f(a: int32): handle; } "
+			"public func g(p: handle): handle { const x: I? = com.borrow<I>(p); if (x is null) { return p; } com.pointer(x); x.f(1) }" });
+		Assert::AreEqual(std::string(), analysis.errors());
+		const yca::INode* root = nullptr;
+		assertStatus(yca::Status::Ok, analysis.result().getRoot(0, &root));
+		const yca::INode* const node = root->getChild(1);
+		uint32_t length = 0;
+		const char* const detail = node->getDetail(&length);
+		Assert::AreEqual(std::string("abcdef78-1234-1234-1234-123456789abc"), std::string(detail, length));
+		Assert::IsTrue(node->getKind() == yca::NodeKind::ComInterface && textOf(node) == "I" && !node->getChild(0) && node->getChildCount() == 2);
+		Assert::IsTrue(node->getChild(1)->getKind() == yca::NodeKind::InterfaceMethod && node->getChild(1)->getAccess() == yca::Access::Public);
+		const yca::INode* const body = root->getChild(2)->getChild(2);
+		const yca::INode* const borrow = body->getChild(0)->getChild(1);
+		Assert::IsTrue(borrow->getKind() == yca::NodeKind::ComOperation && textOf(borrow) == "borrow" && borrow->getType() == yca::ValueType::ComInterface
+			&& borrow->getTypeDeclaration() == node && borrow->getChild(0)->getTypeDeclaration() == node && borrow->getChildCount() == 2);
+		const yca::INode* const pointer = body->getChild(2)->getChild(0);
+		Assert::IsTrue(pointer->getKind() == yca::NodeKind::ComOperation && textOf(pointer) == "pointer" && !pointer->getChild(0) && pointer->getChildCount() == 2
+			&& pointer->getType() == yca::ValueType::Handle);
+		const auto kindAt = [&](std::string_view text, size_t occurrence) { return static_cast<uint32_t>(analysis.token(text, occurrence).kind); };
+		for (const size_t i : { 0, 1, 2 }) Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::Keyword), kindAt("com", i));
+		Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::Keyword), kindAt("iid", 0));
+		Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::Interface), kindAt("I", 0));
+		Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::Function), kindAt("borrow", 0));
+		Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::Function), kindAt("pointer", 0));
+	}
+
+	/// <summary>参照する DLL の COM インタフェースと、壊れたメタデータ。</summary>
+	TEST_METHOD(References)
+	{
+		const std::string iid("\x78\x56\x34\x12\x34\x12\x34\x12\x12\x34\x12\x34\x56\x78\x9a\xbc", 16);
+		const auto library = [&](const std::vector<MethodItem>& methods, uint8_t visibility = 1, uint16_t minor = 1) {
+			return metadataOf({ packageRecord("a"), structRecord(0, 1, "S", "", { { "x", "int8" } }), structRecord(0, 1, "Flag", "", { { "x", "bool" } }),
+				comInterfaceRecord(0, visibility, "I", iid, methods), functionRecord(0, 1, "own", {}, "") }, 6, minor);
+		};
+		const std::vector<MethodItem> methods = { { "f", 1, 0, { "int32", "a.S" }, "a.S" }, { "hidden", 3, 0, {}, "" } };
+		Assert::AreEqual(std::string("30009@3 30071@4"), Analysis({ "package p; using a; public func f(i: I): int8 { com.iid<I>(); const s: S = i.f(1, { x = 1i8 }); s.x }\npublic func g(i: I) {\ni.hidden(); }\n"
+			"public com interface Same iid \"12345678-1234-3412-1234-56789abc0000\" { } public com interface Other iid \"12345678-1234-1234-1234-123456789abc\" { }" }, {}, { library(methods) }).codes());
+
+		const yca::Options options;
+		yca::IAnalyzer* created = nullptr;
+		assertStatus(yca::Status::Ok, ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
+		const std::unique_ptr<yca::IAnalyzer, Releaser> analyzer(created);
+		const auto check = [&](yca::Status expected, const std::string& metadata) { assertStatus(expected, addReference(*analyzer, "a.dll", metadata)); };
+		check(yca::Status::Ok, library(methods));
+		check(yca::Status::Ok, library(methods, 3));
+		check(yca::Status::InvalidMetadata, library(methods, 1, 0)); // 以前のバージョンには無い種類
+		check(yca::Status::InvalidMetadata, library(methods, 2));
+		check(yca::Status::InvalidMetadata, library({ methods[0], methods[0] }));
+		for (const MethodItem& method : std::vector<MethodItem>{ { "Release", 1, 0, {}, "" }, { "f", 4, 0, {}, "" }, { "f", 1, 1, {}, "" }, { "f", 1, 0, { "bool" }, "" }, { "f", 1, 0, {}, "string16" },
+			{ "f", 1, 0, { "a.Flag" }, "" }, { "f", 1, 0, { "a.I" }, "" }, { "f", 1, 0, { "$a.I" }, "" }, { "f", 1, 0, {}, "$a.I" } }) {
+			check(yca::Status::InvalidMetadata, library({ method }));
+		}
+		// 途中で終わっているもの
+		check(yca::Status::InvalidMetadata, metadataOf({ packageRecord("a"), metadataRecord(8, little(uint32_t{ 0 }) + metadataText("I") + little(uint8_t{ 1 }) + iid.substr(1)) }, 6, 1));
+		// 配列の要素
+		const auto withFunction = [&](const std::string& type) { return metadataOf({ packageRecord("a"), comInterfaceRecord(0, 1, "I", iid, {}), functionRecord(0, 1, "f", { type }, "") }, 6, 1); };
+		check(yca::Status::Ok, withFunction("a.I?"));
+		check(yca::Status::InvalidMetadata, withFunction("array<$a.I>"));
+		check(yca::Status::InvalidMetadata, withFunction("array<a.I>"));
 	}
 };
 

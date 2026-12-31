@@ -140,12 +140,13 @@ std::string describe(const std::string& metadata, int majorVersion = 6)
 	Reader reader(metadata);
 	Assert::IsTrue(reader.bytes(8) == "YLANGMD1");
 	Assert::AreEqual(majorVersion, static_cast<int>(reader.integer<uint16_t>()));
-	Assert::AreEqual(0, static_cast<int>(reader.integer<uint16_t>()));
+	const int minorVersion = reader.integer<uint16_t>();
 	Assert::AreEqual(metadata.size(), static_cast<size_t>(reader.integer<uint32_t>()));
 	const uint32_t recordCount = reader.integer<uint32_t>();
 	Assert::AreEqual(0u, reader.integer<uint32_t>());
 
 	std::string result;
+	bool hasComInterface = false;
 	for (uint32_t i = 0; i < recordCount; ++i) {
 		const uint16_t kind = reader.integer<uint16_t>();
 		Assert::AreEqual(0, static_cast<int>(reader.integer<uint16_t>()));
@@ -206,6 +207,17 @@ std::string describe(const std::string& metadata, int majorVersion = 6)
 			for (uint32_t j = 0; j < baseCount; ++j) result += (j == 0 ? ":" : ",") + payload.text();
 			result += "\n" + describeProperties(payload);
 			result += describeMethods(payload);
+		} else if (kind == 8) {
+			hasComInterface = true;
+			result += "com " + std::to_string(payload.integer<uint32_t>());
+			const std::string name = payload.text();
+			result += " " + std::to_string(payload.integer<uint8_t>()) + " " + name + " ";
+			for (const char c : payload.bytes(16)) {
+				constexpr const char* digits = "0123456789abcdef";
+				result += digits[static_cast<uint8_t>(c) >> 4];
+				result += digits[c & 0x0F];
+			}
+			result += "\n" + describeMethods(payload);
 		} else {
 			Assert::AreEqual(2, static_cast<int>(kind));
 			const uint32_t package = payload.integer<uint32_t>();
@@ -216,6 +228,7 @@ std::string describe(const std::string& metadata, int majorVersion = 6)
 		Assert::IsTrue(payload.atEnd(), L"レコードに余分なデータがある");
 	}
 	Assert::IsTrue(reader.atEnd(), L"末尾に余分なデータがある");
+	Assert::AreEqual(hasComInterface ? 1 : 0, minorVersion);
 	return result;
 }
 
@@ -357,6 +370,27 @@ public:
 		directory.write(L"d.y", "package d; using p; public class E: Sub { public prop w: int8 = 1i8; }");
 		compile(L"--target=dll -r a.dll d.y", directory);
 		Assert::AreEqual(std::string("package d\nexternal a.dll p Sub\nclass 0 1 E:p.Sub size=64\n  prop w 1 int8 flags=0 set=1 at=56\n  new 1 ()\n"), describe(readMetadata(directory.path() / L"d.dll")));
+	}
+
+	/// <summary>COM インタフェースを記録し、別の DLL から参照できること。</summary>
+	TEST_METHOD(ComInterfaces)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"a.y", "package p;\n"
+			"public struct S { a: int8; }\n"
+			"public com interface J iid \"00112233-4455-6677-8899-AABBCCDDEEFF\" { public method second(s: S, n: const int32): S; internal method first(); }\n"
+			"internal com interface I iid \"00112233-4455-6677-8899-aabbccddeef0\" { }\n"
+			"public class C { public prop $j: J? = null; }\n");
+		compile(L"--target=dll a.y", directory);
+		Assert::AreEqual(std::string("package p\nstruct 0 1 S a:int8\n"
+			"com 0 3 I 33221100554477668899aabbccddeef0\n"
+			"com 0 1 J 33221100554477668899aabbccddeeff\n  method 1 second(s:p.S,n:const int32):p.S\n  method 3 first()\n"
+			"class 0 1 C size=16\n  prop j 1 p.J? flags=1 set=1 at=8\n  new 1 ()\n"), describe(readMetadata(directory.path() / L"a.dll")));
+
+		// 別の DLL の型を使うだけの場合は、以前と同じ形式
+		directory.write(L"b.y", "package b; using p; public func f($j: J, k: J?) { }");
+		compile(L"--target=dll -r a.dll b.y", directory);
+		Assert::AreEqual(std::string("package b\nexternal a.dll p J\n0 1 f($j:p.J,k:p.J?)\n"), describe(readMetadata(directory.path() / L"b.dll")));
 	}
 
 	/// <summary>インタフェースと、その実装、オーバーライドを記録すること。</summary>

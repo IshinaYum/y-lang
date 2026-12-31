@@ -17,7 +17,7 @@ struct Node;
 struct Type {
 	/// <summary>種類。</summary>
 	ValueType kind = ValueType::None;
-	/// <summary>Struct・Enum・Class・Interface の場合は、宣言のノード。Array の場合は、配列の型を書いた Type のノード。それ以外は nullptr。</summary>
+	/// <summary>Struct・Enum・Class・Interface・ComInterface の場合は、宣言のノード。Array の場合は、配列の型を書いた Type のノード。それ以外は nullptr。</summary>
 	const Node* declaration = nullptr;
 	/// <summary>「?」の付いた、null を許す型かどうか。文字列型は null を持てるが、常に false。</summary>
 	bool isNullable = false;
@@ -79,6 +79,13 @@ bool canCast(Type from, Type to);
 /// <summary>両側の型を揃えた型を返す（operators.md の「算術演算子」）。揃えられない場合は空。</summary>
 std::optional<Type> commonType(Type left, Type right);
 
+/// <summary>COM の組み込み操作（com.adopt など）の名前かどうかを返す。</summary>
+/// <param name="name">「com.」より後の名前。</param>
+bool isComOperationName(std::string_view name);
+
+/// <summary>com interface に宣言できない、IUnknown のメソッドの名前かどうかを返す。</summary>
+bool isUnknownMethodName(std::string_view name);
+
 /// <summary>構造体の宣言かどうかを返す。</summary>
 bool isStruct(const Node& declaration);
 
@@ -91,10 +98,17 @@ bool isClass(const Node& declaration);
 /// <summary>インタフェースの宣言かどうかを返す。</summary>
 bool isInterface(const Node& declaration);
 
-/// <summary>クラスまたはインタフェースの型かどうかを返す。</summary>
+/// <summary>COM インタフェースの宣言かどうかを返す。通常のインタフェースの場合は false。</summary>
+bool isComInterface(const Node& declaration);
+
+/// <summary>COM メソッドの引数と戻り値に使える型かどうかを返す（com.md の「2. ABI と呼び出し」）。誤りのために決まらない型は true。</summary>
+/// <remarks>構造体の場合は、すべてのフィールドも調べる。構造体が循環していないこと。</remarks>
+bool isComAbiType(Type type);
+
+/// <summary>クラスまたはインタフェースの型かどうかを返す。COM インタフェースの場合は false。</summary>
 bool isClassOrInterface(Type type);
 
-/// <summary>オブジェクトを指す型（クラス・インタフェース・配列）かどうかを返す。所有権の対象になる。</summary>
+/// <summary>オブジェクトを指す型（クラス・インタフェース・配列・COM インタフェース）かどうかを返す。所有権の対象になる。</summary>
 bool isObject(Type type);
 
 /// <summary>配列の要素の型を書いた、Type のノードを返す。</summary>
@@ -107,7 +121,7 @@ Type withoutArray(Type type);
 /// <summary>別のコンパイル単位から参照できることがある、メンバーのアクセス修飾子かどうかを返す。</summary>
 bool isVisibleOutside(Access access);
 
-/// <summary>構造体・列挙・クラス・インタフェースの宣言が表す型を返す。それ以外の宣言の場合は None。</summary>
+/// <summary>構造体・列挙・クラス・インタフェース・COM インタフェースの宣言が表す型を返す。それ以外の宣言の場合は None。</summary>
 Type declaredType(const Node& declaration);
 
 /// <summary>構造体の継承元の宣言を返す。無い場合は nullptr。</summary>

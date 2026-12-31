@@ -85,6 +85,9 @@ std::string_view kindName(NodeKind kind)
 	case NodeKind::ReferenceProperty: return "ReferenceProperty";
 	case NodeKind::ReferenceConstructor: return "ReferenceConstructor";
 	case NodeKind::ReferenceMethod: return "ReferenceMethod";
+	case NodeKind::ComInterface: return "ComInterface";
+	case NodeKind::ReferenceComInterface: return "ReferenceComInterface";
+	case NodeKind::ComOperation: return "ComOperation";
 	}
 	return "?";
 }

@@ -184,6 +184,7 @@
 0x0003007d | `try` ブロックが値を返すのに、正常に終わる `catch` がある | 意味 | `exception.md` 4.4
 0x0003007e | 値を返さない `try` を式の中に書いている | 意味 | `exception.md` 4.4
 0x0003007f | `try` 文の中で `readonly` のプロパティを初期化している | 意味 | `exception.md` 5.1
+0x00030080 | 配列の要素の型に、`com interface` の型を使っている | 意味 | `com.md` 1
 
 ## 警告
 

@@ -130,6 +130,12 @@ bool isStatementKeyword(const LexToken& token)
 	return isAny(token, { "const", "var", "if", "while", "loop", "for", "break", "continue", "return", "try", "throw" });
 }
 
+/// <summary>文脈によってキーワードになる名前かどうかを返す。</summary>
+bool isContextual(const LexToken& token, std::string_view text)
+{
+	return token.kind == LexKind::Identifier && token.text == text;
+}
+
 /// <summary>構文解析器。</summary>
 class Parser {
 public:
@@ -458,6 +464,7 @@ private:
 	{
 		if (current().is("import")) return parseImport();
 		const LexToken& keyword = isAccessModifier(current()) ? next() : current();
+		if (isComInterfaceAt(isAccessModifier(current()) ? 1 : 0)) return parseComInterface();
 		if (keyword.is("struct")) return parseStruct();
 		if (keyword.is("enum")) return parseEnum();
 		if (keyword.is("class")) return parseClass();
@@ -759,12 +766,79 @@ private:
 		expectSemicolon();
 	}
 
+	/// <summary>指定した数だけ先に、「com interface」があるかどうかを返す。com は、ここだけでキーワードになる。</summary>
+	bool isComInterfaceAt(size_t count) const
+	{
+		return isContextual(ahead(count), "com") && ahead(count + 1).is("interface");
+	}
+
+	/// <summary>COM インタフェースの宣言を読む。</summary>
+	Node* parseComInterface()
+	{
+		const SourcePosition begin = current().begin;
+		const Access access = parseAccess("COM インタフェース");
+		classify(take(), TokenKind::Keyword, TokenModifierNone);
+		expect("interface");
+		const LexToken& name = parseDeclaredName(TokenKind::Interface);
+		Node* const node = setName(ast_.create(NodeKind::ComInterface, begin, name.text, { nullptr }), name);
+		node->access = access;
+		rejectComBase();
+		if (!isContextual(current(), "iid")) fail(ErrorCode::MissingToken, previousEnd(), "'iid' がありません");
+		classify(take(), TokenKind::Keyword, TokenModifierNone);
+		if (current().kind != LexKind::String) {
+			fail(ErrorCode::MissingToken, previousEnd(), "IID を表す文字列リテラルがありません");
+		}
+		// 接尾辞は IID の表記に含められないので、表記の誤りとして報告されるようにする
+		const Node* const iid = parseString();
+		node->detail = iid->text + iid->detail;
+		node->detailPosition = iid->position;
+		rejectComBase();
+		parseObjectMembers(*node, [&] { return parseComMethod(); });
+		return node;
+	}
+
+	/// <summary>COM インタフェースに継承元を書いている場合に、報告して読み飛ばす。</summary>
+	void rejectComBase()
+	{
+		if (!current().is(":")) return;
+		report(ErrorCode::InvalidComInheritance, current().begin, "com interface に継承元は指定できません。継承元のメソッドも、vtable の順に宣言してください");
+		parseBaseList();
+	}
+
+	/// <summary>COM インタフェースのメソッドを 1 つ読む。</summary>
+	Node* parseComMethod()
+	{
+		const SourcePosition begin = current().begin;
+		const Access access = parseAccess("COM メソッド");
+		if (isMemberModifier(current()) || isAny(current(), { "prop", "func" })) {
+			report(ErrorCode::InvalidComMember, current().begin, "com interface に宣言できるのは method だけです。'" + std::string(current().text) + "' は使えません");
+			while (isMemberModifier(current())) take();
+			if (!current().is("method")) {
+				take();
+				throw SyntaxError{};
+			}
+		}
+		if (!accept("method")) failUnexpected();
+		if (current().is("$")) {
+			report(ErrorCode::InvalidComMember, current().begin, "COM メソッドの名前に '$' は付けられません");
+			take();
+		}
+		const LexToken& name = parseDeclaredName(TokenKind::Method);
+		Node* const node = setName(ast_.create(NodeKind::InterfaceMethod, begin, name.text), name);
+		node->access = access;
+		node->children = { parseParameterList(false), nullptr };
+		if (accept(":")) node->children[1] = parseType();
+		if (current().is("{")) failUnexpected();
+		expectSemicolon();
+		return node;
+	}
+
 	/// <summary>クラスのメンバーではなく、ファイルの直下に書く宣言が続いているかどうかを返す。</summary>
 	bool isNextDeclaration() const
 	{
 		size_t modifiers = 0;
 		while (isAccessModifier(ahead(modifiers)) || isMemberModifier(ahead(modifiers))) ++modifiers;
-		return isAny(ahead(modifiers), { "class", "struct", "interface", "enum", "import", "package", "using" });
+		return isAny(ahead(modifiers), { "class", "struct", "interface", "enum", "import", "package", "using" }) || isComInterfaceAt(modifiers);
 	}
 
 	/// <summary>誤りのあったクラスのメンバーを、次のメンバーの始まりまで読み飛ばす。</summary>
@@ -1453,6 +1527,7 @@ private:
 		const LexToken& token = current();
 		switch (token.kind) {
 		case LexKind::Identifier:
+			if (isComOperation()) return parseComOperation();
 			take();
 			return setName(ast_.create(NodeKind::Name, token.begin, token.text), token);
 		case LexKind::Integer:
@@ -1480,6 +1555,42 @@ private:
 			break;
 		}
 		failMissingExpression();
+	}
+
+	/// <summary>「com.操作名&lt;型&gt;(」の形の、COM の組み込み操作が続いているかどうかを返す。</summary>
+	/// <remarks>この形は、比較が連なる式としては型が合わないので、com という名前の変数などがあっても、意味は変わらない。</remarks>
+	bool isComOperation() const
+	{
+		if (!isContextual(current(), "com") || !next().is(".") || ahead(2).kind != LexKind::Identifier || !isComOperationName(ahead(2).text) || !ahead(3).is("<")) return false;
+		int depth = 1;
+		for (size_t i = 4;; ++i) {
+			const LexToken& token = ahead(i);
+			if (token.is("<")) {
+				++depth;
+			} else if (token.is(">") || token.is(">>")) {
+				depth -= token.is(">") ? 1 : 2;
+				if (depth <= 0) return depth == 0 && ahead(i + 1).is("(");
+			} else if (token.kind != LexKind::Identifier && token.kind != LexKind::Keyword && !isAny(token, { ".", "?", "$", "[", "]" })) {
+				return false;
+			}
+		}
+	}
+
+	/// <summary>型引数の付いた COM の組み込み操作を読む。型引数の無いものは、意味解析で呼び出しと区別する。</summary>
+	Node* parseComOperation()
+	{
+		const LexToken& package = take();
+		classify(package, TokenKind::Keyword, TokenModifierNone);
+		expect(".");
+		const LexToken& name = take();
+		classify(name, TokenKind::Function, TokenModifierNone);
+		Node* const node = setName(ast_.create(NodeKind::ComOperation, package.begin, name.text), name);
+		expect("<");
+		node->children.push_back(parseType());
+		expectTypeClose();
+		expect("(");
+		parseArguments(*node);
+		return node;
 	}
 
 	/// <summary>指定した現在のトークンの直後に、空白を挟まずに数値が続くかどうかを返す。</summary>

@@ -36,6 +36,12 @@ constexpr const char* allocateName = "$yc.allocate";
 constexpr const char* freeName = "$yc.free";
 constexpr const char* destroyName = "$yc.destroy";
 constexpr const char* destroyInterfaceName = "$yc.destroyInterface";
+constexpr const char* releaseComName = "$yc.releaseCom"; // COM 参照を解放する
+
+// COM インタフェースの vtable の中での、IUnknown のメソッドの番号
+constexpr uint32_t comQuerySlot = 0;
+constexpr uint32_t comAddRefSlot = 1;
+constexpr uint32_t comReleaseSlot = 2;
 constexpr const char* newArrayName = "$yc.newArray";
 constexpr const char* arrayTypeName = "$yc.array$$type";
 constexpr const char* objectArrayTypeName = "$yc.array.object$$type";
@@ -170,6 +176,9 @@ bool givesOwnership(const INode& node)
 		case NodeKind::New:
 		case NodeKind::ArrayLiteral:
 			return true;
+		case NodeKind::ComOperation:
+			if (textOf(current) == "adopt" || textOf(current) == "addRef") return true;
+			break;
 		case NodeKind::Block:
 			if (current.getChildCount() != 0) stack.push_back(current.getChild(current.getChildCount() - 1));
 			break;
@@ -197,6 +206,8 @@ struct Signature {
 	std::vector<const INode*> parameters;
 	/// <summary>戻り値の型を表すノード。値を返さない場合は nullptr。</summary>
 	const INode* result = nullptr;
+	/// <summary>COM メソッドかどうか。構造体の戻り値を、サイズに関係なく、呼び出し側が用意した領域に書き込む。</summary>
+	bool isCom = false;
 };
 
 /// <summary>関数を表す宣言の、引数と戻り値を返す。</summary>
@@ -331,6 +342,7 @@ public:
 		case ValueType::Struct: // 値を置いた領域へのポインタ
 		case ValueType::Class: // オブジェクトへのポインタ
 		case ValueType::Interface:
+		case ValueType::ComInterface: // COM インタフェースポインタ
 		case ValueType::Array:
 			return llvm::PointerType::getUnqual(context());
 		case ValueType::None:
@@ -361,7 +373,8 @@ public:
 	/// <summary>関数の戻り値を、呼び出し側が用意した領域に書き込むかどうかを返す。</summary>
 	bool returnsIndirectly(const Signature& signature) const
 	{
-		return signature.result && !abiTypeOf(*signature.result);
+		if (!signature.result) return false;
+		return signature.isCom ? signature.result->getType() == ValueType::Struct : !abiTypeOf(*signature.result);
 	}
 
 	/// <summary>LLVM の関数の型を返す。</summary>
@@ -524,6 +537,17 @@ public:
 		llvm::PointerType* const pointer = llvm::PointerType::getUnqual(context());
 		type.setInitializer(llvm::ConstantStruct::getAnon({ destroy, base ? base : llvm::ConstantPointerNull::get(pointer),
 			llvm::ConstantInt::get(llvm::Type::getInt64Ty(context()), identifier) }));
+	}
+
+	/// <summary>COM インタフェースの IID を置いた、読み取り専用のデータを返す。</summary>
+	llvm::GlobalVariable* iidData(const INode& declaration) const
+	{
+		constexpr uint64_t alignment = 4; // GUID のアラインメント
+		llvm::Constant* const data = llvm::ConstantDataArray::getString(context(), iidOf(declaration), false);
+		auto* const result = new llvm::GlobalVariable(module_, data->getType(), true, llvm::GlobalValue::PrivateLinkage, data, "$iid");
+		result->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+		result->setAlignment(llvm::Align(alignment));
+		return result;
 	}
 
 	/// <summary>定数を並べた、読み取り専用のデータを返す。</summary>
@@ -882,7 +906,7 @@ public:
 		if (isSetter) {
 			llvm::Value* const previous = hasFlag(property, yca::NodeFlagOwner) ? load(address, property) : nullptr;
 			storeAbi(function_->getArg(1), address, property);
-			if (previous) emitDestroy(previous, property.getType() == ValueType::Interface);
+			if (previous) emitDestroy(previous, property.getType());
 			builder_.CreateRetVoid();
 			return;
 		}
@@ -946,8 +970,8 @@ private:
 		CleanupKind kind = CleanupKind::Object;
 		/// <summary>Object の場合は、オブジェクトへのポインタを置いた領域。所有していない場合は 0 が入る。Catch の場合は、例外オブジェクトを入れる領域。</summary>
 		llvm::AllocaInst* slot = nullptr;
-		/// <summary>インタフェース型の値かどうか。</summary>
-		bool isInterface = false;
+		/// <summary>Object の場合は、値の型。破棄する方法が決まる。</summary>
+		ValueType type = ValueType::Class;
 		/// <summary>式の途中の値かどうか。評価されない場合に備えて、使わない間は 0 にしておく。</summary>
 		bool isTemporary = false;
 		/// <summary>Finally の場合は、本体の関数。</summary>
@@ -1028,7 +1052,7 @@ private:
 			const INode& parameter = *signature_.parameters[i];
 			llvm::AllocaInst* const slot = createVariable(parameter, firstNumber + i);
 			storeAbi(function_->getArg(firstArgument + i), slot, parameter);
-			if (hasFlag(parameter, yca::NodeFlagOwner)) cleanups_.push_back({ .slot = slot, .isInterface = parameter.getType() == ValueType::Interface });
+			if (hasFlag(parameter, yca::NodeFlagOwner)) cleanups_.push_back({ .slot = slot, .type = parameter.getType() });
 		}
 		return body;
 	}
@@ -1246,7 +1270,7 @@ private:
 		switch (cleanup.kind) {
 		case CleanupKind::Object:
 			// 繰り返しで同じ領域をもう一度使うことがあるので、0 に戻す
-			emitDestroy(takeObject(cleanup.slot), cleanup.isInterface);
+			emitDestroy(takeObject(cleanup.slot), cleanup.type);
 			break;
 		case CleanupKind::Finally:
 			emitFinallyInPad(cleanup);
@@ -1357,7 +1381,7 @@ private:
 		}
 		builder_.SetInsertPoint(endBlock);
 		const bool isOwner = slot && isObject(node.getType()) && givesOwnership(node);
-		emitCleanups(first, isOwner ? slot : nullptr, node.getType() == ValueType::Interface);
+		emitCleanups(first, isOwner ? slot : nullptr, node.getType());
 		cleanups_.resize(first);
 		if (!slot) return nullptr;
 		return node.getType() == ValueType::Struct ? slot : load(slot, node);
@@ -1478,6 +1502,34 @@ private:
 		return builder_.CreateLoad(type, fieldAddress(table, uint64_t{ index } * 8));
 	}
 
+	/// <summary>COM インタフェースポインタの vtable から、メソッドのアドレスを読む。</summary>
+	llvm::Value* loadComMethod(llvm::Value* object, uint32_t slot)
+	{
+		return loadTable(builder_.CreateLoad(builder_.getPtrTy(), object), slot, builder_.getPtrTy());
+	}
+
+	/// <summary>COM の組み込み操作を生成する。</summary>
+	llvm::Value* emitComOperation(const INode& node)
+	{
+		const std::string_view name = textOf(node);
+		llvm::Type* const pointer = builder_.getPtrTy();
+		llvm::Type* const int64 = builder_.getInt64Ty();
+		if (name == "iid") return builder_.CreatePtrToInt(module_.iidData(*node.getChild(0)->getTypeDeclaration()), int64);
+
+		llvm::Value* const value = emitValue(*node.getChild(1));
+		if (name == "adopt" || name == "borrow") return builder_.CreateIntToPtr(value, pointer);
+		if (name == "pointer") return builder_.CreatePtrToInt(value, int64);
+		if (name == "addRef") {
+			createCall(llvm::FunctionType::get(builder_.getInt32Ty(), { pointer }, false), loadComMethod(value, comAddRefSlot), { value }, nullptr);
+			return value;
+		}
+		llvm::Value* const output = builder_.CreateIntToPtr(emitValue(*node.getChild(2)), pointer);
+		// 失敗しても出力先を書き換えない実装に備えて、先に NULL にしておく
+		builder_.CreateStore(builder_.getInt64(0), output);
+		return createCall(llvm::FunctionType::get(builder_.getInt32Ty(), { pointer, pointer, pointer }, false), loadComMethod(value, comQuerySlot),
+			{ value, module_.iidData(*node.getChild(0)->getTypeDeclaration()), output }, nullptr);
+	}
+
 	/// <summary>オブジェクトへのポインタを、変換先のクラスまたはインタフェースの値にする。</summary>
 	/// <param name="value">変換する値。</param>
 	/// <param name="from">変換する前の型の宣言。</param>
@@ -1518,6 +1570,12 @@ private:
 	/// <returns>戻り値。値を返さない場合と、構造体を返す場合は nullptr。</returns>
 	llvm::Value* emitMemberCall(const INode& member, MemberFunction kind, llvm::Value* object, const std::vector<llvm::Value*>& values, llvm::Value* destination)
 	{
+		if (const std::optional<uint32_t> slot = module_.program().comSlotOf(member)) {
+			Signature signature = signatureOf(member, kind);
+			signature.isCom = true;
+			// COM メソッドからは、y-lang の例外が伝わらない
+			return emitInvoke(signature, loadComMethod(object, *slot), object, values, destination, false);
+		}
 		const std::optional<Dispatch> dispatch = module_.program().dispatchOf(member);
 		if (!dispatch) return emitCallTo(kind == MemberFunction::Setter ? *member.getChild(3) : member, object, values, destination);
 		llvm::Value* const address = dispatch->owner ? fieldAddress(object, module_.layouts().interfaceOffset(*dispatch->owner, *dispatch->target)) : object;
@@ -1557,29 +1615,30 @@ private:
 		for (uint32_t i = owner_->getChildCount(); i > 1; --i) {
 			const INode& property = *owner_->getChild(i - 1);
 			if (!isStoredProperty(property) || !hasFlag(property, yca::NodeFlagOwner)) continue;
-			emitDestroy(load(fieldAddress(this_, module_.layouts().propertyOffset(*owner_, property)), property), property.getType() == ValueType::Interface);
+			emitDestroy(load(fieldAddress(this_, module_.layouts().propertyOffset(*owner_, property)), property), property.getType());
 		}
 	}
 
 	/// <summary>オブジェクトを破棄する。ポインタが 0 の場合は何もしない。</summary>
-	/// <param name="isInterfaceValue">インタフェース型の値かどうか。</param>
-	void emitDestroy(llvm::Value* object, bool isInterfaceValue)
+	/// <param name="type">値の型。COM インタフェースの場合は、COM 参照を解放する。</param>
+	void emitDestroy(llvm::Value* object, ValueType type)
 	{
-		createSafeCall(module_.safePointerFunction(isInterfaceValue ? destroyInterfaceName : destroyName), { object });
+		const char* const name = type == ValueType::Interface ? destroyInterfaceName : type == ValueType::ComInterface ? releaseComName : destroyName;
+		createSafeCall(module_.safePointerFunction(name), { object });
 	}
 
 	/// <summary>例外以外で有効範囲を抜けるときに、cleanups_ の、指定した番号以降の処理を、後に加えた順に行う。cleanups_ は変えない。</summary>
 	/// <param name="result">有効範囲の外に渡すオブジェクトを入れた領域。finally で例外が発生した場合に破棄する。無い場合は nullptr。</param>
-	/// <param name="isInterfaceResult">result がインタフェース型の値かどうか。</param>
-	void emitCleanups(size_t first, llvm::AllocaInst* result = nullptr, bool isInterfaceResult = false)
+	/// <param name="resultType">result の値の型。</param>
+	void emitCleanups(size_t first, llvm::AllocaInst* result = nullptr, ValueType resultType = ValueType::Class)
 	{
 		for (size_t i = cleanups_.size(); i > first; --i) {
 			if (cleanups_[i - 1].kind == CleanupKind::Object) {
 				const Cleanup& cleanup = cleanups_[i - 1];
-				emitDestroy(cleanup.isTemporary ? takeObject(cleanup.slot) : builder_.CreateLoad(builder_.getPtrTy(), cleanup.slot), cleanup.isInterface);
+				emitDestroy(cleanup.isTemporary ? takeObject(cleanup.slot) : builder_.CreateLoad(builder_.getPtrTy(), cleanup.slot), cleanup.type);
 			} else if (cleanups_[i - 1].kind == CleanupKind::Finally) {
 				llvm::BasicBlock* target = unwindTarget(i - 1);
-				if (result) target = createPad({ .slot = result, .isInterface = isInterfaceResult }, target);
+				if (result) target = createPad({ .slot = result, .type = resultType }, target);
 				llvm::Function* const function = cleanups_[i - 1].function;
 				createCall(function->getFunctionType(), function, cleanups_[i - 1].arguments, target);
 			}
@@ -1612,13 +1671,13 @@ private:
 	}
 
 	/// <summary>オブジェクトを、式全体の評価が終わるまで所有する領域に入れる。</summary>
-	/// <param name="isInterfaceValue">インタフェース型の値かどうか。</param>
-	llvm::AllocaInst* holdObject(llvm::Value* object, bool isInterfaceValue)
+	/// <param name="type">値の型。</param>
+	llvm::AllocaInst* holdObject(llvm::Value* object, ValueType type)
 	{
 		// 評価されない場合や、途中で抜ける場合があるので、先に 0 にしておく
 		llvm::AllocaInst* const slot = createObjectSlot();
 		builder_.CreateStore(object, slot);
-		cleanups_.push_back({ .slot = slot, .isInterface = isInterfaceValue, .isTemporary = true });
+		cleanups_.push_back({ .slot = slot, .type = type, .isTemporary = true });
 		return slot;
 	}
 
@@ -1697,7 +1756,7 @@ private:
 		const bool isOwner = isObject(node.getType()) && (target.getKind() == NodeKind::Index || hasFlag(*target.getDeclaration(), yca::NodeFlagOwner));
 		llvm::Value* const previous = isOwner ? builder_.CreateLoad(builder_.getPtrTy(), place.address) : nullptr;
 		store(value, place.address, node);
-		if (previous) emitDestroy(previous, node.getType() == ValueType::Interface);
+		if (previous) emitDestroy(previous, node.getType());
 	}
 
 	/// <summary>配列を作る。要素は 0 で埋まっている。</summary>
@@ -1743,7 +1802,7 @@ private:
 		// 要素の式の途中で抜けることがある場合は、作りかけの配列を破棄できるようにする
 		bool isInterrupted = false;
 		for (uint32_t i = 0; i < count && !isInterrupted; ++i) isInterrupted = canLeave(*node.getChild(i));
-		llvm::AllocaInst* const slot = isInterrupted ? holdObject(array, false) : nullptr;
+		llvm::AllocaInst* const slot = isInterrupted ? holdObject(array, ValueType::Array) : nullptr;
 		const auto addressAt = [&](uint64_t index) { return fieldAddress(array, arrayHeaderSize + index * size); };
 
 		std::vector<llvm::Constant*> constants; // まだ書いていない、直前の要素までの定数
@@ -1806,7 +1865,7 @@ private:
 			const INode& element = elementOf(node);
 			if (element.getType() != ValueType::Class || hasFlag(element, yca::NodeFlagNullable)) return array;
 			// 要素の生成の途中で例外が発生した場合に、作りかけの配列を破棄できるようにする
-			llvm::AllocaInst* const slot = holdObject(array, false);
+			llvm::AllocaInst* const slot = holdObject(array, ValueType::Array);
 			emitNewElements(node, array, count);
 			return takeObject(slot);
 		}
@@ -1922,7 +1981,7 @@ private:
 		llvm::Value* const value = emitFullValue(initializer);
 		slot = createVariable(node, 0);
 		store(value, slot, node);
-		if (hasFlag(node, yca::NodeFlagOwner)) cleanups_.push_back({ .slot = slot, .isInterface = node.getType() == ValueType::Interface });
+		if (hasFlag(node, yca::NodeFlagOwner)) cleanups_.push_back({ .slot = slot, .type = node.getType() });
 	}
 
 	/// <summary>return 文を生成する。</summary>
@@ -1935,7 +1994,7 @@ private:
 			// finally で例外が発生した場合に、返すはずだったオブジェクトを破棄できるようにする
 			llvm::AllocaInst* const slot = createObjectSlot();
 			builder_.CreateStore(value, slot);
-			emitCleanups(0, slot, result->getConvertedType() == ValueType::Interface);
+			emitCleanups(0, slot, result->getConvertedType());
 			value = takeObject(slot);
 		} else {
 			emitCleanups(0);
@@ -2228,9 +2287,11 @@ private:
 		case NodeKind::Call: {
 			llvm::Value* const value = emitCall(node, nullptr);
 			// $ の無い呼び出しで返されたオブジェクトは、式全体の評価が終わった後に破棄する
-			if (hasFlag(*withoutParentheses(*node.getChild(0)).getDeclaration(), yca::NodeFlagOwner)) holdObject(value, node.getType() == ValueType::Interface);
+			if (hasFlag(*withoutParentheses(*node.getChild(0)).getDeclaration(), yca::NodeFlagOwner)) holdObject(value, node.getType());
 			return value;
 		}
+		case NodeKind::ComOperation:
+			return emitComOperation(node);
 		case NodeKind::Cast:
 			if (isClassOrInterface(node.getType())) {
 				const INode& operand = *node.getChild(1);
@@ -2472,7 +2533,7 @@ private:
 			const INode& argument = *node.getChild(i);
 			llvm::Value* const value = emitValue(argument);
 			if (hasFlag(*signature.parameters[i - first], yca::NodeFlagOwner) && (remaining || i + 1 < leaveEnd)) {
-				held.push_back({ arguments.size(), holdObject(value, argument.getConvertedType() == ValueType::Interface) });
+				held.push_back({ arguments.size(), holdObject(value, argument.getConvertedType()) });
 			}
 			arguments.push_back(toAbi(value, argument));
 		}
@@ -2832,6 +2893,21 @@ void generateObjectFunctions(llvm::Module& module, const ModuleGenerator& genera
 	builder.CreateCall(destroy, { builder.CreatePtrAdd(value, builder.CreateNeg(distance)) });
 	builder.CreateBr(endInterface);
 	builder.SetInsertPoint(endInterface);
+	builder.CreateRetVoid();
+
+	// COM インタフェースポインタの場合は、IUnknown の Release を呼び出す。メモリは、COM オブジェクトが管理する
+	llvm::Function* const releaseCom = generator.safePointerFunction(releaseComName);
+	builder.SetInsertPoint(begin(releaseCom));
+	llvm::Value* const reference = releaseCom->getArg(0);
+	llvm::BasicBlock* const ownedReference = llvm::BasicBlock::Create(generator.context(), "owned", releaseCom);
+	llvm::BasicBlock* const endReference = llvm::BasicBlock::Create(generator.context(), "end", releaseCom);
+	builder.CreateCondBr(builder.CreateIsNull(reference), endReference, ownedReference);
+	builder.SetInsertPoint(ownedReference);
+	llvm::Value* const table = builder.CreateLoad(builder.getPtrTy(), reference);
+	llvm::Value* const release = builder.CreateLoad(builder.getPtrTy(), builder.CreatePtrAdd(table, builder.getInt64(uint64_t{ comReleaseSlot } * 8)));
+	builder.CreateCall(llvm::FunctionType::get(builder.getInt32Ty(), { builder.getPtrTy() }, false), release, { reference });
+	builder.CreateBr(endReference);
+	builder.SetInsertPoint(endReference);
 	builder.CreateRetVoid();
 }
 
