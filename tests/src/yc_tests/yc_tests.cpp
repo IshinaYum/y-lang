@@ -153,6 +153,40 @@ public:
 			assertFatal(yc::ExitCode::CommandLineError, [&] { yc::parseCommandLine(arguments); });
 		}
 	}
+
+	/// <summary>プロジェクトの設定を読み込み、明示したオプションで上書きする。</summary>
+	TEST_METHOD(ProjectOptions)
+	{
+		const TemporaryDirectory directory;
+		const std::wstring source = directory.write(L"src\\main.y", "public func entrypoint(): int32 { 0i32 }");
+		const std::wstring project = directory.write(L"app.yproj", R"({"version":1,"sourceDirectories":["src"],"sourceFiles":["src/main.y"],"output":"bin/app.exe","intType":"int64","debug":true,"disabledWarnings":["Y00040001"]})");
+		const yc::CommandLine commandLine = yc::parseCommandLine({ L"--project=" + project, L"--int-type=int32", L"--check", L"--no-warn=Y00040002" });
+		Assert::IsTrue(commandLine.projectMode && commandLine.checkOnly && commandLine.debug);
+		Assert::IsTrue(commandLine.analysis.intType == yca::IntType::Int32);
+		Assert::IsTrue(commandLine.disabledWarnings == std::set<uint32_t>{ 0x00040001, 0x00040002 });
+		Assert::IsTrue(yc::collectSourceFiles(commandLine) == std::vector<std::wstring>{ source });
+		Assert::IsTrue(commandLine.output == (directory.path() / L"bin\\app.exe").wstring());
+	}
+
+	/// <summary>形式、パス、入力、オプションの誤りを検出する。</summary>
+	TEST_METHOD(ProjectErrors)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"main.y");
+		for (const char* content : {
+			R"({"version":2,"unknown":true})", R"({"version":1,"version":1,"sourceFiles":["main.y"]})",
+			R"({"version":1,"sourceFiles":["../outside.y"]})", R"({"version":1,"sourceFiles":["main.y"],})",
+			R"({"version":1,"sourceFiles":[]})", R"({"version":1,"sourceFiles":["main.y"],"unknown":1})",
+			R"({"version":1,"sourceFiles":["main.y"],"target":"dll","subsystem":"console"})"
+		}) {
+			const std::wstring project = directory.write(L"bad.yproj", content);
+			assertFatal(yc::ExitCode::CommandLineError, [&] { yc::parseCommandLine({ L"--project=" + project, L"--check" }); });
+		}
+		const std::wstring project = directory.write(L"good.yproj", R"({"version":1,"sourceFiles":["main.y"],"output":"app.exe"})");
+		assertFatal(yc::ExitCode::CommandLineError, [&] { yc::parseCommandLine({ L"--project=" + project, L"main.y" }); });
+		assertFatal(yc::ExitCode::CommandLineError, [&] { yc::parseCommandLine({ L"--project=" + project, L"--project=" + project }); });
+		assertFatal(yc::ExitCode::CommandLineError, [&] { yc::parseCommandLine({ L"--project=" + project, L"--target=dll" }); });
+	}
 };
 
 /// <summary>ソースファイルの検索と読み込みのテスト。</summary>
@@ -340,6 +374,20 @@ public:
 		const TemporaryDirectory directory;
 		directory.write(L"a.y", "package p; public func entrypoint(): int32 { 0 }");
 		Assert::AreEqual(1, runCompiler(L"--check --int-type=int64 a.y", directory).exitCode);
+	}
+
+	/// <summary>プロジェクトの入力と設定で解析し、診断に絶対パスを使う。</summary>
+	TEST_METHOD(ProjectCheck)
+	{
+		const TemporaryDirectory directory;
+		const std::wstring source = directory.write(L"src\\main.y", "package p; public func entrypoint(): int32 { 0 }");
+		directory.write(L"app.yproj", R"({"version":1,"sourceDirectories":["src"],"intType":"int64"})");
+		const ProcessResult invalid = runCompiler(L"--check --project=app.yproj", directory);
+		Assert::AreEqual(1, invalid.exitCode);
+		Assert::IsTrue(invalid.error.starts_with(yc::toUtf8(source) + "(1,"));
+		const ProcessResult valid = runCompiler(L"--check --project=app.yproj --int-type=int32", directory);
+		Assert::AreEqual(0, valid.exitCode);
+		Assert::IsTrue(valid.error.empty());
 	}
 };
 

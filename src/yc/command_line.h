@@ -65,6 +65,8 @@ struct CommandLine {
 	std::vector<std::wstring> sourceFiles;
 	/// <summary>--src-dir で指定されたディレクトリ。</summary>
 	std::vector<std::wstring> sourceDirectories;
+	/// <summary>プロジェクトファイルを使う場合は true。</summary>
+	bool projectMode = false;
 };
 
 /// <summary>コマンドラインを解析する。誤りがある場合は FatalError を投げる。</summary>

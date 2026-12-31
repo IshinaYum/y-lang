@@ -126,6 +126,10 @@ std::vector<std::wstring> collectSourceFiles(const CommandLine& commandLine)
 	for (std::wstring& file : found) {
 		if (added.insert(absolutePath(file)).second) result.push_back(std::move(file));
 	}
+	if (commandLine.projectMode) {
+		for (std::wstring& file : result) file = absolutePath(file);
+		std::sort(result.begin(), result.end(), PathLess{});
+	}
 	return result;
 }
 

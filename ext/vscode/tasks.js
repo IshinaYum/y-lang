@@ -1,6 +1,28 @@
 "use strict";
 
 const path = require("node:path");
+const fs = require("node:fs");
+
+/** ワークスペースで使用するプロジェクトを決める。曖昧または不正な指定は undefined。 */
+function projectForFolder(vscode, folder) {
+    const root = folder.uri.fsPath;
+    const configured = vscode.workspace.getConfiguration("y-lang", folder.uri).get("projectPath", "");
+    if (configured) {
+        const project = path.resolve(root, configured);
+        try {
+            return fs.statSync(project).isFile() && path.extname(project).toLowerCase() === ".yproj" ? project : undefined;
+        } catch {
+            return undefined;
+        }
+    }
+    try {
+        const projects = fs.readdirSync(root, { withFileTypes: true })
+            .filter((entry) => entry.isFile() && path.extname(entry.name).toLowerCase() === ".yproj");
+        return projects.length === 1 ? path.join(root, projects[0].name) : projects.length === 0 ? null : undefined;
+    } catch {
+        return undefined;
+    }
+}
 
 /** ワークスペースと現在のファイルを yc でビルドするタスクを作る。 */
 function createTaskProvider(vscode) {
@@ -13,8 +35,10 @@ function createTaskProvider(vscode) {
         let output;
         let label;
         if (definition.kind === "workspace") {
-            input = `--src-dir=${root}`;
-            output = path.join(root, "bin", `${path.basename(root)}.exe`);
+            const project = projectForFolder(vscode, folder);
+            if (project === undefined) return undefined;
+            input = project ? `--project=${project}` : `--src-dir=${root}`;
+            output = project ? undefined : path.join(root, "bin", `${path.basename(root)}.exe`);
             label = "Build y-lang workspace";
         } else if (definition.kind === "file" && definition.file) {
             input = definition.file;
@@ -23,7 +47,7 @@ function createTaskProvider(vscode) {
         } else {
             return undefined;
         }
-        const execution = new vscode.ProcessExecution(compiler, ["-o", output, input], { cwd: root });
+        const execution = new vscode.ProcessExecution(compiler, output ? ["-o", output, input] : [input], { cwd: root });
         const task = new vscode.Task(definition, folder, label, "y-lang", execution, ["$y-lang"]);
         task.group = vscode.TaskGroup.Build;
         return task;

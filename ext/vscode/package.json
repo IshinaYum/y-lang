@@ -2,7 +2,7 @@
   "name": "y-lang",
   "displayName": "y-lang",
   "description": "y-lang（.y）の構文ハイライト、診断、セマンティックトークン",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "publisher": "yumcommunication",
 	"license": "Apache-2.0",
 	"repository": {
@@ -31,6 +31,11 @@
           "type": "string",
           "default": "yc",
           "description": "ビルドタスクで使う yc.exe のパス。既定では PATH 上の yc を使います。"
+        },
+        "y-lang.projectPath": {
+          "type": "string",
+          "default": "",
+          "description": "ワークスペースで使う .yproj のパス。相対パスはワークスペースフォルダ基準です。"
         }
       }
     },

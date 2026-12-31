@@ -3,18 +3,20 @@
 
 const assert = require("node:assert/strict");
 const path = require("node:path");
+const fs = require("node:fs");
+const os = require("node:os");
 const test = require("node:test");
 const { createTaskProvider } = require("../tasks");
 
 test("ワークスペースと現在のファイルのビルドタスク", () => {
-    const root = path.join("C:", "work", "sample");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "y-lang-tasks-"));
     const folder = { uri: { scheme: "file", fsPath: root } };
     const file = path.join(root, "src", "main.y");
     const vscode = {
         workspace: {
             workspaceFolders: [folder],
             getWorkspaceFolder: () => folder,
-            getConfiguration: () => ({ get: () => "C:\\tools\\yc.exe" }),
+            getConfiguration: () => ({ get: (key, fallback) => key === "compilerPath" ? "C:\\tools\\yc.exe" : fallback }),
         },
         window: { activeTextEditor: { document: { languageId: "y-lang", uri: { scheme: "file", fsPath: file } } } },
         TaskGroup: { Build: "build" },
@@ -23,12 +25,33 @@ test("ワークスペースと現在のファイルのビルドタスク", () =>
     };
     const provider = createTaskProvider(vscode);
     const [workspace, currentFile] = provider.provideTasks();
-    assert.deepEqual(workspace.execution.args, ["-o", path.join(root, "bin", "sample.exe"), `--src-dir=${root}`]);
+    assert.deepEqual(workspace.execution.args, ["-o", path.join(root, "bin", `${path.basename(root)}.exe`), `--src-dir=${root}`]);
     assert.deepEqual(currentFile.execution.args, ["-o", path.join(root, "bin", "main.exe"), file]);
     assert.equal(currentFile.execution.command, "C:\\tools\\yc.exe");
     assert.deepEqual(currentFile.problemMatchers, ["$y-lang"]);
     assert.equal(currentFile.group, "build");
     assert.deepEqual(provider.resolveTask(currentFile).execution.args, currentFile.execution.args);
+    fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("プロジェクトを使うワークスペースタスク", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "y-lang-project-"));
+    const folder = { uri: { scheme: "file", fsPath: root } };
+    const config = { projectPath: "" };
+    const vscode = {
+        workspace: { workspaceFolders: [folder], getConfiguration: () => ({ get: (key, fallback) => config[key] ?? fallback }) },
+        window: {}, TaskGroup: { Build: "build" },
+        ProcessExecution: class { constructor(command, args, options) { Object.assign(this, { command, args, options }); } },
+        Task: class { constructor(definition, scope, name, source, execution, problemMatchers) { Object.assign(this, { definition, scope, name, source, execution, problemMatchers }); } },
+    };
+    const provider = createTaskProvider(vscode);
+    fs.writeFileSync(path.join(root, "app.yproj"), "{}");
+    assert.deepEqual(provider.provideTasks()[0].execution.args, [`--project=${path.join(root, "app.yproj")}`]);
+    fs.writeFileSync(path.join(root, "other.yproj"), "{}");
+    assert.equal(provider.provideTasks().length, 0);
+    config.projectPath = "app.yproj";
+    assert.deepEqual(provider.provideTasks()[0].execution.args, [`--project=${path.join(root, "app.yproj")}`]);
+    fs.rmSync(root, { recursive: true, force: true });
 });
 
 test("yc の診断形式を問題マッチャーが認識する", () => {
