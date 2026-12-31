@@ -90,6 +90,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="ast.h" />
+    <ClInclude Include="builtin.h" />
     <ClInclude Include="diagnostics.h" />
     <ClInclude Include="lexer.h" />
     <ClInclude Include="metadata.h" />

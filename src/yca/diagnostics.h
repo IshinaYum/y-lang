@@ -48,6 +48,8 @@ enum class ErrorCode : uint32_t {
 	MethodModifier = 0x00020019,
 	InterfaceMemberAccess = 0x0002001a,
 	ExternOwnerParameter = 0x0002001b,
+	TryWithoutHandler = 0x0002001c,
+	ThrowTypeWithoutNew = 0x0002001d,
 
 	DuplicateEntrypoint = 0x00030001,
 	MissingEntrypoint = 0x00030002,
@@ -160,6 +162,15 @@ enum class ErrorCode : uint32_t {
 	InvalidNullableType = 0x0003006d,
 	PossiblyNull = 0x0003006e,
 	NullTestOfNonNullable = 0x0003006f,
+	// 0x00030070 〜 0x00030077 は、COM 連携（com.md）に割り振り済み
+	RethrowOutsideCatch = 0x00030078,
+	NotException = 0x00030079,
+	UnreachableCatch = 0x0003007a,
+	JumpFromFinally = 0x0003007b,
+	HandlerValue = 0x0003007c,
+	CatchWithoutExit = 0x0003007d,
+	TryWithoutValue = 0x0003007e,
+	ReadonlyInitializationInTry = 0x0003007f,
 
 	IfTypeConverted = 0x00040001,
 };

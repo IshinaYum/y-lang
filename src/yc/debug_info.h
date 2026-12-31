@@ -62,6 +62,14 @@ public:
 	/// <param name="builder">関数の本体を作っている IRBuilder。</param>
 	void addVariable(const yca::INode& declaration, uint32_t argumentNumber, llvm::DIScope* scope, llvm::AllocaInst* slot, llvm::IRBuilder<>& builder);
 
+	/// <summary>別の関数の変数を、アドレスで受け取った引数の情報を、builder の位置に追加する。元の変数と同じ名前で値が見える。</summary>
+	/// <param name="declaration">変数または引数の宣言のノード。</param>
+	/// <param name="argumentNumber">引数の番号（1 から）。</param>
+	/// <param name="scope">有効範囲。</param>
+	/// <param name="slot">変数のアドレスを置く領域。</param>
+	/// <param name="builder">関数の本体を作っている IRBuilder。</param>
+	void addVariableReference(const yca::INode& declaration, uint32_t argumentNumber, llvm::DIScope* scope, llvm::AllocaInst* slot, llvm::IRBuilder<>& builder);
+
 	/// <summary>命令に付ける位置を作る。</summary>
 	llvm::DebugLoc locationOf(yca::Location location, llvm::DIScope* scope) const;
 

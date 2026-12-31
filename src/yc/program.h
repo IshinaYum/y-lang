@@ -65,6 +65,19 @@ bool isVisibleOutside(yca::Access access);
 /// <summary>プリミティブ型の、エイリアスではない名前を返す。それ以外の型の場合は FatalError を投げる。</summary>
 std::string_view primitiveTypeName(yca::ValueType type);
 
+/// <summary>Windows の構造化例外処理で、関数ごとの処理を選ぶ関数の名前。kernel32.dll にある。</summary>
+constexpr const char* exceptionHandlerName = "__C_specific_handler";
+
+/// <summary>組み込みの例外クラス。値は、DLL の間で同じクラスかどうかを判定する識別子なので、変えてはならない。</summary>
+enum class BuiltinException : uint32_t {
+	Exception = 1,
+	Argument = 2,
+	IndexOutOfRange = 3,
+	DivideByZero = 4,
+	Overflow = 5,
+	OutOfMemory = 6,
+};
+
 /// <summary>クラスまたはインタフェースのメンバーを使う関数の種類。</summary>
 enum class MemberFunction {
 	Method, // メソッドまたはクラスの関数
@@ -119,7 +132,8 @@ public:
 	/// <summary>関数のシンボル名を決め、インポートする DLL を集める。DLL の指定が扱えない場合は FatalError を投げる。</summary>
 	/// <param name="sources">ソースごとの構文木の根。意味解析でエラーが無いもの。</param>
 	/// <param name="references">参照する DLL ごとの宣言の根。</param>
-	Program(std::vector<const yca::INode*> sources, const std::vector<const yca::INode*>& references);
+	/// <param name="builtin">組み込みの例外クラスの構文木の根。</param>
+	Program(std::vector<const yca::INode*> sources, const std::vector<const yca::INode*>& references, const yca::INode& builtin);
 
 	/// <summary>ソースごとの構文木の根を返す。</summary>
 	const std::vector<const yca::INode*>& sources() const noexcept
@@ -177,11 +191,29 @@ public:
 	/// <param name="kind">関数の種類。</param>
 	std::string functionNameOf(const yca::INode& owner, const yca::INode& member, MemberFunction kind) const;
 
-	/// <summary>クラスまたはインタフェースを使うことがあるかどうかを返す。</summary>
-	bool usesClasses() const noexcept
+	/// <summary>例外が発生するか、別の DLL から伝わることがあるかどうかを返す。false の場合は、オブジェクトも配列も使わない。</summary>
+	bool usesExceptions() const noexcept
 	{
-		return usesClasses_;
+		return usesExceptions_;
 	}
+
+	/// <summary>組み込みの例外クラスの構文木の根を返す。</summary>
+	const yca::INode& builtin() const noexcept
+	{
+		return builtin_;
+	}
+
+	/// <summary>組み込みの例外クラスの宣言を返す。</summary>
+	const yca::INode& builtinClassOf(BuiltinException kind) const
+	{
+		return *builtinClasses_.at(static_cast<size_t>(kind) - 1);
+	}
+
+	/// <summary>組み込みの例外クラスの識別子を返す。それ以外のクラスの場合は 0。</summary>
+	uint32_t builtinIdentifierOf(const yca::INode& declaration) const;
+
+	/// <summary>別の DLL のクラスの、型の情報のシンボル名を返す。</summary>
+	std::string importedTypeSymbolOf(const yca::INode& declaration) const;
 
 	/// <summary>配列を使うかどうかを返す。</summary>
 	bool usesArrays() const noexcept
@@ -211,8 +243,11 @@ public:
 	static std::string importSymbol(std::string_view library, std::string_view name);
 
 private:
-	/// <summary>配列を使う式または宣言が、ソースにあるかどうかを調べる。</summary>
-	bool findArray() const;
+	/// <summary>配列と例外を使うかどうかを調べ、catch に書いた別の DLL のクラスの、型の情報をインポートする。</summary>
+	void scanSources();
+
+	/// <summary>別の DLL のクラスの、型の情報をインポートする。</summary>
+	void importTypeOf(const yca::INode& declaration);
 
 	/// <summary>シンボル名に使う、引数の型の名前を返す。</summary>
 	std::string symbolTypeNameOf(const yca::INode& parameter) const;
@@ -252,7 +287,9 @@ private:
 	std::unordered_set<const yca::INode*> implementations_; // インタフェースを実装した、クラスのメンバー
 	std::map<std::string, ImportedNames> imports_;
 	const yca::INode* entrypoint_ = nullptr;
-	bool usesClasses_ = false;
+	const yca::INode& builtin_;
+	std::vector<const yca::INode*> builtinClasses_; // BuiltinException の値の順
+	bool usesExceptions_ = false;
 	bool usesArrays_ = false;
 };
 

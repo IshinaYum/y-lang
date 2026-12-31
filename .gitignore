@@ -48,3 +48,7 @@ bld/
 [Oo]bj/
 [Oo]ut/
 [Dd]ist/
+
+# Python
+__pycache__/
+*.pyc

@@ -8,7 +8,9 @@
 #include <limits>
 #include <new>
 #include <optional>
+#include <stdexcept>
 
+#include "builtin.h"
 #include "lexer.h"
 #include "metadata.h"
 #include "parser.h"
@@ -51,8 +53,9 @@ struct Source {
 /// <summary>IResult の実装。</summary>
 class Result final : public IResult {
 public:
-	/// <summary>解析対象のソースと、参照する DLL を指定して作る。</summary>
-	Result(const std::vector<Source>& sources, const std::vector<Reference>& references) : sources_(sources), references_(references)
+	/// <summary>解析対象のソースと、参照する DLL と、組み込みの例外クラスを指定して作る。</summary>
+	Result(const std::vector<Source>& sources, const std::vector<Reference>& references, const Source& builtin)
+		: sources_(sources), references_(references), builtin_(builtin)
 	{
 	}
 
@@ -133,9 +136,20 @@ public:
 		return Status::Ok;
 	}
 
+	/// <summary>IResult::getBuiltinRoot の実装。</summary>
+	Status getBuiltinRoot(const INode** root) const noexcept override
+	{
+		if (!root) return Status::InvalidArgument;
+		*root = nullptr;
+		if (stage_ != AnalysisStage::Semantic) return Status::InvalidState;
+		*root = builtin_.ast.root;
+		return Status::Ok;
+	}
+
 private:
 	const std::vector<Source>& sources_;
 	const std::vector<Reference>& references_;
+	const Source& builtin_;
 	std::vector<Diagnostic> diagnostics_;
 	AnalysisStage stage_ = AnalysisStage::Syntax;
 };
@@ -144,8 +158,9 @@ private:
 class Analyzer final : public IEditableAnalyzer {
 public:
 	/// <summary>解析の指定を渡して作る。</summary>
-	explicit Analyzer(const Options& options) : options_(options), result_(sources_, references_)
+	explicit Analyzer(const Options& options) : options_(options), result_(sources_, references_, builtin_)
 	{
+		builtin_.text = builtinSource;
 	}
 
 	/// <summary>IAnalyzer::release の実装。</summary>
@@ -232,6 +247,9 @@ public:
 				source.astDump.reset();
 				analyzeSource(source);
 			}
+			// 前の解析で書き込んだ型は、前のソースの宣言を指すことがある
+			builtin_.tokens.clear();
+			builtin_.ast = Ast{};
 			result_.complete(analyzeAllSemantics());
 			*result = &result_;
 			return Status::Ok;
@@ -281,6 +299,7 @@ private:
 		const bool hasErrors = std::any_of(sources_.begin(), sources_.end(), [](const Source& source) { return !source.errors.empty(); });
 		if (hasErrors && options_.continueOnSyntaxError == 0) return AnalysisStage::Syntax;
 
+		analyzeSource(builtin_);
 		// 誤った構文木から出た意味エラーは信頼できないので、別の場所に記録して捨てる
 		std::vector<SourceErrors> discarded(sources_.size());
 		std::vector<SemanticSource> targets;
@@ -288,7 +307,10 @@ private:
 			Source& source = sources_[i];
 			targets.push_back({ source.ast, source.tokens, hasErrors ? discarded[i] : source.errors });
 		}
+		targets.push_back({ builtin_.ast, builtin_.tokens, builtin_.errors, true });
 		analyzeSemantics(targets, references_, options_);
+		// 組み込みクラスの誤りは、利用者には直せない
+		if (!builtin_.errors.empty()) throw std::logic_error("組み込みクラスの解析に失敗しました");
 		if (hasErrors) return AnalysisStage::Syntax;
 		for (Source& source : sources_) {
 			sortErrors(source.errors);
@@ -299,6 +321,7 @@ private:
 	Options options_;
 	std::vector<Source> sources_;
 	std::vector<Reference> references_;
+	Source builtin_; // 組み込みの例外クラス
 	Result result_;
 	bool analyzed_ = false;
 };

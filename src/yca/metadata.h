@@ -16,9 +16,9 @@ namespace yca {
 struct ExternalType {
 	/// <summary>この型を表す Type のノード。意味解析で型を決める。</summary>
 	Node* node = nullptr;
-	/// <summary>型を定義している DLL のファイル名。</summary>
+	/// <summary>型を定義している DLL のファイル名。組み込みクラスの場合は空。</summary>
 	std::string library;
-	/// <summary>型のパッケージ名。</summary>
+	/// <summary>型のパッケージ名。組み込みクラスの場合は空。</summary>
 	std::string package;
 	/// <summary>型の名前。</summary>
 	std::string name;

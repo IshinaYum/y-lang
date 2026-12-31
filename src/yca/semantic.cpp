@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "builtin.h"
 #include "types.h"
 
 namespace yca {
@@ -143,8 +144,8 @@ struct Branches {
 struct Assignments {
 	/// <summary>名前ごとの、関数の中での順番。小さい順に並べる。</summary>
 	std::unordered_map<std::string_view, std::vector<size_t>> names;
-	/// <summary>繰り返しの文ごとの、その中にある順番の範囲。終わりの値は範囲に含まない。</summary>
-	std::unordered_map<const Node*, std::pair<size_t, size_t>> loops;
+	/// <summary>繰り返しの文・Try・Catch・Finally ごとの、その中にある順番の範囲。終わりの値は範囲に含まない。Try の場合は、try ブロックの範囲。</summary>
+	std::unordered_map<const Node*, std::pair<size_t, size_t>> ranges;
 };
 
 /// <summary>2 つの経路が合わさった後の状態を返す。どちらかで使えないものは、使えない。null でないことは、両方で確認したものだけを残す。</summary>
@@ -167,6 +168,18 @@ struct Loop {
 	FlowState breakState{ false, {} };
 	/// <summary>continue で進んだ後の状態。</summary>
 	FlowState continueState{ false, {} };
+};
+
+/// <summary>調べている途中の、finally のある try 文。外に出る経路の状態を、finally を調べ終わるまで保留する。</summary>
+struct PendingExits {
+	/// <summary>try 文を囲む繰り返しの数。</summary>
+	size_t loopDepth = 0;
+	/// <summary>外側の繰り返しへの break の状態。</summary>
+	FlowState breakState{ false, {} };
+	/// <summary>外側の繰り返しへの continue の状態。</summary>
+	FlowState continueState{ false, {} };
+	/// <summary>return の状態。コンストラクタの場合だけ使う。</summary>
+	FlowState returnState{ false, {} };
 };
 
 /// <summary>オブジェクトを受け取る側。</summary>
@@ -197,7 +210,8 @@ enum class FlowKind {
 	Break,    // break で終わる
 	Continue, // continue で終わる
 	Return,   // return で終わる
-	Endless,  // break の無い loop で終わる
+	Endless,  // break の無い loop か、すべての経路が途中で抜ける try で終わる
+	Throw,    // throw で終わる
 };
 
 /// <summary>文やブロックの結果。</summary>
@@ -210,10 +224,16 @@ struct Flow {
 	FlowKind uniformExit = FlowKind::None;
 };
 
-/// <summary>break・continue・return で終わるかどうかを返す。</summary>
+/// <summary>break・continue・return・throw で終わるかどうかを返す。</summary>
 bool isExit(FlowKind kind)
 {
-	return kind == FlowKind::Break || kind == FlowKind::Continue || kind == FlowKind::Return;
+	return kind == FlowKind::Break || kind == FlowKind::Continue || kind == FlowKind::Return || kind == FlowKind::Throw;
+}
+
+/// <summary>次の文に進まずに終わるかどうかを返す。</summary>
+bool endsPath(FlowKind kind)
+{
+	return isExit(kind) || kind == FlowKind::Endless;
 }
 
 /// <summary>右側の式を評価しないことがある演算子かどうかを返す。</summary>
@@ -323,12 +343,13 @@ bool isSameLibrary(std::string_view left, std::string_view right)
 /// <remarks>継承元のある DLL だけを作り直した場合は、重なることがある。</remarks>
 bool isLaidOutAfter(const Node& declaration, const Node& base)
 {
+	const uint64_t size = base.kind == NodeKind::Class ? builtinObjectSize : base.integerValue;
 	const std::vector<Node*>& types = declaration.children[0]->children;
 	const bool areTablesAfter = std::all_of(types.begin(), types.end(), [&](const Node* type) {
-		return type->type.kind != ValueType::Interface || type->integerValue >= base.integerValue;
+		return type->type.kind != ValueType::Interface || type->integerValue >= size;
 	});
-	return areTablesAfter && declaration.integerValue >= base.integerValue && std::all_of(declaration.children.begin() + 1, declaration.children.end(), [&](const Node* member) {
-		return !isProperty(*member) || member->has(NodeFlagAccessor) || member->has(NodeFlagStatic) || member->integerValue >= base.integerValue;
+	return areTablesAfter && declaration.integerValue >= size && std::all_of(declaration.children.begin() + 1, declaration.children.end(), [&](const Node* member) {
+		return !isProperty(*member) || member->has(NodeFlagAccessor) || member->has(NodeFlagStatic) || member->integerValue >= size;
 	});
 }
 
@@ -413,8 +434,13 @@ public:
 	/// <summary>解析する。</summary>
 	void run()
 	{
+		// 同じ名前の定義を、利用者のソースの誤りとして報告するために、組み込みクラスを先に登録する
+		visiblePackages_.resize(sources_.size());
+		sourceIndex_ = sources_.size() - 1;
+		collectDeclarations();
+		exception_ = packages_.at(builtinPackage).at(exceptionClassName)->node;
 		collectReferences();
-		for (sourceIndex_ = 0; sourceIndex_ < sources_.size(); ++sourceIndex_) {
+		for (sourceIndex_ = 0; sourceIndex_ + 1 < sources_.size(); ++sourceIndex_) {
 			collectDeclarations();
 		}
 		resolveEnums();
@@ -645,9 +671,14 @@ private:
 		return missing;
 	}
 
-	/// <summary>別の DLL の型を、参照する DLL から探す。無い場合は Unknown を返す。</summary>
+	/// <summary>別の DLL の型を、参照する DLL または組み込みクラスから探す。無い場合は Unknown を返す。</summary>
 	Type findExternalType(const ExternalType& external) const
 	{
+		if (external.library.empty()) {
+			const std::vector<Node*>& classes = sources_.back().ast.root->children;
+			const auto found = std::find_if(classes.begin(), classes.end(), [&](const Node* node) { return node->kind == NodeKind::Class && node->text == external.name; });
+			return Type(ValueType::Class, **found);
+		}
 		for (const Reference& reference : references_) {
 			if (!isSameLibrary(reference.ast.root->text, external.library)) continue;
 			for (const Node* package : reference.ast.root->children) {
@@ -678,7 +709,7 @@ private:
 				visible.push_back(child->text);
 			}
 		}
-		visiblePackages_.push_back(std::move(visible));
+		visiblePackages_[sourceIndex_] = std::move(visible);
 
 		Package& package = packages_[packageName];
 		for (Node* child : root.children) {
@@ -1149,7 +1180,12 @@ private:
 		node.type = ValueType::Unknown;
 		std::optional<Type> type = findType(resolveAlias(node.text));
 		if (!type) {
-			const DefinitionMatch match = findVisible(node.text);
+			// パッケージ名の付いた名前は、例外の型だけに書ける
+			const size_t dot = node.text.rfind('.');
+			const bool isQualified = dot != std::string::npos;
+			const std::string_view packageName = std::string_view(node.text).substr(0, isQualified ? dot : 0);
+			const std::string_view name = std::string_view(node.text).substr(isQualified ? dot + 1 : 0);
+			const DefinitionMatch match = isQualified ? findDefinition(packageName, name) : findVisible(name);
 			if (match.isAmbiguous) {
 				reportAmbiguous(node, node.text);
 				return node.type;
@@ -1159,7 +1195,7 @@ private:
 				const Node& declaration = *match.definition->node;
 				classify(node, typeTokenKind(declaration));
 				type = declaredType(declaration);
-			} else if (!match.definition && isInternalOfVisible(node.text)) {
+			} else if (!match.definition && (isQualified ? isInternalOfReference(packageName, name) : isInternalOfVisible(name))) {
 				reportInaccessible(node, node.text);
 				return node.type;
 			}
@@ -1231,7 +1267,7 @@ private:
 	/// <summary>entrypoint の数と宣言を調べる。</summary>
 	void checkEntrypoints()
 	{
-		if (entrypoints_.empty() && options_.requireEntrypoint != 0 && !sources_.empty()) {
+		if (entrypoints_.empty() && options_.requireEntrypoint != 0 && !sources_.front().isBuiltin) {
 			// 対応する位置が無いので、最初のソースの先頭とする
 			sourceIndex_ = 0;
 			report(ErrorCode::MissingEntrypoint, {}, "entrypoint 関数がありません");
@@ -1264,6 +1300,11 @@ private:
 		scopes_.clear();
 		scopes_.emplace_back();
 		loops_.clear();
+		pendingExits_.clear();
+		finallyLoops_.clear();
+		catches_.clear();
+		moves_.clear();
+		tryDepth_ = 0;
 		assignments_ = {};
 		state_ = {};
 		exitState_ = { false, {} };
@@ -1296,7 +1337,7 @@ private:
 		const Flow flow = checkBlock(block, function.returnType);
 		if (flow.kind == FlowKind::Value) {
 			checkReturnValue(*block.children.back(), flow.type);
-		} else if (function.returnType != ValueType::None && flow.kind != FlowKind::Return && flow.kind != FlowKind::Endless) {
+		} else if (function.returnType != ValueType::None && !endsPath(flow.kind)) {
 			// 最後の文の位置とする。文が無い場合は閉じかっこの位置
 			const SourcePosition& position = block.children.empty() ? block.namePosition : block.children.back()->position;
 			report(ErrorCode::MissingReturnValue, position, "戻り値の型がある関数の末尾に、値がありません");
@@ -1516,6 +1557,11 @@ private:
 		case NodeKind::Return:
 			checkReturn(node);
 			return { FlowKind::Return };
+		case NodeKind::Throw:
+			checkThrow(node);
+			return { FlowKind::Throw };
+		case NodeKind::Try:
+			return checkTry(node, expected);
 		case NodeKind::Error:
 			return { FlowKind::Value, ValueType::Unknown };
 		default:
@@ -1658,7 +1704,7 @@ private:
 		return branches;
 	}
 
-	/// <summary>関数の中で代入または交換をしている変数を集める。繰り返しを調べる前に、その中で変わる変数を知るために使う。</summary>
+	/// <summary>関数の中で代入または交換をしている変数を集める。繰り返しや try を調べる前に、その中で変わる変数を知るために使う。</summary>
 	/// <remarks>構文木が深い場合があるので、再帰を使わない。</remarks>
 	void collectAssignments(Node& body)
 	{
@@ -1670,11 +1716,11 @@ private:
 			stack.pop_back();
 			if (!node) continue;
 			if (step == Step::Begin) {
-				assignments_.loops[node].first = count;
+				assignments_.ranges[node].first = count;
 				continue;
 			}
 			if (step == Step::End) {
-				assignments_.loops[node].second = count;
+				assignments_.ranges[node].second = count;
 				continue;
 			}
 			if (node->kind == NodeKind::Assignment || node->kind == NodeKind::Swap) {
@@ -1683,24 +1729,29 @@ private:
 					if (target.kind == NodeKind::Name) assignments_.names[target.text].push_back(count++);
 				}
 			}
-			const bool isLoop = node->kind == NodeKind::While || node->kind == NodeKind::Loop || node->kind == NodeKind::For;
-			if (isLoop) stack.emplace_back(node, Step::End);
+			const bool isTry = node->kind == NodeKind::Try;
+			const bool hasRange = isTry || node->kind == NodeKind::While || node->kind == NodeKind::Loop || node->kind == NodeKind::For
+				|| node->kind == NodeKind::Catch || node->kind == NodeKind::Finally;
+			if (hasRange && !isTry) stack.emplace_back(node, Step::End);
 			for (size_t i = node->children.size(); i > 0; --i) {
 				// for の初期化は 1 回だけなので、繰り返す範囲に含めない
-				if (isLoop && node->kind == NodeKind::For && i == 1) stack.emplace_back(node, Step::Begin);
+				if (node->kind == NodeKind::For && i == 1) stack.emplace_back(node, Step::Begin);
+				if (isTry && i == 1) stack.emplace_back(node, Step::End);
 				stack.emplace_back(node->children[i - 1], Step::Visit);
 			}
-			if (isLoop && node->kind != NodeKind::For) stack.emplace_back(node, Step::Begin);
+			if (hasRange && node->kind != NodeKind::For) stack.emplace_back(node, Step::Begin);
 		}
 	}
 
-	/// <summary>繰り返しの始まりで、その中で代入または交換をする変数を、null でないことを確認していない状態にする。</summary>
-	void forgetAssigned(const Node& loop)
+	/// <summary>繰り返しや try などの中で代入または交換をする変数を、null でないことを確認していない状態にする。</summary>
+	/// <param name="state">変更する状態。</param>
+	/// <param name="range">繰り返しの文・Try・Catch・Finally。Try の場合は、try ブロックだけを対象にする。</param>
+	void forgetAssigned(FlowState& state, const Node& range) const
 	{
-		if (state_.confirmed.empty()) return;
-		const auto found = assignments_.loops.find(&loop);
-		std::erase_if(state_.confirmed, [&](const auto& item) {
-			if (found == assignments_.loops.end()) return true;
+		if (state.confirmed.empty()) return;
+		const auto found = assignments_.ranges.find(&range);
+		std::erase_if(state.confirmed, [&](const auto& item) {
+			if (found == assignments_.ranges.end()) return true;
 			const auto name = assignments_.names.find(item.first->text);
 			if (name == assignments_.names.end()) return false;
 			const auto [first, last] = found->second;
@@ -1730,7 +1781,7 @@ private:
 	{
 		for (const auto& [declaration, item] : state_.items) {
 			if (!state_.isReachable || start.items.contains(declaration)) continue;
-			report(ErrorCode::MoveInLoop, item.position, "'" + declaration->text + "' の所有権を移したまま、次の繰り返しに進むことがあります");
+			report(ErrorCode::MoveInLoop, item.position, ownerName(*declaration) + " の所有権を移したまま、次の繰り返しに進むことがあります");
 			// 同じ原因のエラーを、繰り返しの後で報告しない
 			exit.items.erase(declaration);
 			loop.breakState.items.erase(declaration);
@@ -1741,7 +1792,7 @@ private:
 	/// <summary>while 文を調べる。</summary>
 	void checkWhile(Node& node)
 	{
-		forgetAssigned(node);
+		forgetAssigned(state_, node);
 		const FlowState start = state_;
 		Branches branches = checkCondition(*node.children[0]);
 		state_ = std::move(branches.whenTrue);
@@ -1752,7 +1803,7 @@ private:
 	/// <summary>loop 文を調べる。</summary>
 	Flow checkLoop(Node& node)
 	{
-		forgetAssigned(node);
+		forgetAssigned(state_, node);
 		const FlowState start = state_;
 		Loop loop = checkLoopBody(*node.children[0]);
 		const bool hasBreak = loop.hasBreak;
@@ -1779,7 +1830,7 @@ private:
 				checkDiscarded(*initializer);
 			}
 		}
-		forgetAssigned(node);
+		forgetAssigned(state_, node);
 		const FlowState start = state_;
 		FlowState exit{ false, {} };
 		if (node.children[1]) {
@@ -1800,15 +1851,33 @@ private:
 		if (loops_.empty()) {
 			report(ErrorCode::JumpOutsideLoop, node.position, std::string(isBreak ? "break" : "continue") + " が繰り返しの中にありません");
 		} else {
-			Loop& loop = loops_.back();
-			loop.hasBreak = loop.hasBreak || isBreak;
-			FlowState state = state_;
-			leaveScope(state, loop.scope);
-			FlowState& target = isBreak ? loop.breakState : loop.continueState;
-			target = join(std::move(target), std::move(state));
+			loops_.back().hasBreak = loops_.back().hasBreak || isBreak;
+			if (!finallyLoops_.empty() && finallyLoops_.back() == loops_.size()) {
+				report(ErrorCode::JumpFromFinally, node.position, std::string("finally の外の繰り返しに対する ") + (isBreak ? "break" : "continue") + " は書けません");
+			} else {
+				addJump(isBreak, state_);
+			}
 		}
 		state_.isReachable = false;
 		return { isBreak ? FlowKind::Break : FlowKind::Continue };
+	}
+
+	/// <summary>break または continue で最も内側の繰り返しに進む状態を加える。途中に finally がある場合は、それを調べ終わるまで保留する。</summary>
+	void addJump(bool isBreak, FlowState state)
+	{
+		Loop& loop = loops_.back();
+		const bool isPending = !pendingExits_.empty() && pendingExits_.back().loopDepth == loops_.size();
+		FlowState& target = isPending ? (isBreak ? pendingExits_.back().breakState : pendingExits_.back().continueState) : (isBreak ? loop.breakState : loop.continueState);
+		leaveScope(state, loop.scope);
+		target = join(std::move(target), std::move(state));
+	}
+
+	/// <summary>コンストラクタの return の状態を加える。途中に finally がある場合は、それを調べ終わるまで保留する。</summary>
+	void addReturn(const FlowState& state)
+	{
+		if (body_ != BodyKind::Constructor) return;
+		FlowState& target = pendingExits_.empty() ? exitState_ : pendingExits_.back().returnState;
+		target = join(std::move(target), state);
 	}
 
 	/// <summary>return 文を調べる。</summary>
@@ -1819,8 +1888,234 @@ private:
 		} else if (function_->returnType != ValueType::None) {
 			report(ErrorCode::MissingReturnValue, node.position, "戻り値の型がある関数の return に、値がありません");
 		}
-		if (body_ == BodyKind::Constructor) exitState_ = join(std::move(exitState_), state_);
+		if (!finallyLoops_.empty()) {
+			report(ErrorCode::JumpFromFinally, node.position, "finally の中に return は書けません");
+		} else {
+			addReturn(state_);
+		}
 		state_.isReachable = false;
+	}
+
+	/// <summary>throw 文を調べる。</summary>
+	void checkThrow(Node& node)
+	{
+		if (Node* const type = node.children[1]) resolveExceptionType(*type);
+		if (Node* const value = node.children[0]) {
+			checkThrownValue(*value, node.children[1]);
+		} else if (catches_.empty() || !catches_.back()) {
+			report(ErrorCode::RethrowOutsideCatch, node.position, "式のない throw は、catch ブロックの中だけで使えます");
+		} else {
+			// 捕捉した例外の所有権を移すものとして扱う
+			const auto& [caught, scope] = *catches_.back();
+			node.declaration = caught;
+			if (state_.isReachable && state_.items.contains(caught)) {
+				report(ErrorCode::UsedAfterMove, node.position, "捕捉した例外は、所有権を移した後なので、もう一度送出できません");
+			}
+			moveOwner(*caught, { node.position, scope });
+		}
+		state_.isReachable = false;
+	}
+
+	/// <summary>throw で送出する式を調べる。</summary>
+	/// <param name="value">式。</param>
+	/// <param name="type">throw に指定した型。省略した場合は nullptr。</param>
+	void checkThrownValue(Node& value, const Node* type)
+	{
+		const bool isNewWithoutType = !type && withoutParentheses(value).kind == NodeKind::New;
+		if (isNewWithoutType) {
+			report(ErrorCode::NewTypeUnknown, value.position, "生成する例外クラスが決まりません。throw<型名> new(...) と書きます");
+		}
+		const Type thrown = checkValue(value, type ? type->type : isNewWithoutType ? Type(ValueType::Unknown) : Type());
+		if (thrown == ValueType::Unknown) return;
+		if (!isException(withoutNull(thrown))) {
+			reportNotException(value.position, thrown);
+			return;
+		}
+		if (thrown.isNullable) {
+			Node& inner = withoutParentheses(value);
+			reportPossiblyNull(value.position, inner.kind == NodeKind::Move ? *inner.children[0] : inner);
+			return;
+		}
+		checkReceiver(value, Receiver::OwnerVariable);
+	}
+
+	/// <summary>throw または catch に指定した型を決める。例外クラスでない場合は報告し、Unknown にする。</summary>
+	void resolveExceptionType(Node& node)
+	{
+		const Type type = resolveType(node);
+		if (type == ValueType::Unknown || isException(type)) return;
+		reportNotException(node.position, type);
+		node.type = ValueType::Unknown;
+	}
+
+	/// <summary>Exception またはその派生クラスかどうかを返す。</summary>
+	bool isException(Type type) const
+	{
+		return type.kind == ValueType::Class && isSameOrDerived(*type.declaration, *exception_);
+	}
+
+	/// <summary>例外クラスではない型を、例外として使っていることを報告する。</summary>
+	void reportNotException(const SourcePosition& position, Type type)
+	{
+		report(ErrorCode::NotException, position, "型 " + quoted(type) + " は、system.Exception でもその派生クラスでもないので、例外として使えません");
+	}
+
+	/// <summary>try 文または try 式を調べる。</summary>
+	/// <param name="node">Try のノード。</param>
+	/// <param name="expected">try の値を受け取る型。決まらない場合は None。</param>
+	Flow checkTry(Node& node, Type expected)
+	{
+		const DepthGuard guard(depth_);
+		Node& block = *node.children[0];
+		Node* const last = node.children.back();
+		Node* const cleanup = last->kind == NodeKind::Finally ? last : nullptr;
+		++tryDepth_;
+		if (cleanup) pendingExits_.push_back(PendingExits{ loops_.size() });
+
+		// catch の始まりの状態。try ブロックのどこで例外が発生してもよいように、始まりの状態に、途中で移した所有権を加える
+		FlowState handler = state_;
+		moves_.emplace_back();
+		const Flow flow = checkBlock(block, expected);
+		addMoves(handler);
+		forgetAssigned(handler, node);
+		FlowState cleanupState = handler;
+		FlowState end = std::move(state_);
+
+		const bool hasValue = flow.kind == FlowKind::Value;
+		bool endsAllPaths = endsPath(flow.kind);
+		std::vector<Type> caughtTypes;
+		for (size_t i = 1; i < node.children.size(); ++i) {
+			Node& clause = *node.children[i];
+			if (clause.kind != NodeKind::Catch) continue;
+			checkCaughtType(clause, caughtTypes);
+			state_ = handler;
+			moves_.emplace_back();
+			const Flow caught = checkCatch(clause);
+			addMoves(cleanupState);
+			forgetAssigned(cleanupState, clause);
+			endsAllPaths = endsAllPaths && endsPath(caught.kind);
+			if (hasValue && flow.type != ValueType::Unknown && caught.kind == FlowKind::None) {
+				report(ErrorCode::CatchWithoutExit, clause.position, "値を返す try の catch は、return・break・continue・throw などで終える必要があります");
+			}
+			end = join(std::move(end), std::move(state_));
+		}
+
+		state_ = std::move(end);
+		if (cleanup) checkFinally(*cleanup, std::move(cleanupState));
+		--tryDepth_;
+		if (!hasValue) return { endsAllPaths ? FlowKind::Endless : FlowKind::None };
+		node.type = flow.type;
+		valueNode(block).convertedType = flow.type;
+		return flow;
+	}
+
+	/// <summary>最も内側の try ブロックまたは catch の中で移した所有権を、状態に加える。外側の try にも引き継ぐ。</summary>
+	/// <param name="state">catch または finally の始まりの状態。</param>
+	void addMoves(FlowState& state)
+	{
+		std::map<const Node*, Unusable> moved = std::move(moves_.back());
+		moves_.pop_back();
+		// 中で宣言した変数は、もう使えない
+		std::erase_if(moved, [&](const auto& item) { return item.second.scope >= scopes_.size(); });
+		state.items.insert(moved.begin(), moved.end());
+		if (!moves_.empty()) moves_.back().merge(moved);
+	}
+
+	/// <summary>catch の型を決め、前の catch で必ず捕捉されないことを調べる。</summary>
+	/// <param name="node">Catch のノード。</param>
+	/// <param name="caughtTypes">前の catch の型。この catch の型を加える。</param>
+	void checkCaughtType(Node& node, std::vector<Type>& caughtTypes)
+	{
+		if (Node* const type = node.children[0]) {
+			resolveExceptionType(*type);
+			node.type = type->type;
+		} else {
+			node.type = Type(ValueType::Class, *exception_);
+		}
+		if (node.type == ValueType::Unknown) return;
+		const auto found = std::find_if(caughtTypes.begin(), caughtTypes.end(), [&](Type type) { return isSameOrDerived(*node.type.declaration, *type.declaration); });
+		if (found != caughtTypes.end()) {
+			report(ErrorCode::UnreachableCatch, node.position, "前にある " + quoted(*found) + " の catch が必ず捕捉するので、この catch は実行されません");
+		}
+		caughtTypes.push_back(node.type);
+	}
+
+	/// <summary>catch の変数と本体を調べる。</summary>
+	Flow checkCatch(Node& node)
+	{
+		beginScope({});
+		const size_t scope = scopes_.size() - 1;
+		if (!node.text.empty()) {
+			if (findLocal(node.text)) reportDuplicateVariable(node);
+			scopes_.back().locals.insert_or_assign(node.text, Local{ &node, node.type, true, false, scope });
+		}
+		catches_.push_back(std::pair<const Node*, size_t>(&node, scope));
+		const Flow flow = checkBlock(*node.children[1]);
+		catches_.pop_back();
+		endScope();
+		checkNoValue(*node.children[1], flow, "catch");
+		return flow;
+	}
+
+	/// <summary>finally の本体を調べ、finally を通るすべての経路の状態に、本体による変化を加える。</summary>
+	/// <param name="node">Finally のノード。</param>
+	/// <param name="start">本体の始まりの状態。state_ は、正常に進む経路の状態。</param>
+	void checkFinally(Node& node, FlowState start)
+	{
+		PendingExits exits = std::move(pendingExits_.back());
+		pendingExits_.pop_back();
+		FlowState normal = std::move(state_);
+		const std::map<const Node*, Unusable> before = start.items;
+		state_ = std::move(start);
+
+		finallyLoops_.push_back(loops_.size());
+		catches_.push_back(std::nullopt); // 外側の catch の例外は、送出できない
+		moves_.emplace_back();
+		const Flow flow = checkBlock(*node.children[0]);
+		checkNoValue(*node.children[0], flow, "finally");
+		const std::map<const Node*, Unusable> moved = moves_.back();
+		FlowState ignored;
+		addMoves(ignored);
+		catches_.pop_back();
+		finallyLoops_.pop_back();
+
+		const FlowState end = std::move(state_);
+		const auto apply = [&](FlowState state) {
+			state.isReachable = state.isReachable && end.isReachable;
+			// finally の中で、必ず代入または初期化したもの
+			std::erase_if(state.items, [&](const auto& item) { return before.contains(item.first) && !end.items.contains(item.first); });
+			for (const auto& item : end.items) {
+				if (moved.contains(item.first)) state.items.insert(item);
+			}
+			forgetAssigned(state, node);
+			state.confirmed.insert(end.confirmed.begin(), end.confirmed.end());
+			return state;
+		};
+		state_ = apply(std::move(normal));
+		if (!loops_.empty()) {
+			addJump(true, apply(std::move(exits.breakState)));
+			addJump(false, apply(std::move(exits.continueState)));
+		}
+		addReturn(apply(std::move(exits.returnState)));
+	}
+
+	/// <summary>catch または finally の本体が、値で終わっていないことを調べる。</summary>
+	/// <param name="block">本体。</param>
+	/// <param name="flow">本体の終わり方。</param>
+	/// <param name="name">catch または finally。</param>
+	void checkNoValue(const Node& block, const Flow& flow, const std::string& name)
+	{
+		if (flow.kind != FlowKind::Value || flow.type == ValueType::Unknown) return;
+		report(ErrorCode::HandlerValue, block.children.back()->position, name + " は値を返せません。値を使わない場合は、式の後に ';' を付けます");
+	}
+
+	/// <summary>try 式の型を返す。</summary>
+	Type tryExpressionType(Node& node, Type expected)
+	{
+		const Flow flow = checkTry(node, expected);
+		if (flow.kind == FlowKind::Value) return flow.type;
+		report(ErrorCode::TryWithoutValue, node.position, "値を返さない try を、式の中で値として使っています");
+		return ValueType::Unknown;
 	}
 
 	/// <summary>if 文または if 式を調べる。</summary>
@@ -1849,7 +2144,8 @@ private:
 		Flow elseFlow = isElseIf ? checkIf(*elseBody, false, expected) : checkBody(*elseBody, expected);
 		state_ = join(std::move(state_), std::move(other));
 		const FlowKind elseExit = isElseIf ? elseFlow.uniformExit : elseFlow.kind;
-		if (isExit(thenFlow.kind) && thenFlow.kind == elseExit) {
+		// 分岐ごとに違う例外を送出することがあるので、throw だけは揃っていてもよい
+		if (isExit(thenFlow.kind) && thenFlow.kind != FlowKind::Throw && thenFlow.kind == elseExit) {
 			if (!isHead) return { FlowKind::None, ValueType::None, elseExit };
 			report(ErrorCode::UniformIfExit, node.position,
 				"if のすべての分岐が同じ文で終わっています。if の後に 1 つだけ書いてください");
@@ -1901,7 +2197,7 @@ private:
 		return { FlowKind::Value, node.type };
 	}
 
-	/// <summary>値を返す if の本体で、値になるノードを返す。</summary>
+	/// <summary>値を返す if の本体または try ブロックで、値になるノードを返す。</summary>
 	static Node& valueNode(Node& body)
 	{
 		return body.kind == NodeKind::Block ? *body.children.back() : body;
@@ -1913,6 +2209,7 @@ private:
 		Node& node = withoutParentheses(value);
 		if (node.kind == NodeKind::Block) return !node.children.empty() && isNullValue(*node.children.back());
 		if (isIf(node)) return node.children[2] && isNullValue(*node.children[1]) && isNullValue(*node.children[2]);
+		if (node.kind == NodeKind::Try) return isNullValue(*node.children[0]);
 		return node.kind == NodeKind::NullLiteral;
 	}
 
@@ -1930,6 +2227,8 @@ private:
 		} else if (isIf(value)) {
 			setNullType(*value.children[1], type);
 			setNullType(*value.children[2], type);
+		} else if (value.kind == NodeKind::Try) {
+			setNullType(*value.children[0], type);
 		}
 	}
 
@@ -1976,6 +2275,9 @@ private:
 			checkReceiver(*node.children[1], receiver, blocks);
 			if (node.children[2]) checkReceiver(*node.children[2], receiver, blocks);
 			blocks.pop_back();
+			return;
+		case NodeKind::Try:
+			checkReceiver(*node.children[0], receiver, blocks);
 			return;
 		case NodeKind::New:
 		case NodeKind::ArrayLiteral:
@@ -2101,8 +2403,23 @@ private:
 			return type;
 		}
 		const Local* const local = isProperty(declaration) ? nullptr : findLocal(target.text);
-		state_.items.insert_or_assign(&declaration, Unusable{ node.namePosition, local ? local->scope : 0 });
+		moveOwner(declaration, { node.namePosition, local ? local->scope : 0 });
 		return type;
+	}
+
+	/// <summary>所有者を、所有権を移した状態にする。try の中では、移したことを catch と finally のために記録する。</summary>
+	/// <param name="declaration">変数・引数・プロパティ・Catch。</param>
+	/// <param name="item">移した位置と、変数の有効範囲。</param>
+	void moveOwner(const Node& declaration, const Unusable& item)
+	{
+		state_.items.insert_or_assign(&declaration, item);
+		if (!moves_.empty() && state_.isReachable) moves_.back().insert_or_assign(&declaration, item);
+	}
+
+	/// <summary>メッセージに書く、所有者の名前を返す。</summary>
+	static std::string ownerName(const Node& declaration)
+	{
+		return declaration.text.empty() ? "捕捉した例外" : "'" + declaration.text + "'";
 	}
 
 	/// <summary>プロパティまたはメソッドの参照が、自己アクセスかどうかを返す。</summary>
@@ -2826,6 +3143,8 @@ private:
 			return castType(node);
 		case NodeKind::IfExpression:
 			return ifExpressionType(node, expected);
+		case NodeKind::Try:
+			return tryExpressionType(node, expected);
 		case NodeKind::StructInitializer:
 			return structInitializerType(node, expected);
 		case NodeKind::This:
@@ -3011,7 +3330,7 @@ private:
 			return { node.type, nullptr, rootOf(node) };
 		}
 		const Node* const declaration = storage->kind == NodeKind::Name || storage->kind == NodeKind::Member ? storage->declaration : nullptr;
-		if (!declaration || (!isProperty(*declaration) && declaration->kind != NodeKind::Variable && declaration->kind != NodeKind::Parameter)) {
+		if (!declaration || (!isProperty(*declaration) && declaration->kind != NodeKind::Variable && declaration->kind != NodeKind::Parameter && declaration->kind != NodeKind::Catch)) {
 			reportNotAssignable(node);
 			return {};
 		}
@@ -3071,7 +3390,13 @@ private:
 			reportReadonly(node, property);
 			return false;
 		}
-		if (isSelf && body_ == BodyKind::Constructor && isOwnMember(property)) return true;
+		if (isSelf && body_ == BodyKind::Constructor && isOwnMember(property)) {
+			if (tryDepth_ != 0) {
+				// 2 回代入されることがある
+				report(ErrorCode::ReadonlyInitializationInTry, node.position, "readonly のプロパティ '" + property.text + "' は、try 文の中では初期化できません。変数で受け取り、try 文の後で代入してください");
+			}
+			return true;
+		}
 		report(ErrorCode::ReadonlyInitialization, node.position, "readonly のプロパティ '" + property.text + "' に代入できるのは、自分のクラスのコンストラクタの本体だけです");
 		return false;
 	}
@@ -3563,6 +3888,7 @@ private:
 	std::map<std::string_view, std::unordered_map<std::string_view, ReferencedDefinition>, std::less<>> referencedPackages_;
 	std::vector<std::vector<std::string_view>> visiblePackages_;
 	std::vector<const Definition*> entrypoints_;
+	const Node* exception_ = nullptr; // 組み込みの Exception の宣言
 
 	// 処理中のソースと関数の状態
 	size_t sourceIndex_ = 0;
@@ -3571,6 +3897,11 @@ private:
 	BodyKind body_ = BodyKind::Function;
 	std::vector<Scope> scopes_;
 	std::vector<Loop> loops_;
+	std::vector<PendingExits> pendingExits_; // 調べている try ブロックまたは catch を囲む、finally のある try
+	std::vector<size_t> finallyLoops_; // 調べている finally ごとの、それを囲む繰り返しの数
+	std::vector<std::optional<std::pair<const Node*, size_t>>> catches_; // 調べている Catch と、その変数の有効範囲の番号。finally の中では空を積む
+	std::vector<std::map<const Node*, Unusable>> moves_; // 調べている try ブロック・catch・finally ごとの、その中で移した所有権
+	int tryDepth_ = 0; // 調べている位置を囲む try の数
 	FlowState state_;
 	FlowState exitState_; // コンストラクタの、すべての return を合わせた状態
 	const Node* initializationTarget_ = nullptr; // 元の値を読まずに代入する対象

@@ -42,6 +42,30 @@ bool hasUnknownType(const yca::INode& parameters)
 	return false;
 }
 
+/// <summary>浮動小数点型かどうかを返す。</summary>
+bool isFloating(yca::ValueType type)
+{
+	return type == yca::ValueType::Float || type == yca::ValueType::Double;
+}
+
+/// <summary>例外が発生することがある文または演算かどうかを返す。オブジェクトと配列の生成は含まない。</summary>
+bool canThrow(const yca::INode& node)
+{
+	switch (node.getKind()) {
+	case yca::NodeKind::Throw:
+	case yca::NodeKind::Try:
+		return true;
+	case yca::NodeKind::Binary:
+		return textOf(node) == "/" && !isFloating(node.getType());
+	case yca::NodeKind::Assignment:
+		return textOf(node) == "/=" && !isFloating(node.getType());
+	case yca::NodeKind::Cast:
+		return !isFloating(node.getType()) && isFloating(node.getChild(1)->getConvertedType());
+	default:
+		return false;
+	}
+}
+
 } // namespace
 
 std::string_view textOf(const yca::INode& node)
@@ -190,11 +214,21 @@ std::string_view primitiveTypeName(yca::ValueType type)
 	throw FatalError(ExitCode::InternalError, "内部エラーが発生しました（名前を記録できない型です）");
 }
 
-Program::Program(std::vector<const yca::INode*> sources, const std::vector<const yca::INode*>& references) : sources_(std::move(sources))
+Program::Program(std::vector<const yca::INode*> sources, const std::vector<const yca::INode*>& references, const yca::INode& builtin)
+	: sources_(std::move(sources)), builtin_(builtin)
 {
 	// EXE の開始位置の処理が使う
 	imports_["kernel32.dll"].emplace("ExitProcess", false);
 	std::vector<const yca::INode*> classes;
+	std::string_view builtinPackage;
+	for (uint32_t i = 0; i < builtin.getChildCount(); ++i) {
+		const yca::INode& child = *builtin.getChild(i);
+		if (child.getKind() == yca::NodeKind::PackageDeclaration) builtinPackage = textOf(child);
+		if (child.getKind() != yca::NodeKind::Class) continue;
+		typeOwners_.emplace(&child, TypeOwner{ {}, builtinPackage });
+		builtinClasses_.push_back(&child);
+		classes.push_back(&child);
+	}
 	for (const yca::INode* source : sources_) {
 		std::string prefix;
 		std::string_view package;
@@ -219,9 +253,11 @@ Program::Program(std::vector<const yca::INode*> sources, const std::vector<const
 			case yca::NodeKind::Class:
 				typeOwners_.emplace(&child, TypeOwner{ {}, package });
 				classes.push_back(&child);
+				usesExceptions_ = true;
 				break;
 			case yca::NodeKind::Interface:
 				typeOwners_.emplace(&child, TypeOwner{ {}, package });
+				usesExceptions_ = true;
 				addInterface(child);
 				break;
 			default:
@@ -233,10 +269,28 @@ Program::Program(std::vector<const yca::INode*> sources, const std::vector<const
 	for (const yca::INode* declaration : classes) addMembers(*declaration);
 	for (const yca::INode* reference : references) addReference(*reference);
 	for (const yca::INode* declaration : classes) addClass(*declaration, {});
-	usesArrays_ = findArray();
-	if (usesClasses_ || usesArrays_) {
-		for (const char* name : { "GetProcessHeap", "HeapAlloc", "HeapFree" }) imports_["kernel32.dll"].emplace(name, false);
+	scanSources();
+	// 別の DLL の関数からは、例外が伝わることがある
+	usesExceptions_ = usesExceptions_ || usesArrays_ || !references.empty();
+	if (usesExceptions_) {
+		for (const char* name : { "GetProcessHeap", "HeapAlloc", "HeapFree", "RaiseException", "RaiseFailFastException", exceptionHandlerName }) imports_["kernel32.dll"].emplace(name, false);
 	}
+}
+
+uint32_t Program::builtinIdentifierOf(const yca::INode& declaration) const
+{
+	const auto found = std::find(builtinClasses_.begin(), builtinClasses_.end(), &declaration);
+	return found == builtinClasses_.end() ? 0 : static_cast<uint32_t>(found - builtinClasses_.begin()) + 1;
+}
+
+std::string Program::importedTypeSymbolOf(const yca::INode& declaration) const
+{
+	return importSymbol(toLower(ownerOf(declaration).library), declaredNameOf(declaration) + "$$type");
+}
+
+void Program::importTypeOf(const yca::INode& declaration)
+{
+	imports_[toLower(ownerOf(declaration).library)].emplace(declaredNameOf(declaration) + "$$type", true);
 }
 
 std::string Program::declaredNameOf(const yca::INode& declaration) const
@@ -267,18 +321,19 @@ std::string Program::symbolTypeNameOf(const yca::INode& parameter) const
 	return (element.isConstant() ? "const." : "") + typeNameOf(element) + "[]";
 }
 
-bool Program::findArray() const
+void Program::scanSources()
 {
 	std::vector<const yca::INode*> stack(sources_.begin(), sources_.end());
 	while (!stack.empty()) {
 		const yca::INode& node = *stack.back();
 		stack.pop_back();
-		if (node.getType() == yca::ValueType::Array) return true;
+		if (node.getType() == yca::ValueType::Array) usesArrays_ = true;
+		if (canThrow(node)) usesExceptions_ = true;
+		if (node.getKind() == yca::NodeKind::Catch && node.getTypeDeclaration() && isImportedClass(*node.getTypeDeclaration())) importTypeOf(*node.getTypeDeclaration());
 		for (uint32_t i = 0; i < node.getChildCount(); ++i) {
 			if (node.getChild(i)) stack.push_back(node.getChild(i));
 		}
 	}
-	return false;
 }
 
 const yca::INode* Program::findDeclared(const yca::INode& declaration, std::string_view name) const
@@ -391,7 +446,6 @@ std::vector<TableFunction> Program::tableOf(const yca::INode& declaration, const
 
 void Program::addInterface(const yca::INode& declaration)
 {
-	usesClasses_ = true;
 	auto& members = members_[&declaration];
 	// 先頭には、オブジェクトの先頭までの距離と、継承元のインタフェースの位置がある
 	uint32_t index = 1 + static_cast<uint32_t>(interfacesOf(declaration).size());
@@ -427,7 +481,6 @@ void Program::addMembers(const yca::INode& declaration)
 
 void Program::addClass(const yca::INode& declaration, const std::string& library)
 {
-	usesClasses_ = true;
 	const std::string prefix = declaredNameOf(declaration) + "$";
 	// インタフェースの実装は、参照できないメンバーでも、派生クラスの表に入れることがある
 	const auto add = [&](const yca::INode& node, const std::string& name, bool isData, bool isRequired = false) {
@@ -452,6 +505,7 @@ void Program::addClass(const yca::INode& declaration, const std::string& library
 			const std::string drop = declaredNameOf(*base) + "$$drop";
 			imports_[baseLibrary].emplace(drop, false);
 			symbols_.emplace(base, importSymbol(baseLibrary, drop));
+			importTypeOf(*base);
 		}
 	}
 	for (uint32_t i = 1; i < declaration.getChildCount(); ++i) {

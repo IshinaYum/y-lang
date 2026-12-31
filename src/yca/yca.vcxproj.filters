@@ -18,6 +18,9 @@
     <ClInclude Include="ast.h">
       <Filter>ヘッダー ファイル</Filter>
     </ClInclude>
+    <ClInclude Include="builtin.h">
+      <Filter>ヘッダー ファイル</Filter>
+    </ClInclude>
     <ClInclude Include="diagnostics.h">
       <Filter>ヘッダー ファイル</Filter>
     </ClInclude>

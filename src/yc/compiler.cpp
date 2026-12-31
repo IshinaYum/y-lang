@@ -205,7 +205,9 @@ void build(const CommandLine& commandLine, const std::vector<std::wstring>& sour
 	for (size_t i = 0; i < referenceCount; ++i) {
 		check(result.getReferenceRoot(static_cast<uint32_t>(i), &references[i]));
 	}
-	const Program program(std::move(roots), references);
+	const yca::INode* builtin = nullptr;
+	check(result.getBuiltinRoot(&builtin));
+	const Program program(std::move(roots), references, *builtin);
 	const std::string metadata = createMetadata(program);
 
 	const std::filesystem::path output = absolutePath(outputPath(commandLine));

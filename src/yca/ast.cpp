@@ -73,6 +73,10 @@ std::string_view kindName(NodeKind kind)
 	case NodeKind::Swap: return "Swap";
 	case NodeKind::NullLiteral: return "NullLiteral";
 	case NodeKind::NullTest: return "NullTest";
+	case NodeKind::Throw: return "Throw";
+	case NodeKind::Try: return "Try";
+	case NodeKind::Catch: return "Catch";
+	case NodeKind::Finally: return "Finally";
 	case NodeKind::Interface: return "Interface";
 	case NodeKind::InterfaceMethod: return "InterfaceMethod";
 	case NodeKind::InterfaceProperty: return "InterfaceProperty";

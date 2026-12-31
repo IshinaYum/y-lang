@@ -181,7 +181,8 @@ void writeImportLibrary(const std::string& library, const ImportedNames& names, 
 	std::vector<llvm::object::COFFShortExport> exports;
 	for (const auto& [name, isData] : names) {
 		llvm::object::COFFShortExport& item = exports.emplace_back();
-		item.Name = Program::importSymbol(library, name);
+		// LLVM が名前で例外処理の方式を判断するので、この関数だけは名前を変えない
+		item.Name = name == exceptionHandlerName ? name : Program::importSymbol(library, name);
 		item.ExportAs = name;
 		item.Data = isData;
 	}

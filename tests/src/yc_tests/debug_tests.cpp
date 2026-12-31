@@ -2,6 +2,8 @@
 #include "pch.h"
 
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 
@@ -23,8 +25,14 @@ namespace {
 // PDB で RSP を表す番号（cvconst.h の CV_AMD64_RSP）
 constexpr ULONG rspRegister = 335;
 
-// 7 行目の除算で異常終了する。ソースの行番号をテストで使う
-constexpr std::string_view trapProgram =
+// PDB で RBP を表す番号（CV_AMD64_RBP）。例外で破棄するものがある関数の変数は、RBP からの位置になる
+constexpr ULONG rbpRegister = 334;
+
+// y-lang の例外を表す、Windows の例外コード
+constexpr DWORD exceptionCode = 0xE0594C58;
+
+// 7 行目の除算で例外が発生する。ソースの行番号をテストで使う
+constexpr std::string_view throwProgram =
 	"package t;\n"
 	"internal func divide(a: int32, b: int32, text: string8): int32 {\n"
 	"	var big: int64 = 5000000000i64;\n"
@@ -189,9 +197,10 @@ private:
 	DWORD64 base_;
 };
 
-/// <summary>プログラムをデバッガーとして起動し、不正な命令で止まったときに処理を呼ぶ。</summary>
+/// <summary>プログラムをデバッガーとして起動し、y-lang の例外が発生したときに処理を呼ぶ。</summary>
+/// <param name="count">何回目の例外で処理を呼ぶか。それまでの例外は、プログラムに処理させる。</param>
 template <typename Function>
-void debugUntilTrap(const std::filesystem::path& executable, Function&& function)
+void debugUntilThrow(const std::filesystem::path& executable, Function&& function, int count = 1)
 {
 	STARTUPINFOW startup{};
 	startup.cb = sizeof(startup);
@@ -199,7 +208,7 @@ void debugUntilTrap(const std::filesystem::path& executable, Function&& function
 	Assert::IsTrue(CreateProcessW(executable.c_str(), nullptr, nullptr, nullptr, FALSE, DEBUG_ONLY_THIS_PROCESS | CREATE_NO_WINDOW,
 		nullptr, executable.parent_path().c_str(), &startup, &process));
 	DWORD64 base = 0;
-	bool hasTrapped = false;
+	bool hasThrown = false;
 	bool hasExited = false;
 	DEBUG_EVENT event{};
 	while (!hasExited && WaitForDebugEvent(&event, 30000)) {
@@ -216,8 +225,8 @@ void debugUntilTrap(const std::filesystem::path& executable, Function&& function
 			hasExited = true;
 			break;
 		case EXCEPTION_DEBUG_EVENT:
-			if (event.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION) {
-				hasTrapped = true;
+			if (event.u.Exception.ExceptionRecord.ExceptionCode == exceptionCode && event.u.Exception.dwFirstChance != 0 && --count == 0) {
+				hasThrown = true;
 				function(process.hProcess, process.hThread, base);
 				TerminateProcess(process.hProcess, 1);
 			} else if (event.u.Exception.ExceptionRecord.ExceptionCode != EXCEPTION_BREAKPOINT) {
@@ -231,7 +240,29 @@ void debugUntilTrap(const std::filesystem::path& executable, Function&& function
 	}
 	CloseHandle(process.hThread);
 	CloseHandle(process.hProcess);
-	Assert::IsTrue(hasTrapped, L"不正な命令で止まらない");
+	Assert::IsTrue(hasThrown, L"例外が発生しない");
+}
+
+/// <summary>例外が発生したスレッドの、行の情報がある最も内側の関数の状態を返す。例外を送出する処理の関数には、行の情報が無い。</summary>
+CONTEXT contextOf(HANDLE process, HANDLE thread, const Symbols& symbols)
+{
+	CONTEXT context{};
+	context.ContextFlags = CONTEXT_FULL;
+	Assert::IsTrue(GetThreadContext(thread, &context));
+	// 例外を送出した Windows の DLL の関数も、さかのぼれるようにする
+	Assert::IsTrue(SymRefreshModuleList(process));
+	STACKFRAME64 frame{};
+	frame.AddrPC = { context.Rip, 0, AddrModeFlat };
+	frame.AddrStack = { context.Rsp, 0, AddrModeFlat };
+	frame.AddrFrame = { context.Rbp, 0, AddrModeFlat };
+	while (StackWalk64(IMAGE_FILE_MACHINE_AMD64, process, thread, &frame, &context, nullptr, SymFunctionTableAccess64, SymGetModuleBase64, nullptr)) {
+		// 戻り先のアドレスではなく、呼び出しの命令の中を指すようにする
+		if (symbols.lineAt(frame.AddrPC.Offset - 1) == 0) continue;
+		Assert::AreEqual(frame.AddrPC.Offset, context.Rip);
+		--context.Rip;
+		return context;
+	}
+	Assert::Fail(L"行の情報がある関数が無い");
 }
 
 /// <summary>止まった関数の、変数の値を読む。</summary>
@@ -244,9 +275,10 @@ Value readVariable(HANDLE process, const CONTEXT& context, const std::map<std::w
 	ULONG64 length = 0;
 	Assert::IsTrue(SymGetTypeInfo(process, symbol.ModBase, symbol.TypeIndex, TI_GET_LENGTH, &length), name);
 	Assert::AreEqual(ULONG64{ sizeof(Value) }, length, name);
-	Assert::IsTrue((symbol.Flags & SYMFLAG_REGREL) != 0 && symbol.Register == rspRegister, name);
+	Assert::IsTrue((symbol.Flags & SYMFLAG_REGREL) != 0 && (symbol.Register == rspRegister || symbol.Register == rbpRegister), name);
+	const DWORD64 base = symbol.Register == rspRegister ? context.Rsp : context.Rbp;
 	Value value{};
-	Assert::IsTrue(ReadProcessMemory(process, reinterpret_cast<const void*>(context.Rsp + symbol.Address), &value, sizeof(value), nullptr), name);
+	Assert::IsTrue(ReadProcessMemory(process, reinterpret_cast<const void*>(base + symbol.Address), &value, sizeof(value), nullptr), name);
 	return value;
 }
 
@@ -256,11 +288,11 @@ Value readVariable(HANDLE process, const CONTEXT& context, const std::map<std::w
 TEST_CLASS(DebugTests)
 {
 public:
-	/// <summary>異常終了した場所で、行・呼び出し元・変数の値が分かること。</summary>
-	TEST_METHOD(StopAtTrap)
+	/// <summary>例外が発生した場所で、行・呼び出し元・変数の値が分かること。</summary>
+	TEST_METHOD(StopAtThrow)
 	{
 		const TemporaryDirectory directory;
-		directory.write(L"main.y", trapProgram);
+		directory.write(L"main.y", throwProgram);
 		compile(L"-g main.y", directory);
 		const std::filesystem::path executable = directory.path() / L"main.exe";
 
@@ -272,10 +304,9 @@ public:
 		int64_t big = 0;
 		double inner = 0;
 		char text[3]{};
-		debugUntilTrap(executable, [&](HANDLE process, HANDLE thread, DWORD64 base) {
+		debugUntilThrow(executable, [&](HANDLE process, HANDLE thread, DWORD64 base) {
 			const Symbols symbols(process, executable, base);
-			context.ContextFlags = CONTEXT_FULL;
-			Assert::IsTrue(GetThreadContext(thread, &context));
+			context = contextOf(process, thread, symbols);
 			const auto variables = symbols.variablesAt(context.Rip);
 			for (const auto& [name, symbol] : variables) names.insert(name);
 			a = readVariable<int32_t>(process, context, variables, L"a");
@@ -347,6 +378,76 @@ public:
 		Assert::IsTrue(std::pair<DWORD, DWORD>{ 3, 32 } == symbols.checksum(directory.path() / L"src" / L"b.y"));
 	}
 
+	/// <summary>catch の変数と、finally の中で使う外側の変数・引数・this が分かること。</summary>
+	TEST_METHOD(Exceptions)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"main.y", "package t; using system;\n"
+			"internal class E: Exception { public readonly prop code: int32; public E(code: int32) { this.code = code; } }\n"
+			"internal class C {\n"
+			"	private prop number: int32 = 3;\n"
+			"	public C() { }\n"
+			"	public method run(a: int32, zero: int32) {\n"
+			"		var local: int64 = 5i64;\n"
+			"		try {\n"
+			"			throw<E> new(7);\n"
+			"		} catch (e: E) {\n"
+			"			local += e.code;\n"
+			"			CATCH\n"
+			"		} finally {\n"
+			"			const inner = a + 1;\n"
+			"			this.number += inner;\n"
+			"			local += this.number;\n"
+			"			FINALLY\n"
+			"		}\n"
+			"	}\n"
+			"}\n"
+			"public func entrypoint(): int32 { const $c: C = new(); c.run(1, 0); 0 }\n");
+		const auto readSource = [&](std::string_view inCatch, std::string_view inFinally) {
+			std::ifstream file(directory.path() / L"main.y", std::ios::binary);
+			std::string source{ std::istreambuf_iterator<char>(file), {} };
+			source.replace(source.find("CATCH"), 5, inCatch);
+			source.replace(source.find("FINALLY"), 7, inFinally);
+			return source;
+		};
+		directory.write(L"catch.y", readSource("1 / zero;", ""));
+		directory.write(L"finally.y", readSource("", "a / zero;"));
+		compile(L"-g catch.y", directory);
+		compile(L"-g finally.y", directory);
+
+		// 1 回目は throw で止まるので、2 回目の除算まで進める
+		const std::filesystem::path first = directory.path() / L"catch.exe";
+		debugUntilThrow(first, [&](HANDLE process, HANDLE thread, DWORD64 base) {
+			const Symbols symbols(process, first, base);
+			const CONTEXT context = contextOf(process, thread, symbols);
+			Assert::AreEqual(DWORD{ 12 }, symbols.lineAt(context.Rip));
+			const auto variables = symbols.variablesAt(context.Rip);
+			Assert::AreEqual(int64_t{ 12 }, readVariable<int64_t>(process, context, variables, L"local"));
+			const DWORD64 object = readVariable<DWORD64>(process, context, variables, L"e");
+			Assert::IsTrue(object != 0);
+			Assert::AreEqual(std::wstring(L"t.E"), symbols.nameOf(symbols.pointeeOf(variables.at(L"e").TypeIndex)));
+		}, 2);
+
+		const std::filesystem::path second = directory.path() / L"finally.exe";
+		debugUntilThrow(second, [&](HANDLE process, HANDLE thread, DWORD64 base) {
+			const Symbols symbols(process, second, base);
+			const CONTEXT context = contextOf(process, thread, symbols);
+			Assert::AreEqual(DWORD{ 17 }, symbols.lineAt(context.Rip));
+			const auto variables = symbols.variablesAt(context.Rip);
+			Assert::AreEqual(int32_t{ 2 }, readVariable<int32_t>(process, context, variables, L"inner"));
+			// 外側の変数は、領域への参照として記録する
+			const auto readReference = [&]<typename Value>(const wchar_t* name, Value value) {
+				const DWORD64 address = readVariable<DWORD64>(process, context, variables, name);
+				Assert::IsTrue(ReadProcessMemory(process, reinterpret_cast<const void*>(address), &value, sizeof(value), nullptr), name);
+				return value;
+			};
+			Assert::AreEqual(int64_t{ 17 }, readReference(L"local", int64_t{}));
+			Assert::AreEqual(int32_t{ 1 }, readReference(L"a", int32_t{}));
+			Assert::AreEqual(int32_t{ 0 }, readReference(L"zero", int32_t{}));
+			Assert::IsTrue(variables.contains(L"this"));
+		}, 2);
+	}
+
 	/// <summary>構造体のフィールド、継承元、列挙のメンバーが分かること。別のパッケージの同じ名前の型と区別できること。</summary>
 	TEST_METHOD(Types)
 	{
@@ -375,11 +476,9 @@ public:
 		Derived d{};
 		std::pair<int32_t, int32_t> s;
 		std::map<std::wstring, std::vector<std::wstring>> types;
-		debugUntilTrap(executable, [&](HANDLE process, HANDLE thread, DWORD64 base) {
+		debugUntilThrow(executable, [&](HANDLE process, HANDLE thread, DWORD64 base) {
 			const Symbols symbols(process, executable, base);
-			CONTEXT context{};
-			context.ContextFlags = CONTEXT_FULL;
-			Assert::IsTrue(GetThreadContext(thread, &context));
+			const CONTEXT context = contextOf(process, thread, symbols);
 			const auto variables = symbols.variablesAt(context.Rip);
 			d = readVariable<Derived>(process, context, variables, L"d");
 			s = readVariable<std::pair<int32_t, int32_t>>(process, context, variables, L"s");
@@ -424,11 +523,9 @@ public:
 		compile(L"-g --target=dll lib.y", directory);
 		compile(L"-g -r lib.dll main.y", directory);
 		const std::filesystem::path executable = directory.path() / L"main.exe";
-		debugUntilTrap(executable, [&](HANDLE process, HANDLE thread, DWORD64 base) {
+		debugUntilThrow(executable, [&](HANDLE process, HANDLE thread, DWORD64 base) {
 			const Symbols symbols(process, executable, base);
-			CONTEXT context{};
-			context.ContextFlags = CONTEXT_FULL;
-			Assert::IsTrue(GetThreadContext(thread, &context));
+			const CONTEXT context = contextOf(process, thread, symbols);
 			Assert::AreEqual(std::wstring(L"t.Box.stop"), symbols.functionAt(context.Rip));
 			Assert::AreEqual(DWORD{ 13 }, symbols.lineAt(context.Rip));
 			const auto variables = symbols.variablesAt(context.Rip);
@@ -477,11 +574,9 @@ public:
 			"public func entrypoint(): int32 { const $b: Box = new(); const i: Item = b; i.stop(0, i, i) }\n");
 		compile(L"-g main.y", directory);
 		const std::filesystem::path executable = directory.path() / L"main.exe";
-		debugUntilTrap(executable, [&](HANDLE process, HANDLE thread, DWORD64 base) {
+		debugUntilThrow(executable, [&](HANDLE process, HANDLE thread, DWORD64 base) {
 			const Symbols symbols(process, executable, base);
-			CONTEXT context{};
-			context.ContextFlags = CONTEXT_FULL;
-			Assert::IsTrue(GetThreadContext(thread, &context));
+			const CONTEXT context = contextOf(process, thread, symbols);
 			Assert::AreEqual(std::wstring(L"t.Box.stop"), symbols.functionAt(context.Rip));
 			Assert::AreEqual(DWORD{ 7 }, symbols.lineAt(context.Rip));
 			const auto variables = symbols.variablesAt(context.Rip);
@@ -520,11 +615,9 @@ public:
 			"internal func $items(): S[] { [{ x = 5, y = 6i8 }, { x = 1 }] }\n");
 		compile(L"-g main.y", directory);
 		const std::filesystem::path executable = directory.path() / L"main.exe";
-		debugUntilTrap(executable, [&](HANDLE process, HANDLE thread, DWORD64 base) {
+		debugUntilThrow(executable, [&](HANDLE process, HANDLE thread, DWORD64 base) {
 			const Symbols symbols(process, executable, base);
-			CONTEXT context{};
-			context.ContextFlags = CONTEXT_FULL;
-			Assert::IsTrue(GetThreadContext(thread, &context));
+			const CONTEXT context = contextOf(process, thread, symbols);
 			Assert::AreEqual(DWORD{ 4 }, symbols.lineAt(context.Rip));
 			const auto variables = symbols.variablesAt(context.Rip);
 			std::wstring text;

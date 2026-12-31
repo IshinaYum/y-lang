@@ -127,7 +127,7 @@ bool isDeclarationStart(const LexToken& token)
 /// <summary>キーワードで始まる文の始まりかどうかを返す。</summary>
 bool isStatementKeyword(const LexToken& token)
 {
-	return isAny(token, { "const", "var", "if", "while", "loop", "for", "break", "continue", "return" });
+	return isAny(token, { "const", "var", "if", "while", "loop", "for", "break", "continue", "return", "try", "throw" });
 }
 
 /// <summary>構文解析器。</summary>
@@ -1053,6 +1053,23 @@ private:
 		return node;
 	}
 
+	/// <summary>例外クラスの型を読む。型引数と「?」は書けない。名前は、パッケージ名で修飾できる。</summary>
+	Node* parseExceptionType()
+	{
+		if (current().kind != LexKind::Identifier && !current().isPrimitiveType) {
+			fail(ErrorCode::MissingType, current().begin, "型が必要です");
+		}
+		const LexToken* name = &take();
+		Node* const node = ast_.create(NodeKind::Type, name->begin, name->text, { nullptr });
+		while (name->kind == LexKind::Identifier && accept(".")) {
+			classify(*name, TokenKind::Package, TokenModifierNone);
+			name = &parseName();
+			node->text += '.';
+			node->text += name->text;
+		}
+		return setName(node, *name);
+	}
+
 	/// <summary>配列リテラルを読む。</summary>
 	Node* parseArrayLiteral()
 	{
@@ -1134,7 +1151,9 @@ private:
 			expectSemicolon();
 			return node;
 		}
-		if (isAny(token, { "switch", "foreach", "try", "throw", "lock" })) failUnsupported();
+		if (token.is("throw")) return parseThrow();
+		if (token.is("try")) return parseTry();
+		if (isAny(token, { "switch", "foreach", "lock" })) failUnsupported();
 		// 文の先頭にブロックは書けないので、構造体の初期化の形の場合だけ、式として読む
 		if (token.is("{") && !(next().kind == LexKind::Identifier && ahead(2).is("="))) failUnexpected();
 
@@ -1249,6 +1268,67 @@ private:
 			node->children = { error, error, error };
 		}
 		node->children.push_back(parseLoopBody());
+		return node;
+	}
+
+	/// <summary>throw 文を読む。</summary>
+	Node* parseThrow()
+	{
+		Node* const node = ast_.create(NodeKind::Throw, take().begin, {}, { nullptr, nullptr });
+		if (accept("<")) {
+			node->children[1] = parseExceptionType();
+			expectTypeClose();
+			if (current().is("new")) {
+				node->children[0] = parseKeywordExpression();
+			} else {
+				report(ErrorCode::ThrowTypeWithoutNew, current().begin, "throw<型名> の後に書けるのは new(...) だけです");
+				if (!current().is(";") && !current().is("}")) node->children[0] = parseExpression();
+			}
+		} else if (!current().is(";") && !current().is("}")) {
+			node->children[0] = parseExpression();
+		}
+		expectSemicolon();
+		return node;
+	}
+
+	/// <summary>try 文または try 式を読む。値の有無は、意味解析で調べる。</summary>
+	Node* parseTry()
+	{
+		const SourcePosition begin = take().begin;
+		Node* const node = ast_.create(NodeKind::Try, begin);
+		node->children.push_back(parseBlock());
+		while (current().is("catch")) {
+			node->children.push_back(parseCatch());
+		}
+		if (current().is("finally")) {
+			const SourcePosition position = take().begin;
+			node->children.push_back(ast_.create(NodeKind::Finally, position, {}, { parseBlock() }));
+		}
+		if (node->children.size() == 1) {
+			report(ErrorCode::TryWithoutHandler, begin, "try に catch も finally もありません");
+		}
+		return node;
+	}
+
+	/// <summary>catch を読む。かっこの中に誤りがあっても、かっこが閉じていれば後ろの解析を続ける。</summary>
+	Node* parseCatch()
+	{
+		Node* const node = ast_.create(NodeKind::Catch, take().begin, {}, { nullptr });
+		const size_t open = index_;
+		if (accept("(")) {
+			try {
+				if (accept("$")) node->flags |= NodeFlagOwner;
+				const LexToken& name = parseDeclaredName(TokenKind::Variable, TokenModifierReadonly);
+				setName(node, name)->text = name.text;
+				node->isConst = true;
+				expect(":");
+				node->children[0] = parseExceptionType();
+				expect(")");
+			} catch (const SyntaxError&) {
+				if (!skipCloseParenthesis(open)) throw;
+			}
+		}
+		node->children.push_back(parseBlock());
 		return node;
 	}
 
@@ -1470,6 +1550,7 @@ private:
 			return ast_.create(NodeKind::BoolLiteral, token.begin, token.text);
 		}
 		if (token.is("if")) return parseIfExpression();
+		if (token.is("try")) return parseTry();
 		if (token.is("cast")) {
 			take();
 			expect("<");

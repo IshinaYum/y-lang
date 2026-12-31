@@ -125,6 +125,17 @@ const cases = [
     ["a: array<const int32>", "const", "storage.modifier"],
     ["a: array<const int32>", "int32", "support.type.primitive"],
     ["a: int32[]", "int32", "support.type.primitive"],
+    // 例外処理
+    ["throw<myError> new()", "throw", "keyword.control"],
+    ["throw<myError> new()", "<", "punctuation.definition.typeparameters"],
+    ["throw<myError> new()", "myError", "entity.name.type"],
+    ["throw<myError> new()", "new", "keyword.operator.word"],
+    ["throw<system.Exception> new()", "system.Exception", "entity.name.type"],
+    ["throw $e;", "e", "variable.other"],
+    ["try { } catch ($e: my.error) { }", "catch", "keyword.control"],
+    ["try { } catch ($e: my.error) { }", "$", "keyword.operator.other"],
+    ["try { } catch ($e: my.error) { }", "my.error", "entity.name.type"],
+    ["try { } finally { }", "finally", "keyword.control"],
     // null を許す型と、null の判定
     ["a: myClass? = null", "myClass", "entity.name.type"],
     ["a: myClass? = null", "?", "keyword.operator.other"],

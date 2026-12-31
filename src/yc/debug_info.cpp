@@ -88,6 +88,15 @@ void DebugInfo::addVariable(const yca::INode& declaration, uint32_t argumentNumb
 	builder_.insertDeclare(slot, variable, builder_.createExpression(), locationOf(declaration.getLocation(), scope).get(), builder.GetInsertBlock());
 }
 
+void DebugInfo::addVariableReference(const yca::INode& declaration, uint32_t argumentNumber, llvm::DIScope* scope, llvm::AllocaInst* slot, llvm::IRBuilder<>& builder)
+{
+	const yca::Location location = declaration.getLocation();
+	// 位置の式（DW_OP_deref）で表すと、DbgHelp が読めない形式の記号になるので、参照型の変数にする
+	llvm::DIType* const type = builder_.createReferenceType(llvm::dwarf::DW_TAG_reference_type, typeOf(declaration), 64);
+	llvm::DILocalVariable* const variable = builder_.createParameterVariable(scope, textOf(declaration), argumentNumber, file_, location.line, type, true);
+	builder_.insertDeclare(slot, variable, builder_.createExpression(), locationOf(location, scope).get(), builder.GetInsertBlock());
+}
+
 llvm::DebugLoc DebugInfo::locationOf(yca::Location location, llvm::DIScope* scope) const
 {
 	// 列を記録すると、Visual Studio が文の一部だけを強調表示するので、行だけにする

@@ -19,8 +19,8 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 namespace yc_tests {
 namespace {
 
-// llvm.trap で異常終了した場合の終了コード（STATUS_ILLEGAL_INSTRUCTION）
-constexpr int trapExitCode = static_cast<int>(0xC000001D);
+// 捕捉されない例外で異常終了した場合の終了コード
+constexpr int uncaughtExitCode = static_cast<int>(0xE0594C58);
 
 /// <summary>UTF-8 を UTF-16 に変換する。</summary>
 std::wstring widen(const std::string& text)
@@ -520,7 +520,7 @@ public:
 				SetEnvironmentVariableW(L"YC_TEST_CASE", std::wstring(i + 1, L'x').c_str());
 				const int exitCode = runProcess(executable, L"", directory).exitCode;
 				SetEnvironmentVariableW(L"YC_TEST_CASE", nullptr);
-				Assert::AreEqual(trapExitCode, exitCode, (std::wstring(optimize ? L"-O2 " : L"-O0 ") + std::wstring(cases[i].begin(), cases[i].end())).c_str());
+				Assert::AreEqual(uncaughtExitCode, exitCode, (std::wstring(optimize ? L"-O2 " : L"-O0 ") + std::wstring(cases[i].begin(), cases[i].end())).c_str());
 			}
 		}
 	}
@@ -1843,7 +1843,7 @@ public:
 				SetEnvironmentVariableW(L"YC_TEST_CASE", std::wstring(i + 1, L'x').c_str());
 				const int exitCode = runProcess(executable, L"", directory).exitCode;
 				SetEnvironmentVariableW(L"YC_TEST_CASE", nullptr);
-				Assert::AreEqual(trapExitCode, exitCode, (std::wstring(optimize ? L"-O2 " : L"-O0 ") + widen(cases[i])).c_str());
+				Assert::AreEqual(uncaughtExitCode, exitCode, (std::wstring(optimize ? L"-O2 " : L"-O0 ") + widen(cases[i])).c_str());
 			}
 		}
 	}
