@@ -322,7 +322,55 @@ private:
 		bool canHaveExponent = true;
 		bool valid = true;
 
-		takeDigits();
+		const bool isHex = peek() == '0' && peek(1) == 'x';
+		const bool isBinary = peek() == '0' && peek(1) == 'b';
+		if (isHex || isBinary) {
+			advance(2);
+			const uint32_t digitsBegin = position_.offset;
+			if (isHex) {
+				while (isDigit(peek()) || (peek() >= 'a' && peek() <= 'f')) {
+					advance();
+				}
+			} else {
+				while (peek() == '0' || peek() == '1') {
+					advance();
+				}
+			}
+			if (position_.offset == digitsBegin) {
+				valid = false;
+			}
+		} else {
+			takeDigits();
+		}
+		if (isBinary) {
+			const uint32_t invalidBegin = position_.offset;
+			while (isDigit(peek())) {
+				valid = false;
+				advance();
+			}
+			if (position_.offset != invalidBegin) valid = false;
+		}
+		if (isHex || isBinary) {
+			const std::string_view suffix = takeIdentifierPart();
+			bool suffixValid = true;
+			if (!suffix.empty()) {
+				constexpr std::string_view integerSuffixes[] = { "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64" };
+				if (!contains(integerSuffixes, suffix)) {
+					report(ErrorCode::InvalidNumberSuffix, begin,
+						"数値リテラルの直後に、接尾辞として使えない '" + std::string(suffix) + "' があります");
+					valid = false;
+					suffixValid = false;
+				}
+			}
+			if (!valid && suffixValid) {
+				report(ErrorCode::InvalidNumberSuffix, begin,
+					isHex ? "16 進整数リテラルに数字がないか、16 進数字として使えない文字があります"
+						: "2 進整数リテラルに数字がないか、2 進数字として使えない文字があります");
+			}
+			addToken(LexKind::Integer, valid ? TokenKind::Number : TokenKind::Unknown, begin)
+				.suffix = suffix;
+			return;
+		}
 		if (peek() == '.' && !isLetter(peek(1)) && peek(1) != '.') {
 			isFloat = true;
 			advance();

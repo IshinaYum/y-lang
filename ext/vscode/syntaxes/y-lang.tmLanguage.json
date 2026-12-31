@@ -95,6 +95,22 @@
         },
         {
           "name": "constant.numeric.integer.y-lang",
+          "match": "(?<![A-Za-z0-9_])0x[0-9a-f]+(?:[iu](?:8|16|32|64))?(?![A-Za-z0-9_])"
+        },
+        {
+          "name": "constant.numeric.integer.y-lang",
+          "match": "(?<![A-Za-z0-9_])0b[01]+(?:[iu](?:8|16|32|64))?(?![A-Za-z0-9_])"
+        },
+        {
+          "name": "invalid.illegal.numeric.y-lang",
+          "match": "(?<![A-Za-z0-9_])(?:0[xX][A-Za-z0-9_]*|0[bB][A-Za-z0-9_]*)"
+        },
+        {
+          "name": "invalid.illegal.numeric.y-lang",
+          "match": "(?<![A-Za-z0-9_])0x[0-9A-Fa-f]*[A-F][A-Za-z0-9_]*(?![A-Za-z0-9_])"
+        },
+        {
+          "name": "constant.numeric.integer.y-lang",
           "match": "(?<![A-Za-z0-9_])[0-9]+(?:[iu](?:8|16|32|64))?(?![A-Za-z0-9_])"
         },
         {
