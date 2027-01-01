@@ -56,9 +56,9 @@ bool canThrow(const yca::INode& node)
 	case yca::NodeKind::Try:
 		return true;
 	case yca::NodeKind::Binary:
-		return textOf(node) == "/" && !isFloating(node.getType());
+		return (textOf(node) == "/" && !isFloating(node.getType())) || textOf(node) == "%";
 	case yca::NodeKind::Assignment:
-		return textOf(node) == "/=" && !isFloating(node.getType());
+		return (textOf(node) == "/=" && !isFloating(node.getType())) || textOf(node) == "%=";
 	case yca::NodeKind::Cast:
 		return !isFloating(node.getType()) && isFloating(node.getChild(1)->getConvertedType());
 	default:

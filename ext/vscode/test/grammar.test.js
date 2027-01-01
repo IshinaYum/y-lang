@@ -198,6 +198,10 @@ const cases = [
     ["iffy", "iffy", "variable.other"],
     // 演算子
     ["a ^^= b", "^^=", "keyword.operator.assignment"],
+    ["a %= b", "%=", "keyword.operator.assignment"],
+    ["a <<= 3u8", "<<=", "keyword.operator.assignment"],
+    ["a >>= 3u8", ">>=", "keyword.operator.assignment"],
+    ["a % b", "%", "keyword.operator.arithmetic"],
     ["a[2] $$ b", "$$", "keyword.operator.assignment"],
     ["a << 3u8", "<<", "keyword.operator.shift"],
     ["a == b", "==", "keyword.operator.comparison"],

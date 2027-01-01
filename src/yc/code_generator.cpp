@@ -143,7 +143,7 @@ bool canLeave(const INode& node)
 			if (const INode* const declaration = current.getDeclaration(); declaration && isProperty(*declaration)) return true;
 			break;
 		case NodeKind::Binary:
-			if (textOf(current) == "/") return true;
+			if (textOf(current) == "/" || textOf(current) == "%") return true;
 			break;
 		case NodeKind::Parenthesized:
 		case NodeKind::Prefix:
@@ -2402,6 +2402,7 @@ private:
 		if (op == "-") return isFloating(type) ? builder_.CreateFSub(left, right) : builder_.CreateSub(left, right);
 		if (op == "*") return isFloating(type) ? builder_.CreateFMul(left, right) : builder_.CreateMul(left, right);
 		if (op == "/") return isFloating(type) ? builder_.CreateFDiv(left, right) : emitIntegerDivision(left, right, isSigned(type));
+		if (op == "%") return emitRemainder(left, right, isSigned(type));
 		if (op == "<<" || op == ">>") return emitShift(op == "<<", left, right, isSigned(type));
 		if (op == "&") return builder_.CreateAnd(left, right);
 		if (op == "|") return builder_.CreateOr(left, right);
@@ -2440,6 +2441,17 @@ private:
 			emitCheck(builder_.CreateNot(builder_.CreateAnd(isMinimum, isMinusOne)), BuiltinException::Overflow);
 		}
 		return isSignedDivision ? builder_.CreateSDiv(left, right) : builder_.CreateUDiv(left, right);
+	}
+
+	/// <summary>整数の剰余を生成する。右側が 0 の場合は例外を送出する。符号付き整数の最小値 % -1 は 0 になる。</summary>
+	llvm::Value* emitRemainder(llvm::Value* left, llvm::Value* right, bool isSignedRemainder)
+	{
+		llvm::Type* const type = left->getType();
+		emitCheck(builder_.CreateICmpNE(right, llvm::ConstantInt::get(type, 0)), BuiltinException::DivideByZero);
+		if (!isSignedRemainder) return builder_.CreateURem(left, right);
+		// srem は最小値 % -1 の結果が不定になる。-1 で割った余りは必ず 0 なので、1 で割った余りに置き換える
+		llvm::Value* const isMinusOne = builder_.CreateICmpEQ(right, llvm::ConstantInt::getAllOnesValue(type));
+		return builder_.CreateSRem(left, builder_.CreateSelect(isMinusOne, llvm::ConstantInt::get(type, 1), right));
 	}
 
 	/// <summary>ビットシフトを生成する。シフト量は、左側のビット数で決まる下位のビットだけを使う。</summary>

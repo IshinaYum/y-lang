@@ -24,7 +24,7 @@ int binaryPrecedence(const LexToken& token)
 		int precedence;
 	};
 	constexpr Entry entries[] = {
-		{ "*", 11 }, { "/", 11 },
+		{ "*", 11 }, { "/", 11 }, { "%", 11 },
 		{ "+", 10 }, { "-", 10 },
 		{ "<<", 9 }, { ">>", 9 },
 		{ "<", 8 }, { "<=", 8 }, { ">", 8 }, { ">=", 8 },
@@ -55,7 +55,7 @@ bool isAny(const LexToken& token, std::initializer_list<std::string_view> texts)
 /// <summary>代入演算子かどうかを返す。</summary>
 bool isAssignment(const LexToken& token)
 {
-	return isAny(token, { "=", "+=", "-=", "*=", "/=", "&&=", "||=", "^^=", "&=", "|=", "^=" });
+	return isAny(token, { "=", "+=", "-=", "*=", "/=", "%=", "&&=", "||=", "^^=", "&=", "|=", "^=", "<<=", ">>=" });
 }
 
 /// <summary>関数に使えないアクセス修飾子かどうかを返す。</summary>
