@@ -99,6 +99,7 @@
     <ClCompile Include="metadata.cpp" />
     <ClCompile Include="object_cache.cpp" />
     <ClCompile Include="program.cpp" />
+    <ClCompile Include="project_file.cpp" />
     <ClCompile Include="reference_files.cpp" />
     <ClCompile Include="source_files.cpp" />
     <ClCompile Include="text.cpp" />
@@ -120,7 +121,9 @@
     <ClInclude Include="metadata.h" />
     <ClInclude Include="object_cache.h" />
     <ClInclude Include="object_writer.h" />
+    <ClInclude Include="option_value.h" />
     <ClInclude Include="program.h" />
+    <ClInclude Include="project_file.h" />
     <ClInclude Include="reference_files.h" />
     <ClInclude Include="source_files.h" />
     <ClInclude Include="text.h" />

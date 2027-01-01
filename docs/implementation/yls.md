@@ -19,7 +19,7 @@
 
 ### `yc` との処理の共用
 
-- `.yproj` の読み込みは、`src/yc/command_line.cpp` から `src/yc/project_file.cpp`・`project_file.h` に分けます。`yc` の動作は変えません。
+- `.yproj` の読み込みは、`src/yc/project_file.cpp` の `readProject` で行います（実装済み）。コマンドラインと共通の値の検査は `option_value.h` に置き、`yls` が `command_line.cpp` を使わずに済むようにします。
 - `yls.vcxproj` でも、このファイルと、入力の列挙・参照 DLL の読み込みに必要な `src/yc` のソースをコンパイルします。`yls` から `yc.exe` は呼び出しません。
 - 不採用：共用の静的ライブラリを作る方法。共用するファイルが少なく、プロジェクトを増やす利点が小さい。
 
@@ -54,7 +54,7 @@
 
 `yc --project` と、ビルドタスクの `--project` への対応は実装済みです。残りを次の順に実装します。
 
-1. `.yproj` の読み込みを `project_file.cpp` に分け、`yls` からも使えるようにする。
+1. `.yproj` の読み込みを `project_file.cpp` に分け、`yls` からも使えるようにする（実装済み）。
 2. `yls` で、開いていないファイルと参照 DLL を解析する。拡張機能からワークスペースフォルダを渡す。設定エラーの通知と、入れ子のフォルダの扱いを含む。
 3. ファイルの監視と、解析用のスレッドを追加する。
 
