@@ -123,6 +123,8 @@ struct Resolved {
 	const Definition* definition = nullptr;
 	/// <summary>フィールド・プロパティ・列挙のメンバーの型。それ以外は None。</summary>
 	Type memberType;
+	/// <summary>文字列の substring かどうか。呼び出す場合だけ使える。</summary>
+	bool isSubstring = false;
 };
 
 /// <summary>調べている本体の種類。使える名前が変わる。</summary>
@@ -309,6 +311,8 @@ std::optional<ErrorCode> mismatchOf(const Node& member, const Node& required, bo
 			&& isSameType(member.children[0], required.children[0]) && (isSameOwner || !isOverride);
 		if (!isMatched) return ErrorCode::InterfacePropertyMismatch;
 		const Access setter = setterAccessOf(required);
+		// インタフェースを通した代入では、所有権のない文字列を渡せてしまう
+		if (setter != Access::None && isString(member.children[0]->type) && !isSameOwner) return ErrorCode::InterfacePropertyMismatch;
 		if (setter == Access::None || setterAccessOf(member) == setter) return std::nullopt;
 		return setterAccessOf(member) == Access::None ? ErrorCode::InterfacePropertyMismatch : ErrorCode::InterfaceSetterAccess;
 	}
@@ -851,15 +855,15 @@ private:
 		type.type = ValueType::Unknown;
 	}
 
-	/// <summary>名前に $ を付けた宣言の型が、クラス・インタフェース・配列のどれかであることを調べる。</summary>
+	/// <summary>名前に $ を付けた宣言の型が、所有権の対象になる型であることを調べる。</summary>
 	/// <param name="declaration">変数・引数・プロパティ・関数・メソッド。</param>
 	/// <param name="type">変数などの型。関数とメソッドの場合は、戻り値の型。</param>
 	void checkOwnerType(const Node& declaration, Type type)
 	{
-		if (!declaration.has(NodeFlagOwner) || type == ValueType::Unknown || isObject(type)) return;
+		if (!declaration.has(NodeFlagOwner) || type == ValueType::Unknown || isOwnable(type)) return;
 		report(ErrorCode::OwnerOfNonClass, declaration.namePosition, type == ValueType::None
 			? "戻り値の無い '" + declaration.text + "' の名前に '$' は付けられません"
-			: "'" + declaration.text + "' の型 " + quoted(type) + " はオブジェクトではないので、名前に '$' は付けられません");
+			: "'" + declaration.text + "' の型 " + quoted(type) + " はオブジェクトでも文字列でもないので、名前に '$' は付けられません");
 	}
 
 	/// <summary>別のコンパイル単位から参照できる宣言が、internal な型を使っていないことを調べる。</summary>
@@ -1380,8 +1384,8 @@ private:
 		}
 		if (isObject(type) && !isOwner) {
 			report(ErrorCode::ElementWithoutOwner, element.position, "配列の要素の型が" + quotedObject(type) + " の場合は、array<$" + typeName(type) + "> のように '$' が必要です");
-		} else if (isOwner && !isObject(type)) {
-			report(ErrorCode::OwnerOfNonClass, element.position, "配列の要素の型 " + quoted(type) + " はオブジェクトではないので、'$' は付けられません");
+		} else if (isOwner && !isOwnable(type)) {
+			report(ErrorCode::OwnerOfNonClass, element.position, "配列の要素の型 " + quoted(type) + " はオブジェクトでも文字列でもないので、'$' は付けられません");
 		} else {
 			node.type = Type(ValueType::Array, node);
 		}
@@ -1608,6 +1612,7 @@ private:
 		case NodeKind::FloatLiteral:
 		case NodeKind::BoolLiteral:
 		case NodeKind::StringLiteral:
+		case NodeKind::CharacterLiteral:
 		case NodeKind::SizeOf:
 			return true;
 		case NodeKind::Member:
@@ -2398,14 +2403,14 @@ private:
 
 	// ---- 所有権 ----
 
-	/// <summary>オブジェクトの値と、それを受け取る側の組み合わせを調べる。値がオブジェクトでない場合は何もしない。</summary>
+	/// <summary>オブジェクトまたは文字列の値と、それを受け取る側の組み合わせを調べる。ほかの型の値の場合は何もしない。</summary>
 	void checkReceiver(Node& value, Receiver receiver)
 	{
 		std::vector<const Node*> blocks;
 		checkReceiver(value, receiver, blocks);
 	}
 
-	/// <summary>オブジェクトの値と、それを受け取る側の組み合わせを調べる。</summary>
+	/// <summary>オブジェクトまたは文字列の値と、それを受け取る側の組み合わせを調べる。</summary>
 	/// <param name="value">値の式、または、値で終わるブロックや if。</param>
 	/// <param name="receiver">受け取る側。</param>
 	/// <param name="blocks">値が抜けるブロック。外側が先頭。</param>
@@ -2419,7 +2424,7 @@ private:
 			blocks.pop_back();
 			return;
 		}
-		if (!isObject(node.type)) return;
+		if (!isOwnable(node.type)) return;
 		const bool isOwnerReceiver = receiver == Receiver::OwnerVariable || receiver == Receiver::OwnerArgument || receiver == Receiver::OwnerReturn;
 		switch (node.kind) {
 		case NodeKind::Variable:
@@ -2440,7 +2445,14 @@ private:
 		case NodeKind::ArrayLiteral:
 		case NodeKind::Move:
 			if (!isOwnerReceiver) {
-				report(ErrorCode::OwnershipNotReceived, node.position, "オブジェクトの所有権を、受け取る先がありません");
+				report(ErrorCode::OwnershipNotReceived, node.position, isString(node.type) ? "文字列の所有権を、受け取る先がありません" : "オブジェクトの所有権を、受け取る先がありません");
+			}
+			return;
+		case NodeKind::Binary:
+			if (isOwnerReceiver) node.flags |= NodeFlagOwner;
+			// 連結した文字列。ブロックの値にすると、受け取る側が使う前に破棄される
+			if (receiver == Receiver::BorrowerVariable || receiver == Receiver::BorrowerReturn || (receiver == Receiver::Use && !blocks.empty())) {
+				report(ErrorCode::OwnershipNotReceived, node.position, "連結した文字列の所有権を、受け取る先がありません");
 			}
 			return;
 		case NodeKind::ComOperation:
@@ -2454,11 +2466,12 @@ private:
 			}
 			break;
 		case NodeKind::Call:
-			if (const Node* const function = withoutParentheses(*node.children[0]).declaration; function && function->has(NodeFlagOwner)) {
+		case NodeKind::Substring:
+			if (const Node* const function = node.kind == NodeKind::Call ? withoutParentheses(*node.children[0]).declaration : nullptr; node.kind == NodeKind::Substring || (function && function->has(NodeFlagOwner))) {
 				// ブロックの値にすると、受け取る側が使う前に破棄される
 				if (isOwnerReceiver || receiver == Receiver::BorrowerVariable || receiver == Receiver::BorrowerReturn
 					|| (receiver == Receiver::Use && !blocks.empty())) {
-					report(ErrorCode::OwnedResultWithoutMove, node.position, "'" + function->text + "' の戻り値の所有権を受け取るには、名前の直前に '$' が必要です");
+					report(ErrorCode::OwnedResultWithoutMove, node.position, "'" + (function ? function->text : node.text) + "' の戻り値の所有権を受け取るには、名前の直前に '$' が必要です");
 				}
 				return;
 			}
@@ -2471,7 +2484,7 @@ private:
 			}
 			break;
 		case NodeKind::Index:
-			// 配列の要素は、必ず所有者
+			if (!isOwnerElement(node)) break;
 			checkElementValue(node, receiver);
 			return;
 		case NodeKind::Cast:
@@ -2516,17 +2529,25 @@ private:
 			return block && std::find(block->children.begin(), block->children.end(), &declaration) != block->children.end();
 		});
 		if (leaves) {
-			report(ErrorCode::OwnerLeavesScope, node.position, "所有者 " + name + " のオブジェクトは、有効範囲を抜けるときに破棄されるので、値として返せません");
+			report(ErrorCode::OwnerLeavesScope, node.position, "所有者 " + name + (isString(node.type) ? " の文字列は" : " のオブジェクトは") + "、有効範囲を抜けるときに破棄されるので、値として返せません");
 		}
 	}
 
-	/// <summary>オブジェクトを所有する配列の要素と、それを受け取る側の組み合わせを調べる。要素から所有権を移すことはできない。</summary>
+	/// <summary>配列の要素が、値を所有しているかどうかを返す。オブジェクトの場合は、必ず所有している。</summary>
+	/// <param name="index">Index のノード。型は決まっていること。</param>
+	static bool isOwnerElement(const Node& index)
+	{
+		const Type array = index.children[0]->type;
+		return array.kind == ValueType::Array && elementOf(array).has(NodeFlagOwner);
+	}
+
+	/// <summary>オブジェクトまたは文字列を所有する配列の要素と、それを受け取る側の組み合わせを調べる。要素から所有権を移すことはできない。</summary>
 	void checkElementValue(const Node& node, Receiver receiver)
 	{
 		const ErrorCode code = receiver == Receiver::OwnerVariable ? ErrorCode::AssignmentWithoutMove
 			: receiver == Receiver::OwnerArgument ? ErrorCode::ArgumentWithoutMove : ErrorCode::ReturnWithoutMove;
 		if (receiver == Receiver::OwnerVariable || receiver == Receiver::OwnerArgument || receiver == Receiver::OwnerReturn) {
-			report(code, node.position, "オブジェクトは配列の要素が所有しているので、別の所有者へは渡せません");
+			report(code, node.position, std::string(isString(node.type) ? "文字列" : "オブジェクト") + "は配列の要素が所有しているので、別の所有者へは渡せません");
 		}
 	}
 
@@ -2550,14 +2571,16 @@ private:
 		}
 		const Type type = isCall ? checkExpression(operand) : checkValue(operand);
 		if (isElement && type != ValueType::Unknown) {
-			const bool isOwner = isObject(type);
-			report(isOwner ? ErrorCode::MoveFromProperty : ErrorCode::OwnerOfNonClass, node.namePosition,
-				isOwner ? "配列の要素から所有権を移すことはできません" : "配列の要素の型 " + quoted(type) + " はオブジェクトではないので、'$' は付けられません");
+			const bool isOwner = isOwnerElement(operand);
+			report(isOwner ? ErrorCode::MoveFromProperty : isOwnable(type) ? ErrorCode::MoveFromBorrower : ErrorCode::OwnerOfNonClass, node.namePosition,
+				isOwner ? "配列の要素から所有権を移すことはできません" : isOwnable(type) ? "配列の要素は所有権を持っていません"
+				: "要素の型 " + quoted(type) + " はオブジェクトでも文字列でもないので、'$' は付けられません");
 			return ValueType::Unknown;
 		}
 		if (type == ValueType::Unknown || isMisplaced) return ValueType::Unknown;
-		if (!isCall && !isObject(type)) {
-			report(ErrorCode::OwnerOfNonClass, node.namePosition, "'" + target.text + "' の型 " + quoted(type) + " はオブジェクトではないので、'$' は付けられません");
+		if (operand.kind == NodeKind::Substring) return type;
+		if (!isCall && !isOwnable(type)) {
+			report(ErrorCode::OwnerOfNonClass, node.namePosition, "'" + target.text + "' の型 " + quoted(type) + " はオブジェクトでも文字列でもないので、'$' は付けられません");
 			return ValueType::Unknown;
 		}
 		const Node& declaration = *target.declaration;
@@ -2621,13 +2644,42 @@ private:
 			selectElementConstructor(node, elementOf(expected).type);
 			return expected;
 		}
+		if (isString(expected)) {
+			checkStringSource(node, expected);
+			return expected;
+		}
 		if (expected == ValueType::None) {
 			report(ErrorCode::OwnershipNotReceived, node.position, "new() で生成したオブジェクトの所有権を、受け取る先がありません");
 		} else if (expected != ValueType::Unknown) {
-			report(ErrorCode::AssignmentTypeMismatch, node.position, "受け取り先の型 " + quoted(expected) + " はクラスでも配列でもないので、new() で生成できません");
+			report(ErrorCode::AssignmentTypeMismatch, node.position, "受け取り先の型 " + quoted(expected) + " はクラスでも配列でも文字列でもないので、new() で生成できません");
 		}
 		for (Node* argument : node.children) checkValue(*argument, ValueType::Unknown);
 		return ValueType::Unknown;
+	}
+
+	/// <summary>文字列を作る new() の引数を調べる。</summary>
+	/// <param name="node">New のノード。</param>
+	/// <param name="expected">作る文字列の型。</param>
+	void checkStringSource(Node& node, Type expected)
+	{
+		std::vector<Node*>& arguments = node.children;
+		const auto check = [&](Node& argument) {
+			// 受け取る型が決まらない式は使えない
+			return checkValue(argument, withoutParentheses(argument).kind == NodeKind::NullLiteral ? ValueType::Unknown : ValueType::None);
+		};
+		const auto isNull = [](Node* argument) { return withoutParentheses(*argument).kind == NodeKind::NullLiteral; };
+		bool isValid = (arguments.size() == 1 || arguments.size() == 2) && std::none_of(arguments.begin(), arguments.end(), isNull);
+		for (size_t i = 0; i < arguments.size(); ++i) {
+			Node& argument = *arguments[i];
+			const Type type = check(argument);
+			checkReceiver(argument, Receiver::Use);
+			const Type target = i != 0 ? ValueType::Int64 : arguments.size() == 1 && isString(type) ? expected : ValueType::Handle;
+			if (!canConvert(type, target)) isValid = false;
+			argument.convertedType = target;
+		}
+		if (!isValid) {
+			report(ErrorCode::ConstructorNotFound, node.position, "文字列を作る new() に指定できるのは、" + quoted(expected) + " の値 1 つか、handle と、int64 へ暗黙的に変換できる長さだけです。長さは省略できます");
+		}
 	}
 
 	/// <summary>配列を作る new(要素数) の引数を調べる。</summary>
@@ -2761,7 +2813,8 @@ private:
 			const bool isUsable = isStructure ? type.kind == ValueType::Struct
 				: kind == NodeKind::NullLiteral ? acceptsNull(type)
 				: kind == NodeKind::AddressOf ? addressed && isFunctionPointer(type) && hasSameSignature(*addressed, *functionPointers_.at(type.declaration))
-				: (type.kind == ValueType::Array || (type.kind == ValueType::Class && kind != NodeKind::ArrayLiteral));
+				: (type.kind == ValueType::Array || (type.kind == ValueType::Class && kind != NodeKind::ArrayLiteral)
+					|| (isString(type) && kind == NodeKind::New && candidate->node->children[0]->children[index]->has(NodeFlagOwner)));
 			if (!isUsable || type == result) continue;
 			if (result != ValueType::None) {
 				if (!needsType) return {};
@@ -3222,6 +3275,20 @@ private:
 				if (i > 1) member.type = type = result;
 				continue;
 			}
+			if (isString(type) && (member.text == "length" || member.text == "handle")) {
+				classify(member, TokenKind::Property, TokenModifierReadonly);
+				const Type result = member.text == "handle" ? ValueType::Handle : ValueType::Int64;
+				resolved = { nullptr, nullptr, result };
+				isSelf = false;
+				if (i > 1) member.type = type = result;
+				continue;
+			}
+			if (isString(type) && member.text == "substring") {
+				classify(member, TokenKind::Method);
+				resolved = { nullptr, nullptr, {}, true };
+				if (i > 1) member.type = type = nameType(member, resolved);
+				continue;
+			}
 			const Node* const field = type.kind == ValueType::Struct ? findField(type.declaration, member.text)
 				: hasMembers(type) ? findMember(*type.declaration, member.text) : nullptr;
 			if (!field) {
@@ -3300,6 +3367,8 @@ private:
 		case NodeKind::StringLiteral:
 			if (node.detail.empty()) return stringType();
 			return node.detail == "u8" ? ValueType::String8 : node.detail == "u16" ? ValueType::String16 : ValueType::String32;
+		case NodeKind::CharacterLiteral:
+			return characterLiteralType(node);
 		case NodeKind::Name:
 			return nameType(node, resolveName(node));
 		case NodeKind::Member:
@@ -3387,6 +3456,23 @@ private:
 		return type;
 	}
 
+	/// <summary>文字リテラルの型を返し、型の 1 単位で表せることを調べる。</summary>
+	Type characterLiteralType(Node& node)
+	{
+		const Type type = *findType(node.detail.empty() ? resolveAlias("char") : "char" + node.detail.substr(1));
+		// 字句解析で、UTF-8 として正しい 1 文字であることは調べてある
+		const auto byteAt = [&](size_t i) { return static_cast<uint8_t>(node.text[i]); };
+		const size_t length = node.text.size();
+		uint32_t codePoint = length == 1 ? byteAt(0) : byteAt(0) & (0xFFU >> (length + 1));
+		for (size_t i = 1; i < length; ++i) codePoint = (codePoint << 6) | (byteAt(i) & 0x3FU);
+		node.integerValue = codePoint;
+		const uint32_t limit = type == ValueType::Char8 ? 0x7FU : type == ValueType::Char16 ? 0xFFFFU : 0x10FFFFU;
+		if (codePoint > limit) {
+			report(ErrorCode::CharacterOutOfRange, node.position, "文字リテラルの文字は、" + quoted(type) + " の 1 単位では表せません");
+		}
+		return type;
+	}
+
 	/// <summary>浮動小数リテラルの型を返し、値の範囲を調べる。</summary>
 	Type floatLiteralType(Node& node)
 	{
@@ -3414,6 +3500,10 @@ private:
 		if (resolved.definition) {
 			report(ErrorCode::NameNotFound, node.position, "'" + node.text + "' は" + (isFunction(*resolved.definition) ? "関数" : "型")
 				+ "なので、変数のように値として使えません");
+			return ValueType::Unknown;
+		}
+		if (resolved.isSubstring) {
+			report(ErrorCode::NameNotFound, node.namePosition, "'substring' はメソッドなので、値として使えません");
 			return ValueType::Unknown;
 		}
 		return resolved.memberType == ValueType::None ? ValueType::Unknown : resolved.memberType;
@@ -3504,11 +3594,15 @@ private:
 		// 構造体のフィールドの場合は、構造体を持つ変数・プロパティ・配列の要素を変更できるかどうかで決まる
 		const Node* storage = &node;
 		if (node.kind == NodeKind::Member && !node.declaration) {
-			report(ErrorCode::ReadonlyPropertyModified, node.position, "配列の " + node.text + " は読み取り専用です");
+			report(ErrorCode::ReadonlyPropertyModified, node.position, (isString(node.children[0]->type) ? "文字列の " : "配列の ") + node.text + " は読み取り専用です");
 			return {};
 		}
 		while (storage->kind == NodeKind::Member && storage->declaration->kind == NodeKind::Field) storage = &withoutParentheses(*storage->children[0]);
 		const bool isField = storage != &node;
+		if (storage->kind == NodeKind::Index && isString(storage->children[0]->type)) {
+			report(ErrorCode::NotAssignable, node.position, "文字列の内容は変更できません");
+			return {};
+		}
 		if (storage->kind == NodeKind::Index) {
 			if (elementOf(withoutParentheses(*storage->children[0]).type).isConst) {
 				report(ErrorCode::ConstElementModified, node.position, "const の要素は変更できません");
@@ -3637,6 +3731,7 @@ private:
 			branches = checkBranches(*first);
 		} else {
 			checkValue(*first);
+			checkOperandValue(*first);
 		}
 		Type type = first->type;
 		for (auto item = chain.rbegin(); item != chain.rend(); ++item) {
@@ -3655,11 +3750,18 @@ private:
 				if (branches) state_ = join(std::move(branches->whenTrue), std::move(branches->whenFalse));
 				branches.reset();
 				checkValue(right);
+				checkOperandValue(right);
 			}
 			type = binaryType(operation, operation.text, type, right.type);
 			operation.type = type;
 		}
 		return branches ? std::move(*branches) : Branches{};
+	}
+
+	/// <summary>演算子の両側に書いた文字列から、所有権を移していないことを調べる。</summary>
+	void checkOperandValue(Node& operand)
+	{
+		if (isString(operand.type)) checkReceiver(operand, Receiver::Use);
 	}
 
 	/// <summary>代入の、右側の式を調べる。評価されない場合があるときは、両方の場合を合わせた状態にする。</summary>
@@ -3708,9 +3810,15 @@ private:
 
 		const bool isComparison = op == "<" || op == "<=" || op == ">" || op == ">=";
 		const Type failed = isComparison ? ValueType::Bool : ValueType::Unknown;
+		if (op == "+" && (isString(left) || isString(right)) && left != ValueType::Unknown && right != ValueType::Unknown) {
+			if (left == right) return left;
+			const bool areStrings = isString(left) && isString(right);
+			reportOperandPair(areStrings ? ErrorCode::ArithmeticTypeMismatch : ErrorCode::ArithmeticOperand, node, left, right, areStrings ? " が異なるので、連結できません" : " は連結できません");
+			return ValueType::Unknown;
+		}
 		const bool isRemainder = op == "%";
-		if (!checkOperands(isComparison ? ErrorCode::ComparisonOperand : ErrorCode::ArithmeticOperand, node, isRemainder ? "整数" : "整数と浮動小数",
-			left, right, [&](Type type) { return isRemainder ? isInteger(type) : isNumeric(type); })) {
+		if (!checkOperands(isComparison ? ErrorCode::ComparisonOperand : ErrorCode::ArithmeticOperand, node, isRemainder ? "整数" : isComparison ? "整数、浮動小数、文字" : "整数と浮動小数",
+			left, right, [&](Type type) { return isRemainder ? isInteger(type) : isNumeric(type) || (isComparison && isCharacter(type)); })) {
 			return failed;
 		}
 		const std::optional<Type> type = commonType(left, right);
@@ -3788,22 +3896,39 @@ private:
 			state_.items.erase(target.declaration);
 		}
 		if (isPlain) {
-			// オブジェクトを持つ配列の要素は、必ず所有者
-			const bool isElement = withoutParentheses(*node.children[0]).kind == NodeKind::Index;
-			if (checkAssignable(value, right, left) && (target.declaration || isElement)) {
-				checkReceiver(value, isElement || target.declaration->has(NodeFlagOwner) ? Receiver::OwnerVariable
-					: target.declaration->has(NodeFlagAccessor) ? Receiver::Use : Receiver::BorrowerVariable);
+			if (checkAssignable(value, right, left) && left != ValueType::Unknown) {
+				checkReceiver(value, isOwnerTarget(*node.children[0], target) ? Receiver::OwnerVariable
+					: target.declaration && isSetterTarget(*target.declaration) ? Receiver::Use : Receiver::BorrowerVariable);
 			}
 			if (target.declaration) updateConfirmed(*target.declaration, right);
 			return left;
 		}
+		checkOperandValue(value);
 		const Type result = binaryType(node, op, left, right);
+		if (isString(result) && !isOwnerTarget(*node.children[0], target)) {
+			report(ErrorCode::OwnershipNotReceived, node.position, "連結した文字列の所有権を、左側で受け取れません");
+		}
 		// 論理演算の結果は必ず bool で、左側が bool でない場合は報告済み
 		if (result != ValueType::Bool && !canConvert(result, left)) {
 			report(ErrorCode::CompoundAssignmentTypeMismatch, node.namePosition,
 				"演算した結果の型 " + quoted(result) + " を、左側の型 " + quoted(left) + " へ暗黙的に変換できません");
 		}
 		return left;
+	}
+
+	/// <summary>代入の対象が、値を所有するかどうかを返す。</summary>
+	/// <param name="node">代入の左側の式。</param>
+	/// <param name="target">node を調べた結果。</param>
+	static bool isOwnerTarget(Node& node, const Target& target)
+	{
+		if (const Node& place = withoutParentheses(node); place.kind == NodeKind::Index) return isOwnerElement(place);
+		return target.declaration && target.declaration->has(NodeFlagOwner);
+	}
+
+	/// <summary>代入すると、必ず set を呼び出すプロパティかどうかを返す。インタフェースのプロパティは、実装が値を保持することがあるので false。</summary>
+	bool isSetterTarget(const Node& declaration) const
+	{
+		return declaration.has(NodeFlagAccessor) && !isInterface(*memberClasses_.at(&declaration));
 	}
 
 	/// <summary>所有者どうしのオブジェクトの交換を調べる。値が無いので、必ず None を返す。</summary>
@@ -3838,11 +3963,16 @@ private:
 		const Target result = checkTarget(target, false);
 		if (result.type == ValueType::Unknown) return {};
 		const Node& node = withoutParentheses(target);
-		if (!isObject(result.type)) {
-			report(ErrorCode::OwnerOfNonClass, node.position, "型 " + quoted(result.type) + " の値はオブジェクトではないので、'$$' で交換できません");
+		if (!isOwnable(result.type)) {
+			report(ErrorCode::OwnerOfNonClass, node.position, "型 " + quoted(result.type) + " の値はオブジェクトでも文字列でもないので、'$$' で交換できません");
 			return {};
 		}
-		if (node.kind == NodeKind::Index) return result; // 配列の要素は、必ず所有者
+		if (node.kind == NodeKind::Index && isOwnerElement(node)) return result;
+		if (!result.declaration) {
+			report(ErrorCode::MoveFromBorrower, node.position, node.kind == NodeKind::Index ? "配列の要素は所有権を持っていないので、'$$' で交換できません"
+				: "フィールド '" + node.text + "' は所有権を持っていないので、'$$' で交換できません");
+			return {};
+		}
 		const Node& declaration = *result.declaration;
 		if (isProperty(declaration) && (declaration.has(NodeFlagAccessor) || isReplaceable(node, declaration))) {
 			report(ErrorCode::NotAssignable, node.position, "プロパティ '" + declaration.text + "' は、get・set を通して読み書きするので、'$$' で交換できません");
@@ -3914,6 +4044,7 @@ private:
 		const Definition* function = nullptr;
 		if (callee.kind == NodeKind::Name || callee.kind == NodeKind::Member) {
 			const Resolved resolved = callee.kind == NodeKind::Name ? resolveName(callee) : resolveMember(callee);
+			if (resolved.isSubstring) return substringType(node, callee);
 			if (resolved.definition && isFunction(*resolved.definition)) function = resolved.definition;
 			if (resolved.local || resolved.memberType != ValueType::None) {
 				callee.type = nameType(callee, resolved);
@@ -3943,6 +4074,32 @@ private:
 				+ std::to_string(function->parameters.size()) + " 個ですが、" + std::to_string(count) + " 個指定されています");
 		}
 		return function->returnType;
+	}
+
+	/// <summary>文字列の substring の呼び出しの型を返す。ノードを Substring に変える。</summary>
+	/// <param name="node">Call のノード。</param>
+	/// <param name="callee">呼び出す式。文字列は調べ終わっていること。</param>
+	Type substringType(Node& node, const Node& callee)
+	{
+		const size_t count = node.children.size() - 1;
+		node.kind = NodeKind::Substring;
+		node.text = callee.text;
+		node.namePosition = callee.namePosition;
+		node.nameToken = callee.nameToken;
+		node.children[0] = callee.children[0];
+		for (size_t i = 0; i < count; ++i) {
+			Node& argument = *node.children[i + 1];
+			const Type type = checkValue(argument, i < 2 ? ValueType::Int64 : ValueType::Unknown);
+			if (canConvert(type, ValueType::Int64)) {
+				argument.convertedType = ValueType::Int64;
+			} else if (count == 2) {
+				reportConversion(ErrorCode::ArgumentTypeMismatch, argument.position, "引数の型 ", type, ValueType::Int64);
+			}
+		}
+		if (count != 2) {
+			report(ErrorCode::ArgumentCountMismatch, node.position, "'substring' の引数は 2 個ですが、" + std::to_string(count) + " 個指定されています");
+		}
+		return node.children[0]->type;
 	}
 
 	/// <summary>値を通して呼び出す場合の、関数ポインタ型の定義を返す。呼び出せない値の場合は報告し、型が分かるときだけ定義を返す。</summary>
@@ -4103,7 +4260,7 @@ private:
 			item->declaration = field;
 			if (field) classify(*item, TokenKind::Property);
 			const Type type = checkValue(*item->children[0], item->type);
-			checkAssignable(*item->children[0], type, item->type);
+			if (checkAssignable(*item->children[0], type, item->type)) checkReceiver(*item->children[0], Receiver::BorrowerVariable);
 		}
 		return isKnown ? expected : ValueType::Unknown;
 	}
@@ -4125,8 +4282,9 @@ private:
 			reportPossiblyNull(node.namePosition, *node.children[0]);
 			return ValueType::Unknown;
 		}
+		if (isString(array)) return array == ValueType::String8 ? ValueType::Char8 : array == ValueType::String16 ? ValueType::Char16 : ValueType::Char32;
 		if (array.kind != ValueType::Array) {
-			report(ErrorCode::IndexOfNonArray, node.namePosition, quoted(array) + " は配列ではないので、添え字は付けられません");
+			report(ErrorCode::IndexOfNonArray, node.namePosition, quoted(array) + " は配列でも文字列でもないので、添え字は付けられません");
 			return ValueType::Unknown;
 		}
 		return elementOf(array).type;
@@ -4143,7 +4301,7 @@ private:
 		}
 		const Type element = isKnown ? elementOf(expected).type : ValueType::Unknown;
 		for (Node* value : node.children) {
-			if (checkAssignable(*value, checkValue(*value, element), element) && isKnown) checkReceiver(*value, Receiver::OwnerVariable);
+			if (checkAssignable(*value, checkValue(*value, element), element) && isKnown) checkReceiver(*value, elementOf(expected).has(NodeFlagOwner) ? Receiver::OwnerVariable : Receiver::BorrowerVariable);
 		}
 		return isKnown ? expected : ValueType::Unknown;
 	}
@@ -4160,6 +4318,9 @@ private:
 	static bool hasSameSignature(const Definition& function, const Definition& pointer)
 	{
 		const auto isSame = [](Type left, Type right) { return left == right || left == ValueType::Unknown || right == ValueType::Unknown; };
+		// 所有権を渡す文字列は、外部のコードとの間で受け渡せない
+		const std::vector<Node*>& parameters = function.node->children[0]->children;
+		if (function.node->has(NodeFlagOwner) || std::any_of(parameters.begin(), parameters.end(), [](const Node* parameter) { return parameter->has(NodeFlagOwner); })) return false;
 		return isSame(function.returnType, pointer.returnType)
 			&& std::equal(function.parameters.begin(), function.parameters.end(), pointer.parameters.begin(), pointer.parameters.end(), isSame);
 	}
@@ -4175,7 +4336,7 @@ private:
 		if (reportMissingLibrary(node, pointer)) return ValueType::Unknown;
 		if (hasSameSignature(function, pointer)) return withoutNull(expected);
 		report(ErrorCode::FunctionPointerMismatch, node.position,
-			"関数 '" + function.node->text + "' の引数または戻り値の型が、関数ポインタ型 '" + pointer.node->text + "' の宣言と異なります");
+			"関数 '" + function.node->text + "' の引数または戻り値の型か所有権が、関数ポインタ型 '" + pointer.node->text + "' の宣言と異なります");
 		return ValueType::Unknown;
 	}
 

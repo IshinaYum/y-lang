@@ -51,14 +51,19 @@ bool isFloating(yca::ValueType type)
 /// <summary>例外が発生することがある文または演算かどうかを返す。オブジェクトと配列の生成は含まない。</summary>
 bool canThrow(const yca::INode& node)
 {
+	// 所有者の破棄と、文字列の作成に使う関数も、例外処理と一緒に用意する
+	if (hasFlag(node, yca::NodeFlagOwner)) return true;
 	switch (node.getKind()) {
 	case yca::NodeKind::Throw:
 	case yca::NodeKind::Try:
+	case yca::NodeKind::New:
+	case yca::NodeKind::Substring:
+	case yca::NodeKind::Index:
 		return true;
 	case yca::NodeKind::Binary:
-		return (textOf(node) == "/" && !isFloating(node.getType())) || textOf(node) == "%";
+		return (textOf(node) == "+" && isString(node.getType())) || (textOf(node) == "/" && !isFloating(node.getType())) || textOf(node) == "%";
 	case yca::NodeKind::Assignment:
-		return (textOf(node) == "/=" && !isFloating(node.getType())) || textOf(node) == "%=";
+		return (textOf(node) == "+=" && isString(node.getType())) || (textOf(node) == "/=" && !isFloating(node.getType())) || textOf(node) == "%=";
 	case yca::NodeKind::Cast:
 		return !isFloating(node.getType()) && isFloating(node.getChild(1)->getConvertedType());
 	default:
@@ -105,6 +110,16 @@ bool isComInterface(const yca::INode& node)
 bool isObject(yca::ValueType type)
 {
 	return isClassOrInterface(type) || type == yca::ValueType::Array || type == yca::ValueType::ComInterface;
+}
+
+bool isString(yca::ValueType type)
+{
+	return type == yca::ValueType::String8 || type == yca::ValueType::String16 || type == yca::ValueType::String32;
+}
+
+bool isOwnable(yca::ValueType type)
+{
+	return isObject(type) || isString(type);
 }
 
 bool isClassOrInterface(yca::ValueType type)

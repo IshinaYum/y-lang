@@ -67,6 +67,9 @@ bool isNumeric(Type type);
 /// <summary>文字列型かどうかを返す。</summary>
 bool isString(Type type);
 
+/// <summary>文字型かどうかを返す。</summary>
+bool isCharacter(Type type);
+
 /// <summary>整数型のビット数を返す。整数型でない場合は 0。</summary>
 uint32_t integerBits(Type type);
 
@@ -119,6 +122,10 @@ bool isClassOrInterface(Type type);
 
 /// <summary>オブジェクトを指す型（クラス・インタフェース・配列・COM インタフェース）かどうかを返す。所有権の対象になる。</summary>
 bool isObject(Type type);
+
+/// <summary>所有権の対象になる型（オブジェクトを指す型と文字列型）かどうかを返す。</summary>
+/// <remarks>文字列型では、オブジェクトと異なり、所有権のないプロパティと配列の要素も宣言できる。</remarks>
+bool isOwnable(Type type);
 
 /// <summary>配列の要素の型を書いた、Type のノードを返す。</summary>
 /// <param name="array">配列の型。</param>

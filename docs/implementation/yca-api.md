@@ -135,7 +135,7 @@ virtual Status getTokens(uint32_t sourceIndex, const Token** tokens, uint32_t* c
 | `Keyword` | キーワード（`true`・`false`・`null` を含む） | `keyword` | 字句解析 |
 | `PrimitiveType` | `int32`・`string` など、キーワードのうち型を表すもの | `type` | 字句解析 |
 | `Number` | 整数・浮動小数リテラル | `number` | 字句解析 |
-| `String` | 文字列リテラル | `string` | 字句解析 |
+| `String` | 文字列リテラル、文字リテラル | `string` | 字句解析 |
 | `Operator` | 演算子 | `operator` | 字句解析 |
 | `Punctuation` | かっこ・`;`・`:` などの記号 | （送らない） | 字句解析 |
 | `Identifier` | 分類が決まらなかった識別子 | （送らない） | 字句解析 |

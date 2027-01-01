@@ -172,8 +172,6 @@ var q = "\u{D83D}";             // エラー：サロゲートの範囲
 
 ## 5. 文字リテラル
 
-> 状態：仕様は決定済みで、まだ実装していません。
-
 ```ebnf
 char_literal = "'" ( char_char | escape_sequence ) "'" [ char_suffix ] ;
 char_suffix  = "u8" | "u16" | "u32" ;

@@ -32,6 +32,14 @@ using yca::NodeKind;
 using yca::ValueType;
 
 constexpr const char* stringEqualsName = "$yc.stringEquals";
+constexpr const char* stringLengthName = "$yc.stringLength";
+constexpr const char* newStringName = "$yc.newString";
+constexpr const char* concatStringsName = "$yc.concatStrings";
+constexpr const char* copyStringName = "$yc.copyString";
+constexpr const char* copyMemoryName = "$yc.copyMemory";
+constexpr const char* copyTerminatedName = "$yc.copyTerminated"; // 後ろに、1 単位のビット数が付く
+constexpr const char* substringName = "$yc.substring";
+constexpr const char* freeStringName = "$yc.freeString";
 constexpr const char* allocateName = "$yc.allocate";
 constexpr const char* freeName = "$yc.free";
 constexpr const char* destroyName = "$yc.destroy";
@@ -46,6 +54,8 @@ constexpr const char* newArrayName = "$yc.newArray";
 constexpr const char* arrayTypeName = "$yc.array$$type";
 constexpr const char* objectArrayTypeName = "$yc.array.object$$type";
 constexpr const char* interfaceArrayTypeName = "$yc.array.interface$$type";
+constexpr const char* stringArrayTypeName = "$yc.array.string$$type"; // 文字列を所有する配列
+constexpr const char* dropStringArrayName = "$yc.array.string$$drop";
 constexpr const char* dropObjectArrayName = "$yc.array.object$$drop";
 constexpr const char* dropInterfaceArrayName = "$yc.array.interface$$drop";
 constexpr const char* dropPartName = "$yc.dropPart";
@@ -59,6 +69,9 @@ constexpr uint32_t exceptionCode = 0xE0594C58;
 // 型の情報の中での位置
 constexpr uint64_t typeBaseOffset = 8;
 constexpr uint64_t typeIdentifierOffset = 16;
+
+// 組み込みの Exception の識別子（Program::builtinIdentifierOf）
+constexpr auto exceptionIdentifier = static_cast<uint32_t>(BuiltinException::Exception);
 
 // 文字列の値が指す位置より前にある、長さのバイト数
 constexpr uint64_t stringHeaderSize = 8;
@@ -132,6 +145,7 @@ bool canLeave(const INode& node)
 		case NodeKind::FloatLiteral:
 		case NodeKind::BoolLiteral:
 		case NodeKind::StringLiteral:
+		case NodeKind::CharacterLiteral:
 		case NodeKind::NullLiteral:
 		case NodeKind::This:
 		case NodeKind::SizeOf:
@@ -143,7 +157,7 @@ bool canLeave(const INode& node)
 			if (const INode* const declaration = current.getDeclaration(); declaration && isProperty(*declaration)) return true;
 			break;
 		case NodeKind::Binary:
-			if (textOf(current) == "/" || textOf(current) == "%") return true;
+			if (textOf(current) == "/" || textOf(current) == "%" || isString(current.getType())) return true;
 			break;
 		case NodeKind::Parenthesized:
 		case NodeKind::Prefix:
@@ -163,8 +177,8 @@ bool canLeave(const INode& node)
 	return false;
 }
 
-/// <summary>値と一緒にオブジェクトの所有権を渡す式かどうかを返す。</summary>
-/// <param name="node">型がオブジェクトの式、またはその値を返すブロック。</param>
+/// <summary>値と一緒に、オブジェクトまたは文字列の所有権を渡す式かどうかを返す。</summary>
+/// <param name="node">型がオブジェクトまたは文字列の式、またはその値を返すブロック。</param>
 bool givesOwnership(const INode& node)
 {
 	std::vector<const INode*> stack{ &node };
@@ -176,6 +190,9 @@ bool givesOwnership(const INode& node)
 		case NodeKind::New:
 		case NodeKind::ArrayLiteral:
 			return true;
+		case NodeKind::Binary:
+			if (hasFlag(current, yca::NodeFlagOwner)) return true;
+			break;
 		case NodeKind::ComOperation:
 			if (textOf(current) == "adopt" || textOf(current) == "addRef") return true;
 			break;
@@ -510,8 +527,10 @@ public:
 
 	/// <summary>配列の型の情報を返す。まだ無い場合は宣言する。</summary>
 	/// <param name="element">要素の型。</param>
-	llvm::GlobalVariable* arrayType(ValueType element) const
+	/// <param name="isOwner">要素が値を所有するかどうか。オブジェクトの場合は、必ず true。</param>
+	llvm::GlobalVariable* arrayType(ValueType element, bool isOwner) const
 	{
+		if (isOwner && isString(element)) return typeInformation(stringArrayTypeName);
 		const char* const name = element == ValueType::Class ? objectArrayTypeName : element == ValueType::Interface ? interfaceArrayTypeName : arrayTypeName;
 		return typeInformation(name);
 	}
@@ -640,6 +659,69 @@ public:
 			{ pointer, pointer, llvm::Type::getInt64Ty(context()) }, false));
 		result->setDoesNotThrow();
 		return result;
+	}
+
+	/// <summary>文字列を作る関数と、文字列の長さを返す関数の、共通の宣言を返す。まだ無い場合は宣言する。</summary>
+	/// <param name="name">関数の名前。</param>
+	/// <param name="result">戻り値の型。</param>
+	/// <param name="parameters">引数の型。</param>
+	llvm::Function* stringFunction(const char* name, llvm::Type* result, const std::vector<llvm::Type*>& parameters) const
+	{
+		if (llvm::Function* existing = module_.getFunction(name)) return existing;
+		return createFunction(name, llvm::FunctionType::get(result, parameters, false));
+	}
+
+	/// <summary>文字列の長さを返す関数を返す。引数は、文字列。null の場合は 0 を返す。</summary>
+	llvm::Function* stringLength() const
+	{
+		llvm::Function* const result = stringFunction(stringLengthName, llvm::Type::getInt64Ty(context()), { llvm::PointerType::getUnqual(context()) });
+		result->setDoesNotThrow();
+		return result;
+	}
+
+	/// <summary>内容が 0 で埋まった文字列を作る関数を返す。引数は、長さと、1 単位のバイト数。</summary>
+	llvm::Function* newString() const
+	{
+		llvm::Type* const int64 = llvm::Type::getInt64Ty(context());
+		return stringFunction(newStringName, llvm::PointerType::getUnqual(context()), { int64, int64 });
+	}
+
+	/// <summary>2 つの文字列をつなぐ関数を返す。引数は、左側、右側、1 単位のバイト数。</summary>
+	llvm::Function* concatStrings() const
+	{
+		llvm::Type* const pointer = llvm::PointerType::getUnqual(context());
+		return stringFunction(concatStringsName, pointer, { pointer, pointer, llvm::Type::getInt64Ty(context()) });
+	}
+
+	/// <summary>文字列を複製する関数を返す。引数は、文字列と、1 単位のバイト数。</summary>
+	llvm::Function* copyString() const
+	{
+		llvm::Type* const pointer = llvm::PointerType::getUnqual(context());
+		return stringFunction(copyStringName, pointer, { pointer, llvm::Type::getInt64Ty(context()) });
+	}
+
+	/// <summary>メモリの内容から文字列を作る関数を返す。引数は、アドレス、長さ、1 単位のバイト数。</summary>
+	llvm::Function* copyMemory() const
+	{
+		llvm::Type* const pointer = llvm::PointerType::getUnqual(context());
+		llvm::Type* const int64 = llvm::Type::getInt64Ty(context());
+		return stringFunction(copyMemoryName, pointer, { pointer, int64, int64 });
+	}
+
+	/// <summary>NUL で終わるメモリの内容から文字列を作る関数を返す。引数は、アドレス。</summary>
+	/// <param name="bits">1 単位のビット数。</param>
+	llvm::Function* copyTerminated(uint32_t bits) const
+	{
+		llvm::Type* const pointer = llvm::PointerType::getUnqual(context());
+		return stringFunction((copyTerminatedName + std::to_string(bits)).c_str(), pointer, { pointer });
+	}
+
+	/// <summary>部分文字列を作る関数を返す。引数は、文字列、開始位置、長さ、1 単位のバイト数。</summary>
+	llvm::Function* substring() const
+	{
+		llvm::Type* const pointer = llvm::PointerType::getUnqual(context());
+		llvm::Type* const int64 = llvm::Type::getInt64Ty(context());
+		return stringFunction(substringName, pointer, { pointer, int64, int64, int64 });
 	}
 
 	/// <summary>例外を外に出さずに関数を呼び出す。例外が外に出る場合は、巻き戻す前に異常終了する。</summary>
@@ -1381,7 +1463,7 @@ private:
 			emitBranch(endBlock);
 		}
 		builder_.SetInsertPoint(endBlock);
-		const bool isOwner = slot && isObject(node.getType()) && givesOwnership(node);
+		const bool isOwner = slot && isOwnable(node.getType()) && givesOwnership(node);
 		emitCleanups(first, isOwner ? slot : nullptr, node.getType());
 		cleanups_.resize(first);
 		if (!slot) return nullptr;
@@ -1442,17 +1524,24 @@ private:
 		builder_.SetInsertPoint(end);
 	}
 
-	/// <summary>オブジェクトを所有するプロパティがあるクラスかどうかを返す。基底クラスのものは含まない。</summary>
-	static bool hasOwnedProperty(const INode& declaration)
+	/// <summary>値を所有するプロパティかどうかを返す。組み込みの Exception の message は、「$」が付いていなくても、渡された文字列の複製を所有する。</summary>
+	/// <param name="declaration">プロパティを宣言したクラス。</param>
+	bool ownsValue(const INode& declaration, const INode& property) const
+	{
+		return isStoredProperty(property) && (hasFlag(property, yca::NodeFlagOwner) || module_.program().builtinIdentifierOf(declaration) == exceptionIdentifier);
+	}
+
+	/// <summary>オブジェクトか文字列を所有するプロパティがあるクラスかどうかを返す。基底クラスのものは含まない。</summary>
+	bool hasOwnedProperty(const INode& declaration) const
 	{
 		for (uint32_t i = 1; i < declaration.getChildCount(); ++i) {
-			if (isStoredProperty(*declaration.getChild(i)) && hasFlag(*declaration.getChild(i), yca::NodeFlagOwner)) return true;
+			if (ownsValue(declaration, *declaration.getChild(i))) return true;
 		}
 		return false;
 	}
 
 	/// <summary>メモリの解放のほかに、破棄するときに行う処理があるクラスかどうかを返す。</summary>
-	static bool needsDrop(const INode& declaration)
+	bool needsDrop(const INode& declaration) const
 	{
 		for (const INode* current = &declaration; current; current = baseClassOf(*current)) {
 			// 別の DLL のクラスの場合は、デストラクタの有無が分からない
@@ -1599,7 +1688,14 @@ private:
 			setLocation(initializer->getLocation());
 			emitArguments(*initializer, 0, signatureOf(constructor), arguments);
 		}
-		emitCallTo(constructor, this_, arguments, nullptr);
+		if (initializer && initializer->getChildCount() != 0 && module_.program().builtinIdentifierOf(*owner_) == static_cast<uint32_t>(BuiltinException::OutOfMemory)) {
+			// OutOfMemoryException の message を複製できない場合は、別の OutOfMemoryException を送出せずに、異常終了する
+			llvm::Function* const function = module_.functionOf(constructor);
+			arguments.insert(arguments.begin(), this_);
+			module_.createGuardedCall(builder_, function->getFunctionType(), function, arguments);
+		} else {
+			emitCallTo(constructor, this_, arguments, nullptr);
+		}
 		endCleanups(first);
 	}
 
@@ -1615,16 +1711,17 @@ private:
 	{
 		for (uint32_t i = owner_->getChildCount(); i > 1; --i) {
 			const INode& property = *owner_->getChild(i - 1);
-			if (!isStoredProperty(property) || !hasFlag(property, yca::NodeFlagOwner)) continue;
+			if (!ownsValue(*owner_, property)) continue;
 			emitDestroy(load(fieldAddress(this_, module_.layouts().propertyOffset(*owner_, property)), property), property.getType());
 		}
 	}
 
-	/// <summary>オブジェクトを破棄する。ポインタが 0 の場合は何もしない。</summary>
+	/// <summary>オブジェクトまたは文字列を破棄する。ポインタが 0 の場合は何もしない。</summary>
 	/// <param name="type">値の型。COM インタフェースの場合は、COM 参照を解放する。</param>
 	void emitDestroy(llvm::Value* object, ValueType type)
 	{
-		const char* const name = type == ValueType::Interface ? destroyInterfaceName : type == ValueType::ComInterface ? releaseComName : destroyName;
+		const char* const name = type == ValueType::Interface ? destroyInterfaceName : type == ValueType::ComInterface ? releaseComName
+			: isString(type) ? freeStringName : destroyName;
 		createSafeCall(module_.safePointerFunction(name), { object });
 	}
 
@@ -1753,8 +1850,12 @@ private:
 			return;
 		}
 		const INode& target = withoutParentheses(node);
-		// 配列の要素は、必ず所有者
-		const bool isOwner = isObject(node.getType()) && (target.getKind() == NodeKind::Index || hasFlag(*target.getDeclaration(), yca::NodeFlagOwner));
+		const bool isElement = target.getKind() == NodeKind::Index;
+		if (!isElement && owner_ && isString(node.getType()) && isProperty(*target.getDeclaration()) && module_.program().builtinIdentifierOf(*owner_) == exceptionIdentifier) {
+			// Exception のコンストラクタの「message = text」では、複製を所有する
+			if (!llvm::isa<llvm::ConstantPointerNull>(value)) value = emitStringCall(module_.copyString(), { value, unitSizeOf(node) });
+		}
+		const bool isOwner = isOwnable(node.getType()) && hasFlag(isElement ? elementOf(withoutParentheses(*target.getChild(0))) : *target.getDeclaration(), yca::NodeFlagOwner);
 		llvm::Value* const previous = isOwner ? builder_.CreateLoad(builder_.getPtrTy(), place.address) : nullptr;
 		store(value, place.address, node);
 		if (previous) emitDestroy(previous, node.getType());
@@ -1767,7 +1868,7 @@ private:
 	{
 		const INode& element = elementOf(node);
 		llvm::Function* const create = module_.newArray();
-		return createCall(create->getFunctionType(), create, { module_.arrayType(element.getType()), count, builder_.getInt64(module_.layouts().of(element).size) });
+		return createCall(create->getFunctionType(), create, { module_.arrayType(element.getType(), hasFlag(element, yca::NodeFlagOwner)), count, builder_.getInt64(module_.layouts().of(element).size) });
 	}
 
 	/// <summary>配列の要素を、先頭から順に、引数なしのコンストラクタで生成する。</summary>
@@ -1856,9 +1957,62 @@ private:
 		return builder_.CreatePtrAdd(fieldAddress(array, arrayHeaderSize), builder_.CreateMul(index, builder_.getInt64(size)), "", llvm::GEPNoWrapFlags::inBounds());
 	}
 
+	/// <summary>文字列の 1 単位のバイト数を返す。</summary>
+	/// <param name="node">型が文字列のノード。</param>
+	llvm::ConstantInt* unitSizeOf(const INode& node)
+	{
+		return builder_.getInt64(stringUnitBits(node.getType()) / 8);
+	}
+
+	/// <summary>文字列を作る関数を呼び出す。</summary>
+	llvm::Value* emitStringCall(llvm::Function* function, const std::vector<llvm::Value*>& arguments)
+	{
+		return createCall(function->getFunctionType(), function, arguments);
+	}
+
+	/// <summary>文字列の長さを読む。null の場合は 0 になる。</summary>
+	llvm::Value* emitStringLength(llvm::Value* text)
+	{
+		return builder_.CreateCall(module_.stringLength(), { text });
+	}
+
+	/// <summary>文字列を作る new() を生成する。</summary>
+	llvm::Value* emitNewString(const INode& node)
+	{
+		const INode& source = *node.getChild(0);
+		llvm::Value* const value = emitValue(source);
+		if (isString(source.getConvertedType())) return emitStringCall(module_.copyString(), { value, unitSizeOf(node) });
+		llvm::Value* const length = node.getChildCount() > 1 ? emitValue(*node.getChild(1)) : nullptr;
+		llvm::Value* const address = builder_.CreateIntToPtr(value, builder_.getPtrTy());
+		if (!length) return emitStringCall(module_.copyTerminated(stringUnitBits(node.getType())), { address });
+		return emitStringCall(module_.copyMemory(), { address, length, unitSizeOf(node) });
+	}
+
+	/// <summary>substring を生成する。所有権は、呼び出し元が受け取る。</summary>
+	llvm::Value* emitSubstring(const INode& node)
+	{
+		llvm::Value* const text = emitValue(*node.getChild(0));
+		llvm::Value* const start = emitValue(*node.getChild(1));
+		llvm::Value* const length = emitValue(*node.getChild(2));
+		return emitStringCall(module_.substring(), { text, start, length, unitSizeOf(node) });
+	}
+
+	/// <summary>文字列の文字を読む。添え字が範囲の外の場合は、例外を送出する。</summary>
+	/// <param name="node">Index のノード。</param>
+	llvm::Value* emitStringElement(const INode& node)
+	{
+		llvm::Value* const text = emitValue(*node.getChild(0));
+		llvm::Value* const index = emitValue(*node.getChild(1));
+		// 符号なしで比べるので、負の添え字も範囲の外になる
+		emitCheck(builder_.CreateICmpULT(index, emitStringLength(text)), BuiltinException::IndexOutOfRange);
+		llvm::Type* const type = module_.typeOf(node.getType());
+		return builder_.CreateLoad(type, builder_.CreateInBoundsGEP(type, text, { index }));
+	}
+
 	/// <summary>new() を生成する。</summary>
 	llvm::Value* emitNew(const INode& node)
 	{
+		if (isString(node.getType())) return emitNewString(node);
 		if (node.getType() == ValueType::Array) {
 			if (node.getChildCount() == 0) return emitNewArray(node, builder_.getInt64(0));
 			llvm::Value* const count = emitValue(*node.getChild(0));
@@ -1897,6 +2051,7 @@ private:
 	llvm::Value* emitMove(const INode& node)
 	{
 		const INode& operand = *node.getChild(0);
+		if (operand.getKind() == NodeKind::Substring) return emitSubstring(operand);
 		return operand.getKind() == NodeKind::Call ? emitCall(operand, nullptr) : takeObject(addressOf(operand));
 	}
 
@@ -1991,7 +2146,7 @@ private:
 		const INode* const result = node.getChild(0);
 		llvm::Value* value = result ? emitFullValue(*result) : nullptr;
 		const bool hasFinally = std::any_of(cleanups_.begin(), cleanups_.end(), [](const Cleanup& cleanup) { return cleanup.kind == CleanupKind::Finally; });
-		if (value && hasFinally && isObject(result->getType()) && givesOwnership(*result)) {
+		if (value && hasFinally && isOwnable(result->getType()) && givesOwnership(*result)) {
 			// finally で例外が発生した場合に、返すはずだったオブジェクトを破棄できるようにする
 			llvm::AllocaInst* const slot = createObjectSlot();
 			builder_.CreateStore(value, slot);
@@ -2241,11 +2396,14 @@ private:
 			return builder_.getInt1(textOf(node) == "true");
 		case NodeKind::StringLiteral:
 			return module_.stringOf(textOf(node), stringUnitBits(node.getType()));
+		case NodeKind::CharacterLiteral:
+			return llvm::ConstantInt::get(type, node.getIntegerValue());
 		case NodeKind::Name:
 		case NodeKind::Member:
-			// 宣言が無いのは、配列の length と handle だけ
+			// 宣言が無いのは、配列と文字列の length と handle だけ
 			if (!node.getDeclaration()) {
 				llvm::Value* const array = emitValue(*node.getChild(0));
+				if (isString(node.getChild(0)->getType())) return node.getType() == ValueType::Handle ? builder_.CreatePtrToInt(array, type) : emitStringLength(array);
 				return node.getType() == ValueType::Handle ? builder_.CreatePtrToInt(fieldAddress(array, arrayHeaderSize), type) : emitArrayLength(array);
 			}
 			if (node.getDeclaration()->getKind() == NodeKind::EnumMember) {
@@ -2253,6 +2411,7 @@ private:
 			}
 			return readPlace(placeOf(node), node);
 		case NodeKind::Index:
+			if (isString(node.getChild(0)->getType())) return emitStringElement(node);
 			return readPlace(placeOf(node), node);
 		case NodeKind::ArrayLiteral:
 			return emitArrayLiteral(node);
@@ -2287,8 +2446,13 @@ private:
 		}
 		case NodeKind::Call: {
 			llvm::Value* const value = emitCall(node, nullptr);
-			// $ の無い呼び出しで返されたオブジェクトは、式全体の評価が終わった後に破棄する
-			if (isObject(node.getType()) && hasFlag(*withoutParentheses(*node.getChild(0)).getDeclaration(), yca::NodeFlagOwner)) holdObject(value, node.getType());
+			// $ の無い呼び出しで返されたオブジェクトと文字列は、式全体の評価が終わった後に破棄する
+			if (isOwnable(node.getType()) && hasFlag(*withoutParentheses(*node.getChild(0)).getDeclaration(), yca::NodeFlagOwner)) holdObject(value, node.getType());
+			return value;
+		}
+		case NodeKind::Substring: {
+			llvm::Value* const value = emitSubstring(node);
+			holdObject(value, node.getType());
 			return value;
 		}
 		case NodeKind::ComOperation:
@@ -2384,6 +2548,8 @@ private:
 		for (auto item = chain.rbegin(); item != chain.rend(); ++item) {
 			const INode& operation = **item;
 			value = emitOperation(textOf(operation), value, operation.getChild(0)->getConvertedType(), *operation.getChild(1));
+			// 連結した文字列を受け取る先が無い場合は、式全体の評価が終わった後に破棄する
+			if (isString(operation.getType()) && !hasFlag(operation, yca::NodeFlagOwner)) holdObject(value, operation.getType());
 			// 全体の値の変換は、呼び出し元で行う
 			if (&operation != &node) value = convert(value, operation.getType(), operation.getConvertedType());
 		}
@@ -2399,6 +2565,7 @@ private:
 	{
 		if (op == "&&" || op == "||") return emitShortCircuit(op == "&&", left, rightNode);
 		llvm::Value* const right = emitValue(rightNode);
+		if (op == "+" && isString(type)) return emitStringCall(module_.concatStrings(), { left, right, builder_.getInt64(stringUnitBits(type) / 8) });
 		if (op == "+") return isFloating(type) ? builder_.CreateFAdd(left, right) : builder_.CreateAdd(left, right);
 		if (op == "-") return isFloating(type) ? builder_.CreateFSub(left, right) : builder_.CreateSub(left, right);
 		if (op == "*") return isFloating(type) ? builder_.CreateFMul(left, right) : builder_.CreateMul(left, right);
@@ -3037,7 +3204,7 @@ void generateExceptionFunctions(llvm::Module& module, const ModuleGenerator& gen
 	builder.CreateRet(builder.getInt32(0));
 }
 
-/// <summary>オブジェクトを要素とする配列の、すべての要素を後ろから順に破棄し、メモリを解放する関数を作る。</summary>
+/// <summary>オブジェクトまたは文字列を所有する配列の、すべての要素を後ろから順に破棄し、メモリを解放する関数を作る。</summary>
 /// <param name="name">作る関数の名前。</param>
 /// <param name="destroyElementName">要素を破棄する関数の名前。</param>
 llvm::Function* generateArrayDrop(const ModuleGenerator& generator, const char* name, const char* destroyElementName)
@@ -3099,15 +3266,16 @@ void generateArrayFunctions(const ModuleGenerator& generator)
 	builder.CreateStore(count, builder.CreatePtrAdd(array, builder.getInt64(arrayLengthOffset)));
 	builder.CreateRet(array);
 
-	const auto defineType = [&](ValueType element, llvm::Function* drop) {
-		llvm::GlobalVariable* const type = generator.arrayType(element);
+	const auto defineType = [&](ValueType element, bool isOwner, llvm::Function* drop) {
+		llvm::GlobalVariable* const type = generator.arrayType(element, isOwner);
 		generator.defineType(*type, drop, nullptr, 0);
 		generator.setVisibility(*type, false);
 	};
-	// 要素がオブジェクトではない配列は、メモリを解放するだけで破棄できる
-	defineType(ValueType::Int8, generator.safePointerFunction(freeName));
-	defineType(ValueType::Class, generateArrayDrop(generator, dropObjectArrayName, destroyName));
-	defineType(ValueType::Interface, generateArrayDrop(generator, dropInterfaceArrayName, destroyInterfaceName));
+	// 要素が何も所有しない配列は、メモリを解放するだけで破棄できる
+	defineType(ValueType::Int8, false, generator.safePointerFunction(freeName));
+	defineType(ValueType::Class, true, generateArrayDrop(generator, dropObjectArrayName, destroyName));
+	defineType(ValueType::String16, true, generateArrayDrop(generator, dropStringArrayName, freeStringName));
+	defineType(ValueType::Interface, true, generateArrayDrop(generator, dropInterfaceArrayName, destroyInterfaceName));
 }
 
 /// <summary>2 つの文字列の長さと内容を比べる関数を作る。</summary>
@@ -3161,6 +3329,158 @@ void generateStringEquals(const ModuleGenerator& generator)
 	builder.CreateRet(builder.getTrue());
 	builder.SetInsertPoint(different);
 	builder.CreateRet(builder.getFalse());
+}
+
+/// <summary>文字列の長さを返す関数を作る。</summary>
+void generateStringLength(const ModuleGenerator& generator)
+{
+	llvm::Function* const function = generator.stringLength();
+	generator.setVisibility(*function, false);
+	const auto createBlock = [&](const char* name) { return llvm::BasicBlock::Create(generator.context(), name, function); };
+	llvm::IRBuilder<> builder(createBlock("entry"));
+	llvm::BasicBlock* const some = createBlock("some");
+	llvm::BasicBlock* const none = createBlock("none");
+	llvm::Value* const text = function->getArg(0);
+	builder.CreateCondBr(builder.CreateIsNull(text), none, some);
+	builder.SetInsertPoint(some);
+	builder.CreateRet(builder.CreateLoad(builder.getInt64Ty(), builder.CreatePtrAdd(text, builder.getInt64(0 - stringHeaderSize))));
+	builder.SetInsertPoint(none);
+	builder.CreateRet(builder.getInt64(0));
+}
+
+/// <summary>文字列を作る関数と、破棄する関数を作る。</summary>
+void generateStringFunctions(const ModuleGenerator& generator)
+{
+	llvm::IRBuilder<> builder(generator.context());
+	llvm::Function* function = nullptr;
+	const auto createBlock = [&](const char* name) { return llvm::BasicBlock::Create(generator.context(), name, function); };
+	const auto begin = [&](llvm::Function* target) {
+		function = target;
+		generator.setVisibility(*function, false);
+		builder.SetInsertPoint(createBlock("entry"));
+	};
+	// 条件が成り立たない場合に、例外を送出する
+	const auto check = [&](llvm::Value* condition, BuiltinException kind) {
+		llvm::BasicBlock* const success = createBlock("ok");
+		llvm::BasicBlock* const failure = createBlock("failure");
+		builder.CreateCondBr(condition, success, failure);
+		builder.SetInsertPoint(failure);
+		builder.CreateCall(generator.throwBuiltin(kind));
+		builder.CreateUnreachable();
+		builder.SetInsertPoint(success);
+	};
+	// ポインタが null の場合に、null を返す
+	const auto returnNull = [&](llvm::Value* pointer) {
+		llvm::BasicBlock* const some = createBlock("some");
+		llvm::BasicBlock* const none = createBlock("none");
+		builder.CreateCondBr(builder.CreateIsNull(pointer), none, some);
+		builder.SetInsertPoint(none);
+		builder.CreateRet(llvm::ConstantPointerNull::get(builder.getPtrTy()));
+		builder.SetInsertPoint(some);
+	};
+	const auto copy = [&](llvm::Value* destination, llvm::Value* source, llvm::Value* length, llvm::Value* unit) {
+		builder.CreateMemCpy(destination, llvm::Align(1), source, llvm::Align(1), builder.CreateMul(length, unit));
+	};
+	const auto lengthOf = [&](llvm::Value* text) { return builder.CreateCall(generator.stringLength(), { text }); };
+
+	// 長さ、文字の並び、NUL の順に置く
+	llvm::Function* const create = generator.newString();
+	begin(create);
+	{
+		llvm::Value* const length = create->getArg(0);
+		llvm::Value* const unit = create->getArg(1);
+		constexpr uint64_t overhead = stringHeaderSize + sizeof(uint32_t); // 最も大きい NUL を含む
+		check(builder.CreateICmpULE(length, builder.CreateUDiv(builder.getInt64(static_cast<uint64_t>(INT64_MAX) - overhead), unit)), BuiltinException::OutOfMemory);
+		llvm::Value* const size = builder.CreateAdd(builder.CreateMul(length, unit), builder.CreateAdd(unit, builder.getInt64(stringHeaderSize)));
+		llvm::Value* const memory = builder.CreateCall(generator.allocate(), { size });
+		builder.CreateStore(length, memory);
+		builder.CreateRet(builder.CreatePtrAdd(memory, builder.getInt64(stringHeaderSize)));
+	}
+
+	begin(generator.concatStrings());
+	{
+		llvm::Value* const left = function->getArg(0);
+		llvm::Value* const right = function->getArg(1);
+		llvm::Value* const unit = function->getArg(2);
+		llvm::Value* const leftLength = lengthOf(left);
+		llvm::Value* const rightLength = lengthOf(right);
+		llvm::Value* const result = builder.CreateCall(create, { builder.CreateAdd(leftLength, rightLength), unit });
+		copy(result, left, leftLength, unit);
+		copy(builder.CreatePtrAdd(result, builder.CreateMul(leftLength, unit)), right, rightLength, unit);
+		builder.CreateRet(result);
+	}
+
+	begin(generator.copyString());
+	{
+		llvm::Value* const text = function->getArg(0);
+		llvm::Value* const unit = function->getArg(1);
+		returnNull(text);
+		llvm::Value* const length = lengthOf(text);
+		llvm::Value* const result = builder.CreateCall(create, { length, unit });
+		copy(result, text, length, unit);
+		builder.CreateRet(result);
+	}
+
+	llvm::Function* const copyMemory = generator.copyMemory();
+	begin(copyMemory);
+	{
+		llvm::Value* const source = function->getArg(0);
+		llvm::Value* const length = function->getArg(1);
+		llvm::Value* const unit = function->getArg(2);
+		check(builder.CreateICmpSGE(length, builder.getInt64(0)), BuiltinException::Argument);
+		returnNull(source);
+		llvm::Value* const result = builder.CreateCall(create, { length, unit });
+		copy(result, source, length, unit);
+		builder.CreateRet(result);
+	}
+
+	for (const uint32_t bits : { 8u, 16u, 32u }) {
+		begin(generator.copyTerminated(bits));
+		llvm::Value* const source = function->getArg(0);
+		llvm::Type* const unitType = builder.getIntNTy(bits);
+		returnNull(source);
+		llvm::BasicBlock* const entry = builder.GetInsertBlock();
+		llvm::BasicBlock* const condition = createBlock("condition");
+		llvm::BasicBlock* const end = createBlock("end");
+		builder.CreateBr(condition);
+		builder.SetInsertPoint(condition);
+		llvm::PHINode* const index = builder.CreatePHI(builder.getInt64Ty(), 2);
+		index->addIncoming(builder.getInt64(0), entry);
+		// 奇数のアドレスなどを渡されることもある
+		llvm::Value* const value = builder.CreateAlignedLoad(unitType, builder.CreateGEP(unitType, source, { index }), llvm::Align(1));
+		index->addIncoming(builder.CreateAdd(index, builder.getInt64(1)), condition);
+		builder.CreateCondBr(builder.CreateIsNull(value), end, condition);
+		builder.SetInsertPoint(end);
+		builder.CreateRet(builder.CreateCall(copyMemory, { source, index, builder.getInt64(bits / 8) }));
+	}
+
+	begin(generator.substring());
+	{
+		llvm::Value* const text = function->getArg(0);
+		llvm::Value* const start = function->getArg(1);
+		llvm::Value* const length = function->getArg(2);
+		llvm::Value* const unit = function->getArg(3);
+		// 符号なしで比べるので、負の値も範囲の外になる
+		llvm::Value* const whole = lengthOf(text);
+		check(builder.CreateICmpULE(start, whole), BuiltinException::IndexOutOfRange);
+		check(builder.CreateICmpULE(length, builder.CreateSub(whole, start)), BuiltinException::IndexOutOfRange);
+		llvm::Value* const result = builder.CreateCall(create, { length, unit });
+		copy(result, builder.CreatePtrAdd(text, builder.CreateMul(start, unit)), length, unit);
+		builder.CreateRet(result);
+	}
+
+	begin(generator.safePointerFunction(freeStringName));
+	{
+		llvm::Value* const text = function->getArg(0);
+		llvm::BasicBlock* const owned = createBlock("owned");
+		llvm::BasicBlock* const end = createBlock("end");
+		builder.CreateCondBr(builder.CreateIsNull(text), end, owned);
+		builder.SetInsertPoint(owned);
+		builder.CreateCall(generator.safePointerFunction(freeName), { builder.CreatePtrAdd(text, builder.getInt64(0 - stringHeaderSize)) });
+		builder.CreateBr(end);
+		builder.SetInsertPoint(end);
+		builder.CreateRetVoid();
+	}
 }
 
 // 大きなスタックを使う関数の先頭で、LLVM が呼び出す関数。
@@ -3271,7 +3591,9 @@ void generateRuntime(llvm::Module& module, const Program& program, const CodeOpt
 	ModuleGenerator generator(module, program, options);
 	if (!options.isDll) generateStart(module, generator, *program.entrypoint());
 	generateStringEquals(generator);
+	generateStringLength(generator);
 	if (program.usesExceptions()) {
+		generateStringFunctions(generator);
 		generateObjectFunctions(module, generator);
 		generateExceptionFunctions(module, generator);
 		for (uint32_t i = 0; i < program.builtin().getChildCount(); ++i) {

@@ -46,12 +46,6 @@ bool isFloating(Type type)
 	return type == ValueType::Float || type == ValueType::Double;
 }
 
-/// <summary>文字型かどうかを返す。</summary>
-bool isCharacter(Type type)
-{
-	return type == ValueType::Char8 || type == ValueType::Char16 || type == ValueType::Char32;
-}
-
 /// <summary>addressof の結果の型かどうかを返す。</summary>
 bool isPointer(Type type)
 {
@@ -163,6 +157,11 @@ bool isNumeric(Type type)
 bool isString(Type type)
 {
 	return type == ValueType::String8 || type == ValueType::String16 || type == ValueType::String32;
+}
+
+bool isCharacter(Type type)
+{
+	return type == ValueType::Char8 || type == ValueType::Char16 || type == ValueType::Char32;
 }
 
 uint32_t integerBits(Type type)
@@ -313,6 +312,11 @@ bool isClassOrInterface(Type type)
 bool isObject(Type type)
 {
 	return isClassOrInterface(type) || type.kind == ValueType::Array || type.kind == ValueType::ComInterface;
+}
+
+bool isOwnable(Type type)
+{
+	return isObject(type) || isString(type);
 }
 
 const Node& elementOf(Type array)

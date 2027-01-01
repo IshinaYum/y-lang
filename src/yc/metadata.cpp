@@ -18,6 +18,7 @@ constexpr uint16_t majorVersion = 6;
 constexpr uint16_t minorVersion = 0;
 constexpr uint16_t comMinorVersion = 1; // COM インタフェースのレコードがある場合
 constexpr uint16_t functionPointerMinorVersion = 2; // 関数ポインタ型のレコードがある場合
+constexpr uint16_t ownedStringMinorVersion = 3; // 文字列型の所有者がある場合
 constexpr size_t headerSize = 24;
 
 constexpr uint16_t packageKind = 1;
@@ -282,6 +283,12 @@ public:
 		return externalTypes_;
 	}
 
+	/// <summary>追加した内容に、文字列型の所有者があるかどうかを返す。</summary>
+	bool usesOwnedString() const noexcept
+	{
+		return usesOwnedString_;
+	}
+
 private:
 	/// <summary>関数と型に共通の、先頭の項目を作る。</summary>
 	static std::string begin(uint32_t packageIndex, const yca::INode& declaration)
@@ -312,6 +319,7 @@ private:
 		append(payload, !returnType ? noReturnType : hasFlag(function, yca::NodeFlagOwner) ? ownedReturnType : borrowedReturnType);
 		append(payload, parameterCountOf(function));
 		if (returnType) appendType(payload, *returnType);
+		noteOwner(function, returnType);
 		appendParameters(payload, function);
 	}
 
@@ -325,7 +333,16 @@ private:
 			appendString(payload, textOf(parameter));
 			append(payload, static_cast<uint8_t>((parameter.isConstant() ? constParameter : 0) | (hasFlag(parameter, yca::NodeFlagOwner) ? ownerParameter : 0)));
 			appendType(payload, parameter);
+			noteOwner(parameter, &parameter);
 		}
+	}
+
+	/// <summary>名前に「$」の付いた宣言の型が文字列の場合に、記録する。</summary>
+	/// <param name="declaration">宣言。</param>
+	/// <param name="type">型を表すノード。無い場合は nullptr。</param>
+	void noteOwner(const yca::INode& declaration, const yca::INode* type)
+	{
+		if (type && hasFlag(declaration, yca::NodeFlagOwner) && isString(type->getType())) usesOwnedString_ = true;
 	}
 
 	/// <summary>メソッドまたはクラスの関数を追加する。</summary>
@@ -345,6 +362,7 @@ private:
 		appendString(payload, textOf(property));
 		append(payload, visibilityOf(property.getAccess()));
 		appendType(payload, property);
+		noteOwner(property, &property);
 		append(payload, static_cast<uint8_t>(bit(yca::NodeFlagOwner, ownerProperty) | bit(yca::NodeFlagStatic, staticProperty)
 			| bit(yca::NodeFlagReadonly, readonlyProperty) | bit(yca::NodeFlagAccessor, accessorProperty) | (setter ? settableProperty : 0)
 			| bit(yca::NodeFlagOverride, overrideProperty)));
@@ -355,7 +373,7 @@ private:
 	/// <summary>式や宣言のノードが表す型の名前を追加する。</summary>
 	void appendType(std::string& payload, const yca::INode& node)
 	{
-
+		if (node.getType() == yca::ValueType::Array) noteOwner(elementOf(node), &elementOf(node));
 		const yca::INode* const declaration = (node.getType() == yca::ValueType::Array ? elementOf(node) : node).getTypeDeclaration();
 		if (declaration) addDeclaration(*declaration);
 		appendString(payload, program_.typeNameOf(node));
@@ -378,6 +396,7 @@ private:
 	const Program& program_;
 	Layouts layouts_;
 	ExternalTypes externalTypes_;
+	bool usesOwnedString_ = false;
 };
 
 /// <summary>すべてのソースのパッケージと宣言を、名前の UTF-8 のバイト順に集める。</summary>
@@ -469,7 +488,7 @@ std::string createMetadata(const Program& program)
 	std::string result(magic);
 	append(result, majorVersion);
 	// 追加した種類のレコードが無い場合は、以前のコンパイラでも読める
-	append(result, !functionPointerRecords.empty() ? functionPointerMinorVersion : !comInterfaceRecords.empty() ? comMinorVersion : minorVersion);
+	append(result, writer.usesOwnedString() ? ownedStringMinorVersion : !functionPointerRecords.empty() ? functionPointerMinorVersion : !comInterfaceRecords.empty() ? comMinorVersion : minorVersion);
 	append(result, checkedLength(headerSize + records.size()));
 	append(result, recordCount);
 	append(result, uint32_t{ 0 }); // reserved

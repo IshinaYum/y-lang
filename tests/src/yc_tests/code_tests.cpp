@@ -59,7 +59,8 @@ void assertExitCode(int expected, const std::string& source)
 class CheckProgram {
 public:
 	/// <summary>検査の前に置く、関数などの宣言を指定して作る。</summary>
-	explicit CheckProgram(std::string declarations = "") : declarations_(std::move(declarations))
+	/// <param name="usings">使うパッケージの宣言。</param>
+	explicit CheckProgram(std::string declarations = "", std::string usings = "") : declarations_(std::move(declarations)), usings_(std::move(usings))
 	{
 	}
 
@@ -102,7 +103,7 @@ public:
 	void run()
 	{
 		nextFunction();
-		std::string source = "package t;\n"
+		std::string source = "package t;\n" + usings_ +
 			"import \"kernel32.dll\" {\n"
 			"	internal func ExitProcess(code: uint32);\n"
 			"	internal func MulDiv(a: int32, b: int32, c: int32): int32;\n"
@@ -124,6 +125,7 @@ public:
 
 private:
 	std::string declarations_;
+	std::string usings_;
 	std::string functions_;
 	std::string body_;
 	std::vector<std::string> conditions_;
@@ -2493,6 +2495,232 @@ public:
 			const ProcessResult result = runCompiler(option + L"--target=dll -r lib.dll t.y", directory);
 			Assert::AreEqual(0, result.exitCode, widen(result.error).c_str());
 			assertComRun(directory, option);
+		}
+	}
+};
+
+/// <summary>文字列の連結・複製・部分文字列と、所有権のテスト。</summary>
+TEST_CLASS(StringTests)
+{
+	/// <summary>使用中のヒープのブロックを数える関数と、文字列を受け渡しする関数。</summary>
+	/// <remarks>解放し忘れた文字列があるとブロックの数が増え、2 回解放すると HeapValidate が失敗するか異常終了する。</remarks>
+	static constexpr const char* declarations =
+		"import \"kernel32.dll\" {\n"
+		"	internal func GetProcessHeap(): handle;\n"
+		"	internal func HeapWalk(heap: handle, entry: handle): int32;\n"
+		"	internal func HeapAlloc(heap: handle, flags: uint32, size: int64): handle;\n"
+		"	internal func HeapValidate(heap: handle, flags: uint32, memory: handle): int32;\n"
+		"	internal func lstrlenW(text: string16): int32;\n"
+		"	internal func RtlMoveMemory(to: handle, from: handle, size: int64);\n"
+		"}\n"
+		"internal struct Entry { data: handle; size: uint32; overhead: uint8; region: uint8; flags: uint16; a: int64; b: int64; c: int64; }\n"
+		"internal func blocks(): int32 {\n"
+		"	if (HeapValidate(GetProcessHeap(), 0u32, cast<handle>(0)) == 0) { return -1; }\n"
+		"	var entry: Entry = { size = 0u32 };\n"
+		"	var count = 0;\n"
+		"	while (HeapWalk(GetProcessHeap(), addressof(entry)) != 0) { if ((entry.flags & 4u16) != 0u16) { ++count; } }\n"
+		"	count\n"
+		"}\n"
+		"internal func $make(text: string): string { new(text) }\n"
+		"internal func $pick(c: bool, $a: string, $b: string): string { if (c) $a else $b }\n"
+		"internal func take($s: string): int64 { s.length }\n"
+		"internal func take2($a: string, $b: string): int64 { a.length * 10 + b.length }\n"
+		"internal func borrow(s: string): int64 { s.length }\n"
+		"internal func same(s: string): string { s }\n"
+		"internal func fail(): string { throw<Exception> new(\"失敗\" + \"した\"); }\n"
+		"internal func failNumber(): int64 { throw<Exception> new(); }\n"
+		"internal class Person {\n"
+		"	public prop $name: string;\n"
+		"	public prop $nick: string = \"n\" + \"k\";\n"
+		"	public prop title: string = \"t\";\n"
+		"	public static prop $shared: string = null;\n"
+		"	public static prop seen: int64 = 0;\n"
+		"	public prop assigned: string { get { title } set { seen = value.length; } }\n"
+		"	public Person(name: string) { this.name = name + \"!\"; }\n"
+		"	public Person(name: string, c: int32) { this.name = new(name); if (c == 0) { throw<Exception> new(); } }\n"
+		"}\n"
+		"internal struct Label { text: string; n: int32; }\n";
+
+	/// <summary>文を 1 つの関数に入れ、繰り返し実行しても、使用中のブロックが増えないことの検査を追加する。</summary>
+	static void checkBalanced(CheckProgram& program, int& number, const std::string& body)
+	{
+		const std::string name = "body" + std::to_string(number++);
+		program.declare("internal func " + name + "() {\n" + body + "\n}\n");
+		// 1 回目に、Windows などが使い続けるメモリを確保することがある
+		const std::string before = "before" + std::to_string(number);
+		program.statement(name + "(); const " + before + " = blocks(); " + name + "(); " + name + "(); check(" + std::to_string(200 + number) + "u32, blocks() == " + before + ");");
+	}
+
+public:
+	/// <summary>連結した内容と、長さ・添え字・handle・比較。</summary>
+	TEST_METHOD(Contents)
+	{
+		CheckProgram program(declarations, "using system;\n");
+		program.statement("var n: string = null; const e = \"\"; var $s: string = \"ab\" + \"cd\";");
+		for (const char* condition : {
+			"s == \"abcd\"", "s.length == 4i64", "lstrlenW(s) == 4", "\"a\" + \"b\" + \"c\" + s == \"abcabcd\"", "(\"a\" + \"b\").length == 2i64",
+			"n + n == \"\"", "n + n is not null", "n + \"x\" == \"x\"", "\"x\" + n == \"x\"", "(e + e).length == 0i64", "n.length == 0i64", "e.length == 0i64",
+			"n.handle == cast<handle>(0)", "e.handle != cast<handle>(0)", "\"a\"u8 + \"あ\"u8 == \"aあ\"u8", "(\"a\"u8 + \"あ\"u8).length == 4i64",
+			"\"a\"u32 + \"😀\"u32 == \"a😀\"u32", "(\"a\"u32 + \"😀\"u32).length == 2i64", "(\"a\"u16 + \"😀\"u16).length == 3i64",
+			"s[0] == 'a'", "s[3] == 'd'", "s[s.length - 1] == 'd'", "\"xyz\"[one()] == 'y'", "(s + \"z\")[4] == 'z'", "\"aあ\"u8[1] == cast<char8>(0xe3)", "\"a😀\"u32[1] == '😀'u32",
+			"s.substring(1, 2) == \"bc\"", "s.substring(4, 0) == \"\"", "s.substring(0, 4) == s", "n.substring(0, 0) is not null", "\"a\"u8.substring(0, 1) == \"a\"u8",
+			"\"あい\"u32.substring(1, 1) == \"い\"u32", "(s + \"ef\").substring(3, 3).length == 3i64", "s.substring(one(), 1i8) == \"b\"",
+			"borrow(s + s) == 8i64", "same(s) + \"!\" == \"abcd!\"",
+		}) program.check(condition);
+		program.statement("s += \"ef\"; s += s;");
+		program.check("s == \"abcdefabcdef\"");
+		program.statement("s = n + s.substring(0, 1); s = \"<\" + s + \">\";");
+		program.check("s == \"<a>\"");
+		program.run();
+	}
+
+	/// <summary>文字リテラルと、文字の大小比較。</summary>
+	TEST_METHOD(Characters)
+	{
+		CheckProgram program(
+			"internal class C { public static prop c: char16 = 'z'; public static prop w: char32 = '😀'u32; }\n"
+			"internal func isDigit(c: char16): bool { c >= '0' && c <= '9' }\n");
+		for (const char* condition : {
+			"cast<int32>('A') == 65", "cast<int32>('\\n'u8) == 10", "cast<int32>('\\'') == 39", "cast<int32>('\"') == 34", "cast<int32>('あ') == 0x3042", "cast<uint32>('😀'u32) == 0x1f600u32",
+			"'\\u3042' == 'あ'", "cast<int32>('\\0') == 0", "C.c == 'z'", "C.w == '😀'u32", "isDigit('5')", "!isDigit('a')", "!isDigit('/')",
+			"'a' < 'b'", "!('a' < 'a')", "'a' <= 'a'", "'b' > 'a'", "'b' >= 'b'",
+			// 符号なしで比べる
+			"cast<char8>(255) > 'a'u8", "cast<char16>(0xffff) > 'a'u16", "cast<char32>(4294967295u32) > 'a'u32", "cast<char8>(0x80 * one()) >= cast<char8>(0x7f * one())",
+		}) program.check(condition);
+		program.run();
+	}
+
+	/// <summary>new() による複製と、外部のメモリからの作成。</summary>
+	TEST_METHOD(Copies)
+	{
+		CheckProgram program(declarations, "using system;\n");
+		program.statement("var n: string = null; var $s: string = new(\"abc\"); var $b: char16[] = ['x', 'y', '\\0', 'z', '\\0'];");
+		program.statement("var $t: string = new(b.handle); var $u: string = new(b.handle, 4); var $v: string = new(b.handle, 0i8); var $w: string = new(n);");
+		program.statement("var $x: string = new(cast<handle>(0)); var $y: string = new(cast<handle>(0), 3); var $z: string = new(\"\");");
+		for (const char* condition : { "s == \"abc\"", "s.handle != \"abc\".handle", "t == \"xy\"", "u == \"xy\\0z\"", "u.length == 4i64", "v == \"\"", "w is null", "x is null", "y is null", "z == \"\"" }) program.check(condition);
+		program.statement("var $b8: char8[] = ['a'u8, '\\0'u8]; var $b32: char32[] = ['😀'u32, 'b'u32, '\\0'u32];");
+		program.statement("var $s8: string8 = new(b8.handle); var $s32: string32 = new(b32.handle); var $c8: string8 = new(s8);");
+		program.check("s8 == \"a\"u8 && s32 == \"😀b\"u32 && c8 == s8");
+		program.statement("b[0] = 'q';");
+		program.check("t == \"xy\"");
+		program.run();
+	}
+
+	/// <summary>範囲の外の値などで発生する例外。</summary>
+	TEST_METHOD(Exceptions)
+	{
+		CheckProgram program(declarations, "using system;\n");
+		int index = 0;
+		const auto check = [&](const std::string& exception, const std::string& expression) {
+			const std::string name = "case" + std::to_string(index++);
+			program.declare("internal func " + name + "(): bool { const n: string = null; const $s: string = new(\"abc\"); try { " + expression + "; return false; } catch (e: " + exception + ") { return true; } catch { return false; } }\n");
+			program.check(name + "()");
+		};
+		for (const char* expression : { "s[3]", "s[-1]", "n[0]", "\"\"[0]", "s.substring(0, 4)", "s.substring(4, 0)", "s.substring(-1, 1)", "s.substring(1, -1)", "s.substring(3, 1)", "n.substring(0, 1)", "n.substring(1, 0)",
+			"s.substring(1, 9223372036854775807i64)", "s.substring(9223372036854775807i64, 1)" }) check("IndexOutOfRangeException", expression);
+		check("ArgumentException", "const $t: string = new(s.handle, -1)");
+		check("ArgumentException", "const $t: string = new(cast<handle>(0), -1)");
+		check("OutOfMemoryException", "const $t: string = new(s.handle, 9223372036854775807i64)");
+		check("OutOfMemoryException", "const $t: string = new(s.handle, 4611686018427387000i64)");
+		program.run();
+	}
+
+	/// <summary>所有権の移動・交換・再代入と、途中で受け取られない文字列の破棄。</summary>
+	TEST_METHOD(Ownership)
+	{
+		CheckProgram program(declarations, "using system;\n");
+		// 解放し忘れを数えられること
+		program.statement("const unbalanced = blocks(); const leaked: handle = HeapAlloc(GetProcessHeap(), 0u32, 8i64);");
+		program.check("blocks() == unbalanced + 1");
+		int number = 0;
+		for (const char* body : {
+			"const $s: string = \"a\" + \"b\";",
+			"\"a\" + \"b\" + \"c\" + \"d\"; \"abc\".substring(0, 1); make(\"a\");",
+			"var $s: string = \"a\" + \"b\"; s += \"c\"; s += s; s = s + s.substring(0, 1); s = null; s += \"z\"; check(100u32, s == \"z\");",
+			"var $r = $make(\"a\"); var $t: string = $r; var $s: string = \"q\" + t; s $$ t; check(101u32, s == \"a\" && t == \"qa\");",
+			"check(102u32, take(\"a\" + \"b\") == 2i64); check(103u32, take2(new(\"abc\"), \"x\" + \"y\") == 32i64);",
+			"var $s: string = new(\"ab\"); check(105u32, take($s) == 2i64); check(106u32, take(\"abc\".$substring(1, 2)) == 2i64);",
+			"const $s: string = $pick(one() == 1, \"a\" + \"b\", new(\"c\")); check(107u32, s == \"ab\");",
+			"const $s: string = if (one() == 1) { const $t: string = new(\"x\"); t + \"y\" } else \"a\" + \"b\"; check(108u32, s == \"xy\");",
+			"const $s: string = try { make(\"a\") + \"b\" } catch { return; } finally { take(\"f\" + \"g\"); }; check(109u32, s == \"ab\");",
+			"for (var i = 0; i < 5; ++i) { const $s: string = \"a\" + \"b\"; if (i == 2) { continue; } if (borrow(s + \"c\") == 3i64 && i == 3) { break; } }",
+			"var i = 0; while (make(\"a\") + \"b\" == \"ab\" && i < 3) { ++i; } check(110u32, i == 3);",
+			"if (one() == 2 && \"a\" + \"b\" == \"ab\") { return; } if (one() == 1 || \"a\" + \"b\" == \"ab\") { return; }",
+			// プロパティ、フィールド、配列
+			"const $p: Person = new(\"bob\"); p.name += \"?\"; p.nick = $make(p.name); p.nick $$ p.name; check(111u32, p.name == \"bob!?\"); p.title = p.name; p.assigned = \"a\" + \"bc\"; check(112u32, Person.seen == 3i64);",
+			"Person.shared = \"a\" + \"b\"; Person.shared += \"c\"; check(113u32, Person.shared == \"abc\"); Person.shared = null;",
+			"const $s: string = \"a\" + \"b\"; const l: Label = { text = s }; check(114u32, l.text == \"ab\");",
+			"var $a: array<$string> = [\"a\" + \"b\", null, new(\"c\"), $make(\"d\")]; a[1] = \"e\" + \"f\"; a[1] += \"g\"; a[0] $$ a[1]; check(115u32, a[0] == \"efg\" && a[1] == \"ab\" && a[3] == \"d\");",
+			"const $a: array<$string> = new(3); check(116u32, a[0] is null && a[2] is null); a[2] = new(\"x\"); const b: array<$string> = a; check(117u32, b[2].length == 1i64);",
+			"const $s: string = \"a\" + \"b\"; const $a: string[] = [s, \"c\", s]; a[1] = s; check(118u32, a[1] == \"ab\" && a[2].length == 2i64);",
+			// 例外の途中での破棄
+			"const $s: string = new(\"s\"); try { const $t: string = s + \"a\" + fail(); } catch { }",
+			"try { take2(\"a\" + \"b\", new(fail())); } catch (e: Exception) { check(119u32, e.message == \"失敗した\"); }",
+			"var $s: string = new(\"s\"); try { s += fail(); } catch { } check(120u32, s == \"s\"); try { s += s.substring(5, 1); } catch { } check(121u32, s == \"s\");",
+			"try { const $p: Person = new(\"bob\", 0); } catch { } const $q: Person = new(\"bob\", 1); check(122u32, q.name == \"bob\");",
+			"try { const $a: array<$string> = [\"a\" + \"b\", new(\"c\"), new(fail())]; } catch { }",
+			"try { borrow(make(\"a\") + make(\"b\").substring(0, failNumber())); } catch { }",
+			"try { const $s: string = try { \"a\" + \"b\" } catch { return; } finally { failNumber(); }; } catch { }",
+			"throwsOwner();",
+		}) {
+			checkBalanced(program, number, body);
+		}
+		program.declare("internal func $returns(): string { try { return \"a\" + \"b\"; } finally { failNumber(); } }\ninternal func throwsOwner() { try { const $s: string = $returns(); } catch { } }\n");
+		program.run();
+	}
+
+	/// <summary>例外オブジェクトが、渡した文字列の複製を所有すること。</summary>
+	TEST_METHOD(ExceptionMessages)
+	{
+		CheckProgram program(declarations, "using system;\n");
+		int number = 0;
+		program.declare("internal class Mine: ArgumentException { public Mine(text: string): base(text + \"?\") { } public Mine() { } }\n"
+			"internal func raise(n: int32) { const $s: string = \"m\" + \"n\"; if (n == 0) { throw<Exception> new(s); } if (n == 1) { throw<Mine> new(s); } if (n == 2) { throw<OutOfMemoryException> new(s); } if (n == 3) { throw<Mine> new(); } throw<Exception> new(null); }\n");
+		checkBalanced(program, number, "try { raise(0); } catch (e: Exception) { check(100u32, e.message == \"mn\"); }");
+		checkBalanced(program, number, "try { raise(1); } catch (e: Exception) { check(101u32, e.message == \"mn?\"); }");
+		checkBalanced(program, number, "try { raise(2); } catch (e: OutOfMemoryException) { check(102u32, e.message == \"mn\"); }");
+		checkBalanced(program, number, "try { raise(3); } catch (e: Exception) { check(103u32, e.message is null); }");
+		checkBalanced(program, number, "try { raise(4); } catch (e: Exception) { check(104u32, e.message is null); }");
+		checkBalanced(program, number, "try { \"a\"[5]; } catch (e: Exception) { check(105u32, e.message is null); }");
+		checkBalanced(program, number, "const $e: Exception = new(\"x\" + \"y\"); const $s: string = new(e.message); check(106u32, s == \"xy\" && e.message.handle != s.handle);");
+		program.run();
+	}
+
+	/// <summary>message を複製できない場合。OutOfMemoryException だけは異常終了する。</summary>
+	TEST_METHOD(MessageCopyFailure)
+	{
+		for (const bool isOutOfMemory : { false, true }) {
+			const std::string program = "package t;\nusing system;\n" + std::string(declarations) +
+				"internal func run(): int32 {\n"
+				"	const $s: string = new(\"abc\"); const n: int64 = 1000000000000000i64;\n"
+				"	var size = n; var old = s.length;\n"
+				// 長さだけを大きくして、複製するメモリを確保できないようにする
+				"	RtlMoveMemory(cast<handle>(cast<int64>(s.handle) - 8), addressof(size), 8);\n"
+				"	try { const $e: Exception = $makeException(s); } catch (e: OutOfMemoryException) { return 7; }\n"
+				"	0\n"
+				"}\n"
+				"internal func $makeException(s: string): Exception { const $e: " + std::string(isOutOfMemory ? "OutOfMemoryException" : "ArgumentException") + " = new(s); $e }\n"
+				"public func entrypoint(): int32 { run() }\n";
+			for (const bool optimize : { false, true }) {
+				const TemporaryDirectory directory;
+				const int exitCode = runProcess(compile(directory, program, optimize), L"", directory).exitCode;
+				Assert::AreEqual(isOutOfMemory ? uncaughtExitCode : 7, exitCode, optimize ? L"-O2" : L"-O0");
+			}
+		}
+	}
+
+	/// <summary>文字列型の所有者を、別のソースの関数とクラスとの間で渡す。</summary>
+	TEST_METHOD(Sources)
+	{
+		for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g ", L"-g -O2 " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"main.y", "package app; using lib;\n"
+				"public func entrypoint(): int32 { const $n: Name = new(\"ab\"); n.text += \"c\"; const $s: string = $join(n.text, \"d\"); const $a: array<$string> = $list(); if (s == \"abcd\" && a[0] == \"xy\") 7 else 1 }");
+			directory.write(L"lib.y", "package lib;\npublic class Name { public prop $text: string; public Name(t: string) { text = new(t); } }\n"
+				"public func $join(a: string, b: string): string { a + b }\npublic func $list(): array<$string> { [\"x\" + \"y\"] }\n");
+			const ProcessResult result = runCompiler(option + L"main.y lib.y", directory);
+			Assert::AreEqual(0, result.exitCode, widen(result.error).c_str());
+			Assert::AreEqual(7, runProcess(directory.path() / L"main.exe", L"", directory).exitCode, option.c_str());
 		}
 	}
 };

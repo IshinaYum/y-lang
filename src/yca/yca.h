@@ -214,11 +214,11 @@ enum class NodeKind : uint32_t {
 	Parenthesized = 25, // [式]
 	Prefix = 26, // 演算子 [式]
 	Postfix = 27, // 演算子 [式]
-	Binary = 28, // 演算子 [左, 右]
+	Binary = 28, // 演算子 [左, 右]。文字列を連結し、所有権を受け取り先に渡す場合は NodeFlagOwner
 	Assignment = 29, // 演算子 [左, 右]
 	Call = 30, // [呼び出す式, 引数...]。関数ポインタを通した呼び出しの場合は、呼び出す式の型が NamedFunctionPointer
-	Index = 31, // [配列, 添え字]
-	Member = 32, // メンバー名 [式]。配列の length の場合、getDeclaration は nullptr
+	Index = 31, // [配列または文字列, 添え字]
+	Member = 32, // メンバー名 [式]。配列と文字列の length・handle の場合、getDeclaration は nullptr
 	Cast = 33, // [型, 式]
 	Error = 34, // 解析できなかった部分
 	Reference = 35, // 参照する DLL のファイル名 [ReferencePackage...]
@@ -244,8 +244,8 @@ enum class NodeKind : uint32_t {
 	Method = 55, // メソッド名 [ParameterList, 戻り値の型?, Block]
 	ClassFunction = 56, // 関数名 [ParameterList, 戻り値の型?, Block]
 	This = 57,
-	New = 58, // [引数...]。getDeclaration は、呼び出すコンストラクタ。クラスがコンストラクタを省略している場合は nullptr。型が Array の場合は、要素数 1 つを引数に持ち（要素のない配列を作る場合は、引数を持たないことがある）、getDeclaration は要素ごとに呼び出すコンストラクタ
-	Move = 59, // [式]。所有権を移す「$x」（Name または Member）と、所有権を受け取る「$f()」（Call）
+	New = 58, // [引数...]。getDeclaration は、呼び出すコンストラクタ。クラスがコンストラクタを省略している場合は nullptr。型が Array の場合は、要素数 1 つを引数に持ち（要素のない配列を作る場合は、引数を持たないことがある）、getDeclaration は要素ごとに呼び出すコンストラクタ。型が文字列の場合は、複製する文字列 1 つか、handle と省略可能な長さを引数に持ち、getDeclaration は nullptr
+	Move = 59, // [式]。所有権を移す「$x」（Name または Member）と、所有権を受け取る「$f()」（Call または Substring）
 	Interface = 60, // インタフェース名 [BaseList?, InterfaceMethod・InterfaceProperty...]
 	InterfaceMethod = 61, // メソッド名 [ParameterList, 戻り値の型?]
 	InterfaceProperty = 62, // プロパティ名 [型, nullptr, nullptr, Setter?]。必ず NodeFlagAccessor
@@ -267,6 +267,8 @@ enum class NodeKind : uint32_t {
 	ComOperation = 78, // COM の組み込み操作の名前（adopt・borrow・pointer・iid・addRef・query） [型引数?, 引数...]
 	FunctionPointer = 79, // 関数ポインタ型の名前 [ParameterList, 戻り値の型?]
 	ReferenceFunctionPointer = 80, // 関数ポインタ型の名前 [ParameterList, 戻り値の型?]
+	CharacterLiteral = 81, // 内容（UTF-8）。detail は接尾辞。getIntegerValue は、文字のコードポイント
+	Substring = 82, // 文字列の substring の呼び出し [文字列, 開始位置, 長さ]
 };
 
 /// <summary>アクセス修飾子。Publicted 以降は、クラスのメンバーだけに使う。</summary>
@@ -286,7 +288,7 @@ enum class Access : uint32_t {
 /// <summary>宣言の修飾。ビットを組み合わせて使う。</summary>
 enum NodeFlag : uint32_t {
 	NodeFlagNone = 0,
-	NodeFlagOwner = 1, // 名前に「$」が付いている
+	NodeFlagOwner = 1, // 名前に「$」が付いている。Binary の場合は、NodeKind を参照
 	NodeFlagStatic = 2, // インスタンスに属さない（Property・Setter・ReferenceProperty・ReferenceMethod）
 	NodeFlagReadonly = 4,
 	NodeFlagOverride = 8, // 基底クラスの、インタフェースの実装を置き換える
