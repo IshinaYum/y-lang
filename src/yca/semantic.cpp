@@ -25,6 +25,28 @@ constexpr int maxDepth = 512;
 
 constexpr std::string_view entrypointName = "entrypoint";
 
+/// <summary>整数リテラルを基数と接尾辞に分けて解釈する。</summary>
+std::from_chars_result parseInteger(std::string_view text, uint64_t& value)
+{
+	size_t suffix = text.size();
+	for (size_t i = 0; i < text.size(); ++i) {
+		if (text[i] == 'i' || text[i] == 'u') {
+			suffix = i;
+			break;
+		}
+	}
+	const char* begin = text.data();
+	int base = 10;
+	if (text.starts_with("0x")) {
+		begin += 2;
+		base = 16;
+	} else if (text.starts_with("0b")) {
+		begin += 2;
+		base = 2;
+	}
+	return std::from_chars(begin, text.data() + suffix, value, base);
+}
+
 /// <summary>関数・構造体・列挙・クラス・インタフェース・COM インタフェースの定義。外部関数、クラスのメソッド・関数・コンストラクタと、参照する DLL の定義を含む。</summary>
 struct Definition {
 	/// <summary>構文木のノード。</summary>
@@ -1162,7 +1184,7 @@ private:
 			return std::nullopt;
 		}
 		uint64_t value = 0;
-		const auto result = std::from_chars(node.text.data(), node.text.data() + node.text.size(), value);
+		const auto result = parseInteger(node.text, value);
 		if (result.ec != std::errc{} || value > UINT32_MAX) {
 			report(ErrorCode::EnumValueOutOfRange, node.position, "列挙の値 '" + node.text + "' が uint32 の範囲を超えます");
 			return std::nullopt;
@@ -3300,7 +3322,7 @@ private:
 	{
 		uint64_t value = 0;
 		const char* end = node.text.data() + node.text.size();
-		const auto [suffix, error] = std::from_chars(node.text.data(), end, value);
+		const auto [suffix, error] = parseInteger(node.text, value);
 		Type type = intType();
 		if (suffix != end) {
 			// 接尾辞は i32 や u8 の形
@@ -3694,7 +3716,7 @@ private:
 		const Node& node = withoutParentheses(amount);
 		if (node.kind != NodeKind::IntegerLiteral) return std::nullopt;
 		uint64_t value = 0;
-		const auto result = std::from_chars(node.text.data(), node.text.data() + node.text.size(), value);
+		const auto result = parseInteger(node.text, value);
 		// 範囲外の値は、リテラルのエラーとして報告済み
 		if (result.ec != std::errc{} || value > UINT64_MAX >> (64 - integerBits(node.type))) return std::nullopt;
 		return value;

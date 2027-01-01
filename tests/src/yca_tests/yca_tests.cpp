@@ -643,10 +643,17 @@ public:
 	TEST_METHOD(Numbers)
 	{
 		assertBody("", "a = 300; a = 300i64; a = 255u8; a = 123.; a = 1.25e-4; a = 3.14f32; a = 1e10; a = 300f32; a = 1.5e+3f64;");
+		assertBody("", "a = 0xffu8; a = 0b101010i16;");
 		assertBody("0:10003(2,1)", "1.25E-4;");
 		assertBody("0:10003(2,1)", "300I64;");
 		assertBody("0:10003(2,1)", "1.5u8;");
 		assertBody("0:10003(2,1)", "300i64x;");
+		assertBody("0:10003(2,1)", "0Xff;");
+		assertBody("0:10003(2,1)", "0B101;");
+		assertBody("0:10003(2,1)", "0xAB;");
+		assertBody("0:10003(2,1)", "0b102;");
+		assertBody("0:10003(2,1)", "0x;");
+		assertBody("0:10003(2,1)", "0b;");
 		assertBody("0:10003(2,1)", "1east;");
 		assertBody("0:10004(2,1)", "1.0e+;");
 		assertBody("0:10004(2,1)", "1e;");
@@ -1348,7 +1355,7 @@ public:
 	/// <summary>列挙の採番と、uint32 の範囲の検査。</summary>
 	TEST_METHOD(EnumValues)
 	{
-		const Analysis analysis({ "package p; public enum E { A, B, C = 10, D, E = 1, F = 4294967294u32, G, }" });
+		const Analysis analysis({ "package p; public enum E { A, B, C = 0x10, D = 0b11, E = 1, F = 4294967294u32, G, }" });
 		const std::string errors = analysis.errors();
 		const yca::INode* root = nullptr;
 		assertStatus(yca::Status::Ok, analysis.result().getRoot(0, &root));
@@ -1357,7 +1364,7 @@ public:
 		for (uint32_t i = 0; i < node->getChildCount(); ++i) {
 			values += textOf(node->getChild(i)) + "=" + std::to_string(node->getChild(i)->getIntegerValue()) + " ";
 		}
-		Assert::AreEqual(std::string("A=0 B=1 C=10 D=11 E=1 F=4294967294 G=4294967295 "), values);
+		Assert::AreEqual(std::string("A=0 B=1 C=16 D=3 E=1 F=4294967294 G=4294967295 "), values);
 
 		assertCodes("30030@2", "package p; public enum E { A = 4294967295u32,\nB, C }");
 		assertCodes("30030@2 30030@3 3002f@4 3002f@5", "package p; public enum E {\nA = 4294967296i64,\nB = 99999999999999999999,\nC = -1,\nD = -0, F }");

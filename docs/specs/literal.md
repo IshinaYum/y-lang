@@ -5,12 +5,18 @@
 ## 1. 整数リテラル
 
 ```ebnf
-integer_literal = digits [ integer_suffix ] ;
-digits          = digit { digit } ;
+integer_literal = decimal_digits [ integer_suffix ]
+                | "0x" lower_hex_digit { lower_hex_digit } [ integer_suffix ]
+                | "0b" binary_digit { binary_digit } [ integer_suffix ] ;
+decimal_digits  = digit { digit } ;
+lower_hex_digit = digit | "a" | "b" | "c" | "d" | "e" | "f" ;
+binary_digit    = "0" | "1" ;
 integer_suffix  = ( "i" | "u" ) ( "8" | "16" | "32" | "64" ) ;
 ```
 
 - 整数リテラルは符号を持ちません。負の値は単項演算子 `-` で表します。
+- `0x` と `0b` の接頭辞は小文字のみです。16進数は数字と小文字の `a`〜`f`のみを使えます。大文字の `X`・`B`・`A`〜`F`は使えません。
+- 16進数は桁数に上限はありません。2進数は `0`・`1`のみを使えます。
 - 接尾辞はリテラルの型を表します。小文字のみで、数字と接尾辞の間に空白等は置けません。
 
 | 接尾辞 | 型       | 接尾辞 | 型       |
@@ -34,6 +40,11 @@ var d = 1000000u32;     // uint32
 var e = -128i8;         // int8
 var f = 256u8;          // エラー：範囲外
 var g = 1000 i64;       // エラー：数字と接尾辞の間に空白は置けない
+var h = 0xffu8;         // uint8（255）
+var i = 0b101010i16;    // int16（42）
+var j = 0Xff;           // エラー：接頭辞は小文字の x
+var k = 0xAB;           // エラー：16 進数の a〜f は小文字
+var l = 0b102;          // エラー：2 進数の桁ではない
 ```
 
 ## 2. 浮動小数リテラル
