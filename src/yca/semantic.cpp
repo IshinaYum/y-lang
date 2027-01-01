@@ -25,6 +25,9 @@ constexpr int maxDepth = 512;
 
 constexpr std::string_view entrypointName = "entrypoint";
 
+// 参照する DLL どうしの宣言が合っていないために使えない場合に、必要な DLL のファイル名の代わりに使う
+constexpr std::string_view unknownLibrary = "?";
+
 /// <summary>整数リテラルを基数と接尾辞に分けて解釈する。</summary>
 std::from_chars_result parseInteger(std::string_view text, uint64_t& value)
 {
@@ -47,15 +50,15 @@ std::from_chars_result parseInteger(std::string_view text, uint64_t& value)
 	return std::from_chars(begin, text.data() + suffix, value, base);
 }
 
-/// <summary>関数・構造体・列挙・クラス・インタフェース・COM インタフェースの定義。外部関数、クラスのメソッド・関数・コンストラクタと、参照する DLL の定義を含む。</summary>
+/// <summary>関数・構造体・列挙・クラス・インタフェース・COM インタフェース・関数ポインタ型の定義。外部関数、クラスのメソッド・関数・コンストラクタと、参照する DLL の定義を含む。</summary>
 struct Definition {
 	/// <summary>構文木のノード。</summary>
 	Node* node = nullptr;
 	/// <summary>宣言のあるソースの番号。参照する DLL の定義の場合は使わない。</summary>
 	size_t sourceIndex = 0;
-	/// <summary>関数の引数の型。</summary>
+	/// <summary>関数または関数ポインタ型の、引数の型。</summary>
 	std::vector<Type> parameters;
-	/// <summary>関数の戻り値の型。値を返さない場合は None。</summary>
+	/// <summary>関数または関数ポインタ型の、戻り値の型。値を返さない場合は None。</summary>
 	Type returnType;
 	/// <summary>使うために必要なのに、参照していない DLL のファイル名。無い場合は空。</summary>
 	std::string_view missingLibrary;
@@ -487,7 +490,7 @@ public:
 		for (Definition& definition : definitions_) {
 			if (definition.node->kind == NodeKind::ComInterface) resolveComInterface(definition);
 			if (definition.node->kind == NodeKind::Class || definition.node->kind == NodeKind::Interface) resolveClass(definition);
-			if (definition.node->kind == NodeKind::Function || definition.node->kind == NodeKind::ExternFunction) {
+			if (definition.node->kind == NodeKind::Function || definition.node->kind == NodeKind::ExternFunction || definition.node->kind == NodeKind::FunctionPointer) {
 				resolveSignature(definition, definition.node->access == Access::Public);
 			}
 		}
@@ -558,13 +561,24 @@ private:
 					Definition& definition = definitions_.emplace_back();
 					definition.node = node;
 					definition.missingLibrary = missingLibraryOf(*node);
-					if (isFunction(definition)) readSignature(definition);
+					if (isFunction(definition) || isFunctionPointer(*node)) readSignature(definition);
+					if (isFunctionPointer(*node)) {
+						functionPointers_.emplace(node, &definition);
+						if (!isCallableSignature(definition)) definition.missingLibrary = unknownLibrary;
+					}
 					if (isClass(*node) || isInterface(*node) || isComInterface(*node)) collectReferencedMembers(*node);
 					const auto [existing, inserted] = definitions.emplace(node->text, ReferencedDefinition{ &definition, reference.ast.root->text });
 					if (!inserted) existing->second.isAmbiguous = true;
 				}
 			}
 		}
+	}
+
+	/// <summary>参照する DLL の関数ポインタ型の引数と戻り値が、関数ポインタ型に使える型かどうかを返す。別の DLL の型は、作り直されて種類が変わることがある。</summary>
+	static bool isCallableSignature(const Definition& pointer)
+	{
+		return std::none_of(pointer.parameters.begin(), pointer.parameters.end(), [](Type type) { return isObject(type); })
+			&& !isObject(pointer.returnType) && !isNonNullableFunctionPointer(pointer.returnType);
 	}
 
 	/// <summary>使うために必要なのに、参照していない DLL のファイル名を返す。無い場合は空。</summary>
@@ -638,9 +652,9 @@ private:
 			for (const ExternalType& external : reference.externalTypes) {
 				external.node->type = findExternalType(external);
 				const bool isNullable = external.node->has(NodeFlagNullable);
-				if (isNullable && !isObject(external.node->type)) external.node->type = ValueType::Unknown;
+				if (isNullable && !canBeNullable(external.node->type)) external.node->type = ValueType::Unknown;
 				external.node->type.isNullable = isNullable && external.node->type != ValueType::Unknown;
-				if (external.isOwner ? !isObject(external.node->type) : external.isElement && isObject(external.node->type)) external.node->type = ValueType::Unknown;
+				if (external.isOwner ? !isObject(external.node->type) : external.isElement && (isObject(external.node->type) || isNonNullableFunctionPointer(external.node->type))) external.node->type = ValueType::Unknown;
 				// 配列の要素には使えない、COM インタフェースに変わったもの
 				if (external.isOwnedElement && external.node->type.kind == ValueType::ComInterface) external.node->type = ValueType::Unknown;
 				if (external.node->type == ValueType::Unknown) missing.emplace(external.node, external.library);
@@ -652,7 +666,6 @@ private:
 			}
 		}
 		// 別々に作り直した DLL の間では、循環や、構造体ではない継承元があり得る。使えないものとして扱う
-		const std::string_view unknownLibrary = "?";
 		const auto removeCycle = [&](const Node&, Node& type) {
 			type.type = ValueType::Unknown;
 			missing.emplace(&type, unknownLibrary);
@@ -676,7 +689,7 @@ private:
 				if (!child) continue;
 				const Node& type = child->kind == NodeKind::Field ? *child->children[0] : *child;
 				child->type = type.type;
-				if (isObject(type.type)) missing.emplace(structure, unknownLibrary);
+				if (isObject(type.type) || isNonNullableFunctionPointer(type.type)) missing.emplace(structure, unknownLibrary);
 				const auto found = missing.find(&usedDeclarationOf(type));
 				if (found != missing.end()) missing.emplace(structure, std::string_view(found->second));
 			}
@@ -755,7 +768,7 @@ private:
 		Package& package = packages_[packageName];
 		for (Node* child : root.children) {
 			if (child->kind == NodeKind::Function || child->kind == NodeKind::Struct || child->kind == NodeKind::Enum || child->kind == NodeKind::Class
-				|| child->kind == NodeKind::Interface || child->kind == NodeKind::ComInterface) {
+				|| child->kind == NodeKind::Interface || child->kind == NodeKind::ComInterface || child->kind == NodeKind::FunctionPointer) {
 				declare(packageName, package, *child);
 			} else if (child->kind == NodeKind::ImportDeclaration) {
 				for (Node* function : child->children) {
@@ -765,12 +778,13 @@ private:
 		}
 	}
 
-	/// <summary>関数・構造体・列挙・クラス・インタフェースを 1 つ登録する。</summary>
+	/// <summary>関数・構造体・列挙・クラス・インタフェース・関数ポインタ型を 1 つ登録する。</summary>
 	void declare(std::string_view packageName, Package& package, Node& node)
 	{
 		Definition& definition = definitions_.emplace_back();
 		definition.node = &node;
 		definition.sourceIndex = sourceIndex_;
+		if (isFunctionPointer(node)) functionPointers_.emplace(&node, &definition);
 
 		// entrypoint の重複は checkEntrypoints で報告する
 		const bool isEntrypoint = node.kind == NodeKind::Function && node.text == entrypointName;
@@ -786,19 +800,21 @@ private:
 		}
 	}
 
-	/// <summary>関数・メソッド・コンストラクタの、引数と戻り値の型を決める。</summary>
+	/// <summary>関数・メソッド・コンストラクタ・関数ポインタ型の、引数と戻り値の型を決める。</summary>
 	/// <param name="function">対象の定義。</param>
 	/// <param name="isExposed">別のコンパイル単位から参照できるかどうか。</param>
 	void resolveSignature(Definition& function, bool isExposed)
 	{
 		sourceIndex_ = function.sourceIndex;
 		const Node& node = *function.node;
-		const bool isExtern = node.kind == NodeKind::ExternFunction;
+		// 外部のコードとの間で受け渡すので、使える型が限られる
+		const bool isExtern = node.kind == NodeKind::ExternFunction || node.kind == NodeKind::FunctionPointer;
+		const std::string kindName = node.kind == NodeKind::FunctionPointer ? "関数ポインタ型" : "外部関数";
 		const auto resolve = [&](Node& typeNode) {
 			const Type type = resolveType(typeNode);
 			checkExposure(isExposed, node, typeNode);
 			if (isExtern && isObject(type)) {
-				report(ErrorCode::ExternClassType, typeNode.position, "外部関数の引数と戻り値の型に、" + quotedObject(type) + " は使えません");
+				report(ErrorCode::ExternClassType, typeNode.position, kindName + "の引数と戻り値の型に、" + quotedObject(type) + " は使えません");
 			}
 			return type;
 		};
@@ -813,9 +829,26 @@ private:
 		if (isExtern && isString(function.returnType)) {
 			// DLL が返す文字列には、y-lang の文字列が前に持つ長さが無い
 			report(ErrorCode::ExternReturnsString, result->position,
-				"外部関数の戻り値の型に " + quoted(function.returnType) + " は使えません。handle で受け取ってください");
+				kindName + "の戻り値の型に " + quoted(function.returnType) + " は使えません。handle で受け取ってください");
 		}
+		if (isExtern && result) checkNullableFunctionPointer(*result, kindName + "の戻り値");
 		checkParameterNames(node);
+	}
+
+	/// <summary>「?」の付かない関数ポインタ型かどうかを返す。</summary>
+	static bool isNonNullableFunctionPointer(Type type)
+	{
+		return isFunctionPointer(type) && !type.isNullable;
+	}
+
+	/// <summary>値が 0 になることのある場所の型が、「?」の付かない関数ポインタ型ではないことを調べる。</summary>
+	/// <param name="type">型のノード。誤りがある場合は、後のエラーを抑えるために、型を Unknown にする。</param>
+	/// <param name="place">メッセージに書く、場所の説明。</param>
+	void checkNullableFunctionPointer(Node& type, const std::string& place)
+	{
+		if (!isNonNullableFunctionPointer(type.type)) return;
+		report(ErrorCode::NonNullableFunctionPointer, type.position, place + "は null のことがあるので、関数ポインタ型は '" + typeName(type.type) + "?' と書きます");
+		type.type = ValueType::Unknown;
 	}
 
 	/// <summary>名前に $ を付けた宣言の型が、クラス・インタフェース・配列のどれかであることを調べる。</summary>
@@ -1257,6 +1290,7 @@ private:
 				type.type = ValueType::Unknown;
 			}
 			checkExposure(node.access == Access::Public, node, type);
+			checkNullableFunctionPointer(type, "構造体のフィールド");
 		}
 	}
 
@@ -1280,10 +1314,10 @@ private:
 	{
 		const Type type = node.text == "array" ? resolveArrayType(node) : resolveNamedType(node);
 		if (!node.has(NodeFlagNullable) || type == ValueType::Unknown) return type;
-		if (isObject(type)) {
+		if (canBeNullable(type)) {
 			node.type.isNullable = true;
 		} else {
-			report(ErrorCode::InvalidNullableType, node.position, "'?' を付けられるのは、クラス・インタフェース・配列だけです。" + quoted(type) + " には付けられません");
+			report(ErrorCode::InvalidNullableType, node.position, "'?' を付けられるのは、クラス・インタフェース・配列・関数ポインタ型だけです。" + quoted(type) + " には付けられません");
 			node.type = ValueType::Unknown;
 		}
 		return node.type;
@@ -1338,6 +1372,10 @@ private:
 		const bool isOwner = element.has(NodeFlagOwner);
 		if (type.kind == ValueType::ComInterface) {
 			report(ErrorCode::ComInterfaceElement, element.position, "配列の要素の型に、" + quotedObject(type) + " は使えません");
+			return node.type;
+		}
+		if (isNonNullableFunctionPointer(type)) {
+			checkNullableFunctionPointer(element, "配列の要素");
 			return node.type;
 		}
 		if (isObject(type) && !isOwner) {
@@ -1552,7 +1590,7 @@ private:
 		if (checkAssignable(*value, type, node.type) && !isInvalid) checkReceiver(*value, node.has(NodeFlagOwner) ? Receiver::OwnerVariable : Receiver::BorrowerVariable);
 		if (isStatic && type != ValueType::Unknown && !isStaticInitializer(*value)) {
 			report(ErrorCode::InvalidStaticInitializer, value->position,
-				"静的プロパティの初期値に使えるのは、リテラル、列挙のメンバー、sizeof と、それらの cast だけです");
+				"静的プロパティの初期値に使えるのは、リテラル、列挙のメンバー、sizeof と、それらの cast だけです。null は、文字列型と関数ポインタ型だけに使えます");
 		}
 	}
 
@@ -1575,7 +1613,7 @@ private:
 		case NodeKind::Member:
 			return node->declaration && node->declaration->kind == NodeKind::EnumMember;
 		case NodeKind::NullLiteral:
-			return isString(node->type);
+			return isString(node->type) || isFunctionPointer(node->type);
 		default:
 			return false;
 		}
@@ -2294,7 +2332,7 @@ private:
 			// null の型は、もう片方の型に ? を付けたものにする
 			Flow& nullFlow = isThenNull ? thenFlow : elseFlow;
 			Type other = isThenNull ? elseFlow.type : thenFlow.type;
-			if (isObject(other) && nullFlow.type != ValueType::Unknown) {
+			if (canBeNullable(other) && nullFlow.type != ValueType::Unknown) {
 				other.isNullable = true;
 				setNullType(isThenNull ? *node.children[1] : *elseBody, other);
 				nullFlow.type = other;
@@ -2673,7 +2711,12 @@ private:
 
 		std::vector<Type> types;
 		for (size_t i = 0; i < count; ++i) {
-			types.push_back(checkValue(*node.children[i], argumentTypeOf(*node.children[i], candidates, i)));
+			Node& argument = *node.children[i];
+			const Type expected = argumentTypeOf(argument, candidates, i);
+			const Type type = checkValue(argument, expected);
+			// 1 つに決まらないことを報告した addressof は、型が分からないものとして扱い、重ねて報告しない
+			const bool isAmbiguous = expected == ValueType::Unknown && !candidates.empty() && withoutParentheses(argument).kind == NodeKind::AddressOf;
+			types.push_back(isAmbiguous ? Type(ValueType::Unknown) : type);
 		}
 		if (constructors.empty() && count == 0) return; // コンストラクタを省略したクラス
 		const bool isKnown = std::find(types.begin(), types.end(), Type(ValueType::Unknown)) == types.end();
@@ -2706,7 +2749,8 @@ private:
 		const NodeKind kind = withoutParentheses(argument).kind;
 		const bool isStructure = kind == NodeKind::StructInitializer;
 		// 受け取る型が決まらないと、型が決まらない式かどうか
-		const bool needsType = isStructure || kind == NodeKind::New || kind == NodeKind::ArrayLiteral || kind == NodeKind::NullLiteral;
+		const bool needsType = isStructure || kind == NodeKind::New || kind == NodeKind::ArrayLiteral || kind == NodeKind::NullLiteral || kind == NodeKind::AddressOf;
+		const Definition* const addressed = kind == NodeKind::AddressOf ? findAddressedFunction(*withoutParentheses(argument).children[0]) : nullptr;
 		if (candidates.empty()) return ValueType::Unknown;
 		Type result = candidates.front()->parameters[index];
 		if (candidates.size() == 1) return result;
@@ -2716,6 +2760,7 @@ private:
 			const Type type = candidate->parameters[index];
 			const bool isUsable = isStructure ? type.kind == ValueType::Struct
 				: kind == NodeKind::NullLiteral ? acceptsNull(type)
+				: kind == NodeKind::AddressOf ? addressed && isFunctionPointer(type) && hasSameSignature(*addressed, *functionPointers_.at(type.declaration))
 				: (type.kind == ValueType::Array || (type.kind == ValueType::Class && kind != NodeKind::ArrayLiteral));
 			if (!isUsable || type == result) continue;
 			if (result != ValueType::None) {
@@ -2971,7 +3016,7 @@ private:
 	void reportMissingLibrary(const Node& node, const std::string& name, std::string_view library)
 	{
 		report(ErrorCode::MissingReference, node.position, "'" + name + "' が使う型を決められません。"
-			+ (library == "?" ? "参照する DLL どうしの宣言が合っていません" : "DLL '" + std::string(library) + "' を -r で指定してください"));
+			+ (library == unknownLibrary ? "参照する DLL どうしの宣言が合っていません" : "DLL '" + std::string(library) + "' を -r で指定してください"));
 	}
 
 	/// <summary>定義の使用箇所のトークンに種類を付ける。</summary>
@@ -3305,7 +3350,7 @@ private:
 			}
 			return ValueType::Int64;
 		case NodeKind::AddressOf:
-			return addressOfType(node);
+			return addressOfType(node, expected);
 		case NodeKind::Index:
 			return indexType(node);
 		case NodeKind::ArrayLiteral:
@@ -3382,7 +3427,7 @@ private:
 			report(ErrorCode::NullTypeUnknown, node.position, "null を受け取る型が決まりません。値が null かどうかは 'is null'・'is not null' で調べます");
 		} else if (expected != ValueType::Unknown) {
 			report(ErrorCode::AssignmentTypeMismatch, node.position, "受け取り先の型 " + quoted(expected) + " では、null を使えません"
-				+ (isObject(expected) ? "。null を許す型は '" + typeName(expected) + "?' と書きます" : ""));
+				+ (canBeNullable(expected) ? "。null を許す型は '" + typeName(expected) + "?' と書きます" : ""));
 		}
 		return ValueType::Unknown;
 	}
@@ -3639,6 +3684,8 @@ private:
 	{
 		if (op == "<<" || op == ">>") return shiftType(node, left, right);
 		if (op == "==" || op == "!=") {
+			// アドレスを比べるので、null を許すかどうかは違ってもよい
+			if (isFunctionPointer(left) && withoutNull(left) == withoutNull(right)) return ValueType::Bool;
 			if (isObject(left) && isObject(right) && commonType(left, right)) {
 				report(ErrorCode::StructComparison, node.namePosition, quotedObject(*commonType(left, right)) + " どうしは比較できません");
 			} else if (left != right && left != ValueType::Unknown && right != ValueType::Unknown) {
@@ -3868,9 +3915,14 @@ private:
 		if (callee.kind == NodeKind::Name || callee.kind == NodeKind::Member) {
 			const Resolved resolved = callee.kind == NodeKind::Name ? resolveName(callee) : resolveMember(callee);
 			if (resolved.definition && isFunction(*resolved.definition)) function = resolved.definition;
-			if (resolved.local || resolved.memberType != ValueType::None || (resolved.definition && !function)) reportNotFunction(callee);
+			if (resolved.local || resolved.memberType != ValueType::None) {
+				callee.type = nameType(callee, resolved);
+				function = functionPointerOf(callee);
+			} else if (resolved.definition && !function) {
+				reportNotFunction(callee);
+			}
 		} else if (checkValue(callee) != ValueType::Unknown) {
-			reportNotFunction(callee);
+			function = functionPointerOf(callee);
 		}
 
 		const size_t count = node.children.size() - 1;
@@ -3887,10 +3939,24 @@ private:
 		}
 		if (!function) return ValueType::Unknown;
 		if (!isCountCorrect) {
-			report(ErrorCode::ArgumentCountMismatch, node.position, "関数 '" + function->node->text + "' の引数は "
+			report(ErrorCode::ArgumentCountMismatch, node.position, std::string(isFunctionPointer(*function->node) ? "関数ポインタ型 '" : "関数 '") + function->node->text + "' の引数は "
 				+ std::to_string(function->parameters.size()) + " 個ですが、" + std::to_string(count) + " 個指定されています");
 		}
 		return function->returnType;
+	}
+
+	/// <summary>値を通して呼び出す場合の、関数ポインタ型の定義を返す。呼び出せない値の場合は報告し、型が分かるときだけ定義を返す。</summary>
+	/// <param name="callee">呼び出す式。型は決まっていること。</param>
+	const Definition* functionPointerOf(Node& callee)
+	{
+		if (callee.type == ValueType::Unknown) return nullptr;
+		if (!isFunctionPointer(callee.type)) {
+			reportNotFunction(callee);
+			return nullptr;
+		}
+		if (callee.type.isNullable) reportPossiblyNull(callee.position, callee);
+		const Definition& definition = *functionPointers_.at(callee.type.declaration);
+		return reportMissingLibrary(callee, definition) ? nullptr : &definition;
 	}
 
 	/// <summary>「com.操作名(」の形の呼び出しが、COM の組み込み操作かどうかを調べる。組み込み操作の場合は、ノードを ComOperation に変える。</summary>
@@ -3998,7 +4064,8 @@ private:
 	/// <summary>関数ではないものを呼び出していることを報告する。</summary>
 	void reportNotFunction(const Node& node)
 	{
-		report(ErrorCode::NotFunction, node.position, "関数ではないものを呼び出しています");
+		report(ErrorCode::NotFunction, node.position, node.type == ValueType::FunctionPointer
+			? "型を省略した変数は呼び出せません。変数の型に、関数ポインタ型を指定してください" : "関数ではないものを呼び出しています");
 	}
 
 	/// <summary>cast の型を返す。</summary>
@@ -4008,7 +4075,8 @@ private:
 		const Type from = checkValue(*node.children[1]);
 		checkReceiver(*node.children[1], Receiver::Use);
 		if (!canCast(from, to)) {
-			report(ErrorCode::InvalidCast, node.position, quoted(from) + " から " + quoted(to) + " へは変換できません");
+			report(ErrorCode::InvalidCast, node.position, quoted(from) + " から " + quoted(to) + " へは変換できません"
+				+ (from == ValueType::Handle && isFunctionPointer(to) ? "。値が 0 のことがあるので、'" + typeName(to) + "?' へ変換します" : ""));
 		}
 		return to;
 	}
@@ -4080,10 +4148,51 @@ private:
 		return isKnown ? expected : ValueType::Unknown;
 	}
 
+	/// <summary>addressof の対象の名前が指す関数を、変数を除いて探す。無い場合と、1 つに決まらない場合は nullptr。エラーは報告しない。</summary>
+	const Definition* findAddressedFunction(const Node& target) const
+	{
+		if (const Node* const member = findOwnMember(target.text)) return member->kind == NodeKind::ClassFunction ? methods_.at(member) : nullptr;
+		const DefinitionMatch match = findVisible(target.text);
+		return match.definition && !match.isAmbiguous && isFunction(*match.definition) ? match.definition : nullptr;
+	}
+
+	/// <summary>関数の引数と戻り値の型が、関数ポインタ型の宣言とすべて同じかどうかを返す。誤りのために決まらない型は、同じとみなす。</summary>
+	static bool hasSameSignature(const Definition& function, const Definition& pointer)
+	{
+		const auto isSame = [](Type left, Type right) { return left == right || left == ValueType::Unknown || right == ValueType::Unknown; };
+		return isSame(function.returnType, pointer.returnType)
+			&& std::equal(function.parameters.begin(), function.parameters.end(), pointer.parameters.begin(), pointer.parameters.end(), isSame);
+	}
+
+	/// <summary>関数を指定した addressof の型を返す。</summary>
+	/// <param name="node">AddressOf のノード。</param>
+	/// <param name="function">対象の関数。</param>
+	/// <param name="expected">値を受け取る型。</param>
+	Type functionAddressType(const Node& node, const Definition& function, Type expected)
+	{
+		if (!isFunctionPointer(expected)) return ValueType::FunctionPointer;
+		const Definition& pointer = *functionPointers_.at(expected.declaration);
+		if (reportMissingLibrary(node, pointer)) return ValueType::Unknown;
+		if (hasSameSignature(function, pointer)) return withoutNull(expected);
+		report(ErrorCode::FunctionPointerMismatch, node.position,
+			"関数 '" + function.node->text + "' の引数または戻り値の型が、関数ポインタ型 '" + pointer.node->text + "' の宣言と異なります");
+		return ValueType::Unknown;
+	}
+
 	/// <summary>addressof の型を返す。</summary>
-	Type addressOfType(Node& node)
+	/// <param name="node">AddressOf のノード。</param>
+	/// <param name="expected">値を受け取る型。決まらない場合は None。</param>
+	Type addressOfType(Node& node, Type expected)
 	{
 		Node& target = *node.children[0];
+		// 関数ポインタ型で受け取る場合は、同じ名前の変数や引数があっても、関数を指す
+		if (const Definition* const function = isFunctionPointer(expected) && findLocal(target.text) ? findAddressedFunction(target) : nullptr) {
+			if (reportMissingLibrary(target, *function)) return ValueType::Unknown;
+			classifyDefinition(target, *function);
+			target.declaration = function->node;
+			node.declaration = function->node;
+			return functionAddressType(node, *function, expected);
+		}
 		const Node* const member = findOwnMember(target.text);
 		const Local* const local = findLocal(target.text);
 		if (!local && member && member->kind != NodeKind::ClassFunction) {
@@ -4108,7 +4217,7 @@ private:
 			return ValueType::VariablePointer;
 		}
 		if (!resolved.definition) return ValueType::Unknown;
-		if (isFunction(*resolved.definition)) return ValueType::FunctionPointer;
+		if (isFunction(*resolved.definition)) return functionAddressType(node, *resolved.definition, expected);
 		return nameType(target, resolved);
 	}
 
@@ -4128,6 +4237,7 @@ private:
 	std::deque<Definition> memberDefinitions_; // クラスのメソッド・関数・コンストラクタ
 	std::unordered_map<const Node*, ClassInfo> classes_;
 	std::unordered_map<const Node*, const Definition*> methods_; // メソッドとクラスの関数の宣言から、定義を探す
+	std::unordered_map<const Node*, const Definition*> functionPointers_; // 関数ポインタ型の宣言から、定義を探す
 	std::unordered_map<const Node*, const Node*> memberClasses_; // メンバーから、宣言したクラスを探す
 	std::unordered_map<const Node*, std::string_view> missingTypes_; // 参照していない DLL の型を使うノードと、DLL のファイル名
 	std::map<std::string_view, Package, std::less<>> packages_;

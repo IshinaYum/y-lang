@@ -76,6 +76,15 @@ std::string functionRecord(uint32_t package, uint8_t visibility, std::string_vie
 	return metadataRecord(2, payload);
 }
 
+/// <summary>関数ポインタ型のレコードを作る。引数は functionRecord と同じ。</summary>
+std::string functionPointerRecord(uint32_t package, uint8_t visibility, std::string_view name,
+	const std::vector<std::string>& parameters = {}, std::string_view returnType = {})
+{
+	std::string record = functionRecord(package, visibility, name, parameters, returnType);
+	record[0] = 9; // 種類の番号のほかは、関数のレコードと同じ
+	return record;
+}
+
 /// <summary>構造体のレコードを作る。</summary>
 /// <param name="package">パッケージのレコードの番号。</param>
 /// <param name="visibility">1 は public、3 は internal。</param>
@@ -3996,6 +4005,185 @@ public:
 		check(yca::Status::Ok, withFunction("a.I?"));
 		check(yca::Status::InvalidMetadata, withFunction("array<$a.I>"));
 		check(yca::Status::InvalidMetadata, withFunction("array<a.I>"));
+	}
+};
+
+/// <summary>関数ポインタ型のテスト。</summary>
+TEST_CLASS(FunctionPointerTests)
+{
+public:
+	/// <summary>宣言の構文。</summary>
+	TEST_METHOD(Syntax)
+	{
+		const auto check = [](std::string_view expected, std::string_view declaration) {
+			assertCodes(expected, "package p;\n" + std::string(declaration) + "\npublic func after(): int32 { 0 }");
+		};
+		check("", "internal P: func();");
+		check("", "public P: func(a: const int32, b: string, c: P?): P?;");
+		check("2000c@2", "P: func();");
+		check("20001@2", "internal P: func()");
+		check("2001b@2", "internal P: func($a: handle);");
+		check("20001@2", "internal P: func(a);");
+		check("20001@2", "internal P: func;");
+		check("20006@2", "internal int32: func();");
+		// 型として直接書くことはできない
+		for (const char* source : { "internal func f(a: func()) { }", "internal struct S { a: func(); }", "internal func f() { const a: func() = null; }" }) {
+			Assert::IsFalse(Analysis({ "package p; " + std::string(source) }).syntaxErrors().empty());
+		}
+	}
+
+	/// <summary>宣言と、型を使う場所の検査。</summary>
+	TEST_METHOD(Declarations)
+	{
+		const std::string head = "package p; public struct S { a: int8; } public class C { } public interface N { } public com interface I iid \"12345678-1234-1234-1234-123456789001\" { }\n"
+			"public P: func(a: int32): int32; internal H: func();\n";
+		assertCodes("", head + "public Q: func(a: S, b: string8, c: P, d: P?, e: const bool, f: char16): S; public struct T { p: P?; } public class D { public static prop p: P? = null; public prop q: P? = null; public prop a: int32 = 0; }\n"
+			"public func f(a: array<P?>, b: P): P { b } import \"a.dll\" { public func g(p: P, q: P?): P?; }");
+		// クラス、インタフェース、配列と、文字列の戻り値
+		for (const char* type : { "C", "C?", "N", "I", "array<int32>" }) {
+			assertCodes("30064@4", head + "internal Q: func(a:\n" + type + ");");
+			assertCodes("30064@4", head + "internal Q: func():\n" + type + ";");
+		}
+		for (const char* type : { "string8", "string16", "string32" }) assertCodes("3002d@4", head + "internal Q: func():\n" + type + ";");
+		// 値が 0 になることのある場所
+		assertCodes("30082@3 30082@4 30082@5 30082@6", head + "internal Q: func(): P; internal struct T {\na: P; }\ninternal func f(a: array<P>) { }\nimport \"a.dll\" { internal func g(): P; }");
+		// 名前と参照範囲
+		assertCodes("30005@4", head + "internal Q: func();\ninternal func Q() { }");
+		assertCodes("30005@4", head + "internal Q: func();\ninternal Q: func(a: int32);");
+		assertCodes("3005b@3 3005b@4", head + "public Q: func(a: H);\npublic func f(h: H) { }");
+		assertCodes("30006@3", head + "internal Q: func(a: Unknown);");
+		// COM のメソッドには使えない
+		assertCodes("30074@3", head + "internal com interface J iid \"12345678-1234-1234-1234-123456789002\" { public method f(p: P?); }");
+		// 所有権は無い
+		assertCodes("30060@3", head + "internal func f($p: P) { }");
+		// プロパティの初期値
+		assertCodes("30062@3 3000c@4 30036@5", head + "internal class D { public static prop p: P? = addressof(one); }\ninternal class E { public static prop p: P = null; }\n"
+			"internal class F { public prop p: P; public F() { } }\ninternal func one(a: int32): int32 { a }");
+	}
+
+	/// <summary>関数の代入と、ほかの型との変換の検査。</summary>
+	TEST_METHOD(Assignment)
+	{
+		const auto check = [](std::string_view expected, const std::string& body) {
+			assertCodes(expected, "package p; internal P: func(a: int32, s: S): int32; internal Same: func(a: int32, s: S): int32; internal N: func(p: P?); internal struct S { a: int8; }\n"
+				"internal func one(a: int32, s: S): int32 { a } internal func constant(x: const int, y: S): int { x } internal func wide(a: int64, s: S): int32 { 0 } internal func few(a: int32): int32 { a }\n"
+				"internal func none(a: int32, s: S) { } internal func nullable(p: P?) { } internal func required(p: P) { } import \"a.dll\" { internal func imported(a: int32, s: S): int32; }\n"
+				"internal class C { public func inClass(a: int32, s: S): int32 { a } public method m(a: int32, s: S): int32 { a }\n"
+				"public func test(h: handle, p: P, q: P?, c: C) {\n" + body + "\n} }");
+		};
+		check("", "var a: P = addressof(one); a = addressof(constant); a = addressof(imported); a = addressof(inClass); a = p; var b: P? = addressof(one); b = p; b = null; b = q; required(p); nullable(p); nullable(addressof(one)); nullable(null);"
+			" const n: N = addressof(nullable); const $x: array<P?> = [addressof(one), null, q]; const e: P? = if (true) null else addressof(one); const f: P = if (true) p else addressof(one);");
+		check("30081@6 30081@7 30081@8 30081@9", "var a: P = addressof(wide);\na = addressof(few);\na = addressof(none);\nconst n: N = addressof(required);");
+		check("30007@6 30007@7 3000c@8", "const a: P = one;\nrequired(one);\nconst local = h; const b: P = addressof(local);");
+		check("3000c@6 3000c@7 3000c@8", "const a: P = q;\nrequired(null);\nconst b: Same = p;");
+		check("30007@6", "const a: P = addressof(unknown);");
+		// 型を省略した変数
+		check("", "const a = addressof(one); const b: handle = a; const d = cast<handle>(a);");
+		check("3000c@7 30010@8", "const a = addressof(one);\nconst b: P = a;\na(1, { a = 1i8 });");
+		// handle との変換
+		check("", "const a: handle = p; const b: handle = q; const d: P? = cast<P?>(h); const e: Same? = cast<Same?>(cast<handle>(p));");
+		check("40001@6", "const f: handle = if (true) q else h;");
+		check("30028@6 3000c@7 30028@8 30028@9 30028@10", "cast<P>(h);\nconst a: P? = h;\ncast<int64>(p);\ncast<P?>(1);\ncast<Same>(p);");
+		// 受け取る型が関数ポインタ型の場合は、同じ名前の変数があっても関数を指す
+		check("", "const one = 1; const a: P = addressof(one); a(one, { a = 1i8 });");
+		check("3000c@6", "const local = 1; const a: P = addressof(local);");
+	}
+
+	/// <summary>コンストラクタの引数の addressof は、引数の型が同じものを選ぶこと。</summary>
+	TEST_METHOD(Overloads)
+	{
+		const auto check = [](std::string_view expected, const std::string& body) {
+			assertCodes(expected, "package p; internal P: func(a: int32); internal Q: func(a: int64); internal R: func(a: int32); internal func i32(a: int32) { } internal func i64(a: int64) { } internal func i8(a: int8) { }\n"
+				"internal class A { public A(p: P) { } public A(q: Q) { } public A(n: int32) { } } internal class B { public B(p: P) { } public B(r: R) { } }\ninternal func f() {\n" + body + "\n}");
+		};
+		check("", "const $a: A = new(addressof(i32)); const $b: A = new(addressof(i64)); const $c: A = new(1);");
+		check("3004a@4", "const $a: A = new(addressof(i8));");
+		check("3004a@4", "const $b: A = new(addressof(i32), 1);");
+		check("30061@4", "const $b: B = new(addressof(i32));");
+	}
+
+	/// <summary>呼び出し、null の確認、比較の検査。</summary>
+	TEST_METHOD(Uses)
+	{
+		const auto check = [](std::string_view expected, const std::string& body) {
+			assertCodes(expected, "package p; internal P: func(a: int32): int32; internal V: func(); internal Same: func(a: int32): int32; internal struct S { f: P?; } internal class C { public prop f: P?; public prop g: P; public C(p: P) { f = p; g = p; } }\n"
+				"internal func one(a: int32): int32 { a } internal func get(): P { addressof(one) }\ninternal func f(p: P, q: P?, v: V, s: S, c: C, x: array<P?>, same: Same) {\n" + body + "\n}");
+		};
+		check("", "const a: int32 = p(1) + get()(2) + (p)(3) + c.g(4); v(); p(1i8); if (q is not null) { q(1); const r: P = q; } if (q is null) { return; } q(2);");
+		check("3000f@4 3000f@5 3000d@6 3000f@7", "p();\np(1, 2);\np(1i64);\nv(1);");
+		check("3006e@4 3006e@5 3006e@6 3006e@7", "q(1);\ns.f(1);\nc.f(1);\nx[0](1);");
+		check("3006e@5", "if (c.f is not null) {\nc.f(1); }");
+		check("", "const g = s.f; if (g is not null) { g(1); }");
+		check("3006f@4", "p is null;");
+		// 同じ名前の変数は、関数を隠す
+		check("30010@4", "const one = 1; one(1);");
+		check("", "const one: P = p; one(1);");
+		// 型の名前は呼び出せない
+		check("30010@4", "P(1);");
+		check("", "const a = p == p && p != q && q == q;");
+		check("3001a@4 3001a@5 3002b@6 30029@7 3006c@8", "p == same;\np == cast<handle>(0);\np < p;\np + 1;\np == null;");
+		check("", "const n: int64 = sizeof(P);");
+	}
+
+	/// <summary>ノードとトークン。</summary>
+	TEST_METHOD(Nodes)
+	{
+		const Analysis analysis({ "package p; public P: func(a: int32): P?; internal func g(a: int32): P? { null } internal func f(p: P) { p(1); const q: P = addressof(g); }" });
+		Assert::AreEqual(std::string(), analysis.errors());
+		const yca::INode* root = nullptr;
+		assertStatus(yca::Status::Ok, analysis.result().getRoot(0, &root));
+		const yca::INode* const node = root->getChild(1);
+		Assert::IsTrue(node->getKind() == yca::NodeKind::FunctionPointer && textOf(node) == "P" && node->getAccess() == yca::Access::Public && node->getChildCount() == 2);
+		Assert::IsTrue(node->getChild(0)->getKind() == yca::NodeKind::ParameterList && node->getChild(1)->getTypeDeclaration() == node);
+		const yca::INode* const body = root->getChild(3)->getChild(2);
+		const yca::INode* const call = body->getChild(0)->getChild(0);
+		Assert::IsTrue(call->getKind() == yca::NodeKind::Call && call->getType() == yca::ValueType::NamedFunctionPointer && call->getTypeDeclaration() == node);
+		Assert::IsTrue(call->getChild(0)->getType() == yca::ValueType::NamedFunctionPointer && call->getChild(0)->getTypeDeclaration() == node);
+		const yca::INode* const address = body->getChild(1)->getChild(1);
+		Assert::IsTrue(address->getKind() == yca::NodeKind::AddressOf && address->getType() == yca::ValueType::NamedFunctionPointer && address->getTypeDeclaration() == node
+			&& address->getDeclaration() == root->getChild(2));
+		for (const size_t i : { 0, 1, 2, 3, 4 }) Assert::AreEqual(static_cast<uint32_t>(yca::TokenKind::Class), static_cast<uint32_t>(analysis.token("P", i).kind));
+	}
+
+	/// <summary>参照する DLL の関数ポインタ型と、壊れたメタデータ。</summary>
+	TEST_METHOD(References)
+	{
+		const auto library = [](const std::vector<std::string>& records, uint16_t minor = 2) {
+			std::vector<std::string> all{ packageRecord("a") };
+			all.insert(all.end(), records.begin(), records.end());
+			return metadataOf(all, 6, minor);
+		};
+		const std::string pointer = functionPointerRecord(0, 1, "P", { "int32", "a.P?" }, "a.P?");
+		const std::string valid = library({ structRecord(0, 1, "S", "", { { "p", "a.P?" } }), pointer, functionPointerRecord(0, 3, "Hidden"),
+			functionRecord(0, 1, "match", { "int32", "a.P?" }, "a.P?"), functionRecord(0, 1, "take", { "a.P" }), functionRecord(0, 1, "list", { "array<a.P?>" }) });
+		Assert::AreEqual(std::string("30009@2 30081@3 3006e@4"), Analysis({ "package p; using a; public func f(s: S, p: P) { const q: P = addressof(match); take(q); take(addressof(match)); const r = q(1, p); const t = s.p; if (t is not null) { t(1, null); }\n"
+			"const h: Hidden? = null;\nconst x: P = addressof(take);\ns.p(1, null); }" }, {}, { valid }).codes());
+
+		// 別の DLL の型の種類が、使えないものだった場合
+		const std::string classType = library({ functionPointerRecord(0, 1, "P", { "system.Exception" }), functionRecord(0, 1, "f", { "system.Exception" }) });
+		Assert::AreEqual(std::string("3005c@2"), Analysis({ "package p; using a; public func g() {\nconst p: P = addressof(f); }" }, {}, { classType }).codes());
+
+		const yca::Options options;
+		yca::IAnalyzer* created = nullptr;
+		assertStatus(yca::Status::Ok, ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
+		const std::unique_ptr<yca::IAnalyzer, Releaser> analyzer(created);
+		const auto check = [&](yca::Status expected, const std::string& metadata) { assertStatus(expected, addReference(*analyzer, "a.dll", metadata)); };
+		check(yca::Status::Ok, valid);
+		check(yca::Status::Ok, library({ pointer }, 3));
+		// 以前のバージョンには無い種類
+		check(yca::Status::InvalidMetadata, library({ pointer }, 0));
+		check(yca::Status::InvalidMetadata, library({ pointer }, 1));
+		check(yca::Status::InvalidMetadata, library({ pointer, pointer }));
+		check(yca::Status::InvalidMetadata, library({ metadataRecord(9, little(uint32_t{ 0 }) + metadataText("P") + little(uint8_t{ 1 })) }));
+		// 使えない型
+		const std::string types = structRecord(0, 3, "Hidden", "", { { "x", "int8" } });
+		for (const auto& [parameter, result] : std::initializer_list<std::pair<std::string, std::string>>{ { "array<int8>", "" }, { "$array<int8>", "" }, { "int8", "array<int8>" }, { "int8", "string16" },
+			{ "int8", "a.P" }, { "a.Hidden", "" }, { "int8?", "" } }) {
+			check(yca::Status::InvalidMetadata, library({ types, pointer, functionPointerRecord(0, 1, "Q", { parameter }, result) }));
+		}
+		// 値が 0 になることのある場所
+		check(yca::Status::InvalidMetadata, library({ structRecord(0, 1, "S", "", { { "p", "a.P" } }), pointer }));
+		check(yca::Status::InvalidMetadata, library({ pointer, functionRecord(0, 1, "f", { "array<a.P>" }) }));
 	}
 };
 

@@ -794,6 +794,31 @@ extern "C" __declspec(dllexport) int32_t testSum(Three value, int32_t other)
 	return value.a + value.b + value.c + other;
 }
 
+/// <summary>testCallBack と testSum の関数の型。</summary>
+using Calculate = int32_t (*)(Three, int32_t);
+
+/// <summary>関数ポインタを持つ構造体。</summary>
+struct Table {
+	/// <summary>渡す値。</summary>
+	int32_t value;
+	/// <summary>呼び出す関数。</summary>
+	Calculate function;
+};
+
+/// <summary>y-lang から呼び出す。関数ポインタか NULL を返す。</summary>
+extern "C" __declspec(dllexport) Calculate testChoose(bool exists)
+{
+	return exists ? &testSum : nullptr;
+}
+
+/// <summary>y-lang から呼び出す。構造体の関数を呼び出し、関数を testSum に替える。</summary>
+extern "C" __declspec(dllexport) int32_t testCallTable(Table* table)
+{
+	const int32_t result = table->function ? table->function({ 1, 2, 3 }, table->value) : -1;
+	table->function = &testSum;
+	return result;
+}
+
 /// <summary>構造体のテスト。</summary>
 TEST_CLASS(StructTests)
 {
@@ -1533,8 +1558,9 @@ public:
 			"	internal func RegisterClassEx(lpWce: handle): uint16 as \"RegisterClassExW\";\n"
 			"	internal func SetWindowText(hwnd: handle, title: string16): uint32 as \"SetWindowTextW\";\n"
 			"}\n"
-			"internal struct WNDCLASSEXW { cbSize: uint32; style: uint32; lpfnWndProc: handle; cbClsExtra: int32; cbWndExtra: int32; hInstance: handle;\n"
+			"internal struct WNDCLASSEXW { cbSize: uint32; style: uint32; lpfnWndProc: WNDPROC?; cbClsExtra: int32; cbWndExtra: int32; hInstance: handle;\n"
 			"	hIcon: handle; hCursor: handle; hbrBackground: handle; lpszMenuName: string16; lpszClassName: string16; hIconSm: handle; }\n"
+			"internal WNDPROC: func(hwnd: handle, msg: uint32, wParam: uint64, lParam: uint64): uint64;\n"
 			"internal func WndProc(hwnd: handle, msg: uint32, wParam: uint64, lParam: uint64): uint64 { DefWindowProc(hwnd, msg, wParam, lParam) }\n"
 			"public class MyWindow {\n"
 			"	owner prop hwnd: handle = cast<handle>(0);\n"
@@ -1542,7 +1568,7 @@ public:
 			"	public MyWindow() { registerClass(cast<handle>(0)); }\n"
 			"	public ~MyWindow() { }\n"
 			"	private method registerClass(hInstance: handle) {\n"
-			"		const wce: WNDCLASSEXW = { cbSize = cast<uint32>(sizeof(WNDCLASSEXW)), lpfnWndProc = cast<handle>(addressof(WndProc)), hInstance = hInstance, lpszClassName = \"yExample\", };\n"
+			"		const wce: WNDCLASSEXW = { cbSize = cast<uint32>(sizeof(WNDCLASSEXW)), lpfnWndProc = addressof(WndProc), hInstance = hInstance, lpszClassName = \"yExample\", };\n"
 			"		RegisterClassEx(addressof(wce));\n"
 			"	}\n"
 			"	private func myFunc(): int32 { 100 }\n"
@@ -2202,6 +2228,173 @@ extern "C" __declspec(dllexport) int32_t testIsExampleIid(const IID* iid)
 {
 	return *iid == exampleIid ? 1 : 0;
 }
+
+/// <summary>関数ポインタのテスト。</summary>
+TEST_CLASS(FunctionPointerTests)
+{
+public:
+	/// <summary>代入と呼び出し。いろいろな場所の値を通して呼び出せること。</summary>
+	TEST_METHOD(Calls)
+	{
+		CheckProgram program(
+			"internal OP: func(a: int32, b: int32): int32;\n"
+			"internal BIG: func(s: Big, o: OP?): Big;\n"
+			"internal SMALL: func(s: Small, b: bool, d: double): Small;\n"
+			"internal MANY: func(a: int8, b: uint16, c: float, d: double, e: int64, f: uint8): double;\n"
+			"internal VOID: func(p: handle);\n"
+			"internal struct Big { a: int64; b: int64; c: int64; op: OP?; }\n"
+			"internal struct Small { a: int32; b: int32; }\n"
+			"internal func add(a: int32, b: int32): int32 { a + b }\n"
+			"internal func sub(a: int32, b: int32): int32 { a - b }\n"
+			"internal func big(s: Big, o: OP?): Big { var r = s; r.a = s.b; r.b = s.a; r.op = o; r }\n"
+			"internal func small(s: Small, b: bool, d: double): Small { { a = if (b) s.b else 0, b = cast<int32>(d) } }\n"
+			"internal func many(a: int8, b: uint16, c: float, d: double, e: int64, f: uint8): double { cast<double>(a) + cast<double>(b) + c + d + cast<double>(e) + cast<double>(f) }\n"
+			"internal func count(p: handle) { ++C.count; }\n"
+			"internal func pick(isAdd: bool): OP { if (isAdd) addressof(add) else addressof(sub) }\n"
+			"internal func apply(o: OP, a: int32, b: int32): int32 { o(a, b) }\n"
+			"internal class C {\n"
+			"	public static prop count: int32 = 0; public static prop last: OP? = null; public static prop zero: OP? = cast<OP?>(cast<handle>(0));\n"
+			"	public prop op: OP; public C(o: OP) { op = o; } public C(n: int32) { op = addressof(mine); }\n"
+			"	private func mine(a: int32, b: int32): int32 { a * b } public method call(a: int32): int32 { op(a, 2) } }\n");
+		program.statement("const p: OP = addressof(add);");
+		program.check("p(1, 2) == 3 && (p)(1i8, 2) == 3 && pick(false)(5, 2) == 3 && apply(addressof(sub), 9, 4) == 5 && apply(p, 9, 4) == 13");
+		program.statement("const b: BIG = addressof(big); const r = b({ a = 1i64, b = 2i64 }, p); const ro = r.op;");
+		program.check("r.a == 2i64 && r.b == 1i64 && ro == p && ro is not null && ro(3, 4) == 7");
+		program.check("b({ a = 1i64 }, null).op is null");
+		program.statement("const s: SMALL = addressof(small); const t = s({ a = 1, b = 7 }, true, 3.5);");
+		program.check("t.a == 7 && t.b == 3");
+		program.statement("const m: MANY = addressof(many);");
+		program.check("m(-1i8, 60000u16, 1.5f32, -2.5, -5000000000i64, 200u8) == -4999939802.0");
+		program.statement("const v: VOID = addressof(count); v(p); v(cast<handle>(0));");
+		program.check("C.count == 2");
+		// プロパティと配列
+		program.check("C.last is null && C.zero is null");
+		program.statement("C.last = p; const last = C.last;");
+		program.check("last is not null && last(1, 1) == 2");
+		program.statement("const $c: C = new(addressof(sub)); const $d: C = new(1);");
+		program.check("c.call(5) == 3 && d.call(5) == 10 && c.op(1, 1) == 0");
+		program.statement("const $a: array<OP?> = new(2); a[1] = addressof(sub); const e = a[1];");
+		program.check("a[0] is null && e is not null && e(4, 1) == 3");
+		// 同じ名前の変数があっても、addressof は関数を指す
+		program.statement("if (true) { const sub = 5; const q: OP = addressof(sub);");
+		program.check("q(sub, 1) == 4");
+		program.statement("}");
+		program.run();
+	}
+
+	/// <summary>比較、null、handle との変換。</summary>
+	TEST_METHOD(Values)
+	{
+		CheckProgram program(
+			"internal OP: func(a: int32): int32; internal OTHER: func(a: int32): int32;\n"
+			"internal func twice(a: int32): int32 { a * 2 } internal func thrice(a: int32): int32 { a * 3 }\n");
+		program.statement("const p: OP = addressof(twice); var n: OP? = null; const o: OP? = null;");
+		program.check("p == p && p != n && n == o && !(n != o)");
+		program.statement("n = addressof(twice);");
+		program.check("p == n && n != o");
+		program.statement("n = addressof(thrice);");
+		program.check("p != n && sizeof(OP) == 8i64");
+		program.statement("const h: handle = p; const z: handle = o; const x = addressof(twice); const y: handle = x;");
+		program.check("h == y && h != cast<handle>(0) && z == cast<handle>(0) && cast<OP?>(z) is null");
+		program.statement("const c = cast<OTHER?>(h);");
+		program.check("c is not null && c(21) == 42");
+		program.statement("const i: handle = if (one() == 1) o else h; const j: OP? = if (one() == 2) null else p;");
+		program.check("i == cast<handle>(0) && j == p");
+		program.run();
+	}
+
+	/// <summary>関数ポインタの式を評価してから、引数を左から順に評価すること。</summary>
+	TEST_METHOD(EvaluationOrder)
+	{
+		CheckProgram program(
+			"internal OP: func(a: int32, b: int32): int32;\n"
+			"internal class L { public static prop order: int32 = 0; }\n"
+			"internal func log(n: int32): int32 { L.order = L.order * 10 + n; n }\n"
+			"internal func add(a: int32, b: int32): int32 { a + b } internal func sub(a: int32, b: int32): int32 { a - b }\n"
+			"internal func get(): OP { log(1); addressof(sub) }\n");
+		program.check("get()(log(2), log(3)) == -1 && L.order == 123");
+		program.statement("var p: OP = addressof(sub); const q = p(5, if (true) { p = addressof(add); 2 } else 0);");
+		program.check("q == 3 && p(5, 2) == 7");
+		program.run();
+	}
+
+	/// <summary>Windows API から取得した関数を呼び出し、関数を渡せること。</summary>
+	TEST_METHOD(WindowsApi)
+	{
+		assertExitCode(0, "package t;\n"
+			"import \"kernel32.dll\" { internal func GetModuleHandleW(name: string16): handle; internal func GetProcAddress(module: handle, name: string8): MULDIV?;\n"
+			"	internal func GetAddress(module: handle, name: string8): handle as \"GetProcAddress\"; internal func MulDiv(a: int32, b: int32, c: int32): int32; internal func EnumSystemCodePagesW(callback: CODEPAGE, flags: uint32): int32; }\n"
+			"internal MULDIV: func(a: int32, b: int32, c: int32): int32; internal CODEPAGE: func(name: handle): int32;\n"
+			"internal class C { public static prop count: int32 = 0; }\n"
+			"internal func callback(name: handle): int32 { ++C.count; if (C.count == 3) 0 else 1 }\n"
+			"public func entrypoint(): int32 {\n"
+			"	const module = GetModuleHandleW(\"kernel32\"u16);\n"
+			"	const m = GetProcAddress(module, \"MulDiv\"u8); if (m is null) { return 1; } if (m(6, 4, 3) != 8) { return 2; }\n"
+			"	if (GetProcAddress(module, \"None\"u8) is not null || cast<MULDIV?>(GetAddress(module, \"None\"u8)) is not null) { return 3; }\n"
+			"	const e: MULDIV = addressof(MulDiv); if (e(6, 4, 3) != 8) { return 4; }\n"
+			"	EnumSystemCodePagesW(addressof(callback), 1u32); if (C.count != 3) { return 5; }\n"
+			"	0 }\n");
+	}
+
+	/// <summary>C 言語の関数との間で、引数、戻り値、構造体のフィールドとして受け渡せること。</summary>
+	TEST_METHOD(CompatibleWithC)
+	{
+		const std::string source = "package t;\n"
+			"public struct Three { a: int8; b: int8; c: int8; } public struct Table { value: int32; function: Calculate?; }\n"
+			"public Calculate: func(value: Three, other: int32): int32;\n"
+			"import \"yc_tests.dll\" { internal func testCallBack(function: Calculate, value: int32): int32; internal func testSum(value: Three, other: int32): int32;\n"
+			"	internal func testChoose(exists: bool): Calculate?; internal func testCallTable(table: handle): int32; }\n"
+			"internal func product(value: Three, other: int32): int32 { (value.a + value.b + value.c) * other }\n"
+			"public func run(): int32 {\n"
+			"	if (testCallBack(addressof(product), 10) != 60 || testCallBack(addressof(testSum), 10) != 16) { return 1; }\n"
+			"	const c = testChoose(true); if (c is null || c({ a = 1i8, b = 2i8, c = 3i8 }, 4) != 10 || testCallBack(c, 1) != 7) { return 2; }\n"
+			"	if (testChoose(false) is not null) { return 3; }\n"
+			"	var t: Table = { value = 7 }; if (testCallTable(addressof(t)) != -1) { return 4; }\n"
+			"	const f = t.function; if (f is null || f({ a = 1i8 }, 1) != 2) { return 5; }\n"
+			"	t.function = addressof(product); if (testCallTable(addressof(t)) != 42) { return 6; }\n"
+			"	0 }\n"
+			"public func call(function: Calculate?): int32 { if (function is null) { return -1; } function({ a = 5i8 }, 6) }\n"
+			"public func get(): Calculate { addressof(product) }\n";
+		for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"t.y", source);
+			const ProcessResult result = runCompiler(option + L"--target=dll t.y", directory);
+			Assert::AreEqual(0, result.exitCode, widen(result.error).c_str());
+			const HMODULE module = LoadLibraryW((directory.path() / L"t.dll").c_str());
+			Assert::IsNotNull(module, option.c_str());
+			// 失敗しても DLL を解放してからディレクトリを消す
+			const std::unique_ptr<HINSTANCE__, decltype(&FreeLibrary)> releaser(module, &FreeLibrary);
+			const auto find = [&]<typename Function>(Function, const char* name) {
+				const FARPROC function = GetProcAddress(module, name);
+				Assert::IsNotNull(reinterpret_cast<void*>(function), widen(name).c_str());
+				return reinterpret_cast<Function>(reinterpret_cast<void*>(function));
+			};
+			using Run = int32_t (*)();
+			using Call = int32_t (*)(Calculate);
+			using Get = Calculate (*)();
+			Assert::AreEqual(0, find(Run{}, "t.run")(), option.c_str());
+			Assert::AreEqual(11, find(Call{}, "t.call")(&testSum), option.c_str());
+			Assert::AreEqual(-1, find(Call{}, "t.call")(nullptr), option.c_str());
+			Assert::AreEqual(24, find(Get{}, "t.get")()({ 1, 2, 3 }, 4), option.c_str());
+		}
+	}
+
+	/// <summary>別のソースで宣言した関数ポインタ型と関数を使えること。</summary>
+	TEST_METHOD(MultipleSources)
+	{
+		for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g ", L"-g -O2 " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"main.y", "package app; using lib;\ninternal func sub(a: int32, b: S): int32 { a - b.x }\n"
+				"public func entrypoint(): int32 { const p: OP = addressof(add); const $h: Holder = new(addressof(sub)); p(1, { x = 2 }) * 10 + h.op(9, { x = 4 }) + run(p) }");
+			directory.write(L"lib.y", "package lib;\ninternal OP: func(a: int32, b: S): int32; internal struct S { x: int32; }\n"
+				"internal func add(a: int32, b: S): int32 { a + b.x } internal func run(p: OP): int32 { p(3, { x = 4 }) }\n"
+				"internal class Holder { public prop op: OP; public Holder(o: OP) { op = o; } }\n");
+			const ProcessResult result = runCompiler(option + L"main.y lib.y", directory);
+			Assert::AreEqual(0, result.exitCode, widen(result.error).c_str());
+			Assert::AreEqual(42, runProcess(directory.path() / L"main.exe", L"", directory).exitCode, option.c_str());
+		}
+	}
+};
 
 /// <summary>COM インタフェースのテスト。</summary>
 TEST_CLASS(ComTests)

@@ -1,63 +1,53 @@
-# y-lang VSCode 拡張機能
+# y-lang for VS Code
 
-`.y` ファイルに、次の機能を提供します。
+VS Code で y-lang の `.y` ファイルを編集し、ビルドするための拡張機能です。
 
-- シンタックスハイライト（TextMate 文法）
-- コメントの切り替え、かっこの対応表示と自動入力
-- `yls` による診断とセマンティックハイライト
-- `yc` を使う「Build y-lang workspace」と「Build <ファイル名>」タスク
+- 構文ハイライト、コメントの切り替え、かっこの対応表示と自動入力
+- 編集中のコードのエラー・警告表示と、解析結果に基づくハイライト
+- ワークスペース全体または開いているファイルのビルド
 
-## 試し方
+## 動作環境とインストール
 
-Developer PowerShell for VS 2026 で `src/yls/yls.vcxproj` を Debug/x64 でビルドし、リポジトリのルートで次を実行すると、拡張機能を読み込んだ VSCode が開きます。
+- Windows x64、VS Code 1.75 以降
+- [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)（言語サーバーの実行に必要）
 
-```powershell
-code --extensionDevelopmentPath="$PWD\ext\vscode" "$PWD\docs\example\001.y"
+VSIX ファイルを入手したら、VS Code の拡張機能ビューで `…` →「VSIX からのインストール」を選び、ファイルを指定してください。インストール後、y-lang のソースがあるフォルダを VS Code で開きます。
+
+## `.y` ファイルを編集する
+
+`.y` ファイルを開くと、構文ハイライトとエラー・警告表示が有効になります。エラー・警告は VS Code の「問題」ビューで確認できます。ワークスペースでは、開いていない解析対象ファイルのエラー・警告も表示します。
+
+フォルダ直下に `.yproj` が 1 つある場合は、そのプロジェクトのソースと設定を使って解析します。`.yproj` がない場合は、フォルダ以下の `.y` ファイルをまとめて解析します。複数ある場合は、設定 `y-lang.projectPath` で使用するファイルを指定してください。相対パスは開いているフォルダを基準にします。
+
+```json
+{
+  "y-lang.projectPath": "app.yproj"
+}
 ```
 
-文法を変更したときは、開いた VSCode で「開発者: ウィンドウの再読み込み」を実行します。
-分類の結果は「開発者: エディター トークンとスコープの検査」で確認できます。
-`.y` ファイルを開くと、拡張機能は `yls.exe` を起動します。開発時は `src/yls/x64/Debug/yls.exe` と同じフォルダの `yca.dll` を使います。配布用 VSIX には Release/x64 の両ファイルを `bin/` に同梱します。
+この設定は VS Code の `settings.json` に記述できます。プロジェクトファイルの形式は [プロジェクト設定の仕様](https://github.com/IshinaYum/y-lang/blob/main/docs/specs/project.md)を参照してください。
 
-## ビルドタスク
+## ビルドする
 
-`yc.exe` を PATH に置くか、VSCode の設定 `y-lang.compilerPath` に絶対パスを指定してください。コマンドパレットの「タスク: タスクの実行」で、次のタスクを選べます。
+ビルドには別途 `yc.exe` が必要です。`yc.exe` を `PATH` に追加するか、VS Code の設定 `y-lang.compilerPath` に絶対パスを指定してください。VSIX に `yc.exe` は含まれません。
 
-- `Build y-lang workspace`: 開いているフォルダ以下の `.y` ファイルを 1 つの EXE にまとめ、`bin/<フォルダ名>.exe` を作ります。
-- `Build <ファイル名>`: 現在の `.y` ファイルだけをビルドし、ワークスペースの `bin/<ファイル名>.exe` を作ります。
-
-どちらも保存済みファイルをコンパイルします。コンパイラの診断は「問題」欄に表示します。対象ファイル、参照 DLL、出力名などを細かく指定する場合は、プロジェクトの `.vscode/tasks.json` に `yc` の引数を指定してください。タスクは Windows x64 で提供します。
-
-## VSIX の作成
-
-GitHub Actions の「Package VS Code extension」を実行すると、Release/x64 の `yls.exe` と `yca.dll` をビルドし、`y-lang-win32-x64-vsix` という成果物として VSIX を保存します。「Publish VS Code extension」は同じパッケージを作った後、Marketplace に公開します。
-
-ローカルで作る場合は、Developer PowerShell for VS 2026 で `src/yls/yls.vcxproj` を Release/x64 でビルドし、次を実行します。
-
-```powershell
-./ext/vscode/scripts/stage-binaries.ps1 -Configuration Release
-cd ext/vscode
-npx --yes @vscode/vsce@4 package --target win32-x64 --no-dependencies --out out/y-lang-win32-x64.vsix
-./scripts/verify-vsix.ps1 -PackagePath out/y-lang-win32-x64.vsix
+```json
+{
+  "y-lang.compilerPath": "C:\\path\\to\\yc.exe"
+}
 ```
 
-配布先の Windows x64 には、ビルドに使った Visual C++ ツール以上のバージョンの [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) が必要です。`yc.exe` は VSIX に含めていません。
+`.y` ファイルを開いた状態で、コマンドパレットから「タスク: タスクの実行」を選び、次のタスクを実行します。ビルドには保存済みのファイルが使われます。
 
-## テスト
+| タスク | 動作 |
+| --- | --- |
+| `Build y-lang workspace` | `.yproj` があればその設定でビルドします。なければフォルダ以下の `.y` をまとめて `bin/<フォルダ名>.exe` にビルドします。 |
+| `Build <ファイル名>` | 開いている `.y` ファイルだけを `bin/<ファイル名>.exe` にビルドします。`.yproj` の設定は使いません。 |
 
-```powershell
-cd ext/vscode
-npm test
-```
+`.yproj` を使うビルドの出力先は、その `output` 設定に従います。ビルド時のエラー・警告も「問題」ビューに表示されます。
 
-- インストール済みの VSCode に入っている TextMate エンジンを使います。パッケージのインストールは不要です。
-- VSCode が見つからない場合は、環境変数 `VSCODE_EXE` に `Code.exe` のパスを指定します。
-- `docs/specs/abstract.md` のキーワードがすべて文法に含まれることも確認します。仕様にキーワードを追加したら、`syntaxes/y-lang.tmLanguage.json` にも追加してください。
+## 制限と注意事項
 
-## 制限
-
-- `yls` の解析が終わるまでは TextMate 文法で表示します。`yls` が返すトークンは、その上に重ねて表示されます。
-- 補完、定義への移動、ホバーには未対応です。
-- 型の名前は、`:` の後、`cast<...>`・`array<...>`・`sizeof(...)`・`com.adopt<...>` などの中、`class`・`com interface` などの宣言でだけ判別します。
-- 文法による表示では、`com.pointer(...)` の `com` を必ずキーワードとして色分けします。`com` という名前の変数などの場合は、`yls` の解析が終わると正しい表示になります。
-- `.y` は Yacc でも使われる拡張子です。Yacc の拡張機能と併用する場合は、設定の `files.associations` で `"*.y": "y-lang"` を指定してください。
+- 補完、定義への移動、ホバーには対応していません。
+- `.yproj` がないフォルダ内に独立したプログラムが複数あると、まとめて解析するため `entrypoint` の重複などが報告されることがあります。プログラムごとにフォルダを開くか、`.yproj` で解析対象を指定してください。
+- `.y` は Yacc の拡張機能でも使われます。y-lang として認識されない場合は、VS Code の `settings.json` に `"files.associations": { "*.y": "y-lang" }` を指定してください。

@@ -4,9 +4,13 @@ param(
     [string]$OutputPath
 )
 
-$version = '0.0.4'
 $ErrorActionPreference = 'Stop'
 $repositoryRoot = $PSScriptRoot
+$packageJsonPath = Join-Path $repositoryRoot 'ext\vscode\package.json'
+$version = (Get-Content -LiteralPath $packageJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
+if ([string]::IsNullOrWhiteSpace($version)) {
+    throw "Missing version in $packageJsonPath"
+}
 $buildDirectory = Join-Path $repositoryRoot "x64\$Configuration"
 $licensePath = Join-Path $repositoryRoot 'ext\vscode\LICENSE.txt'
 

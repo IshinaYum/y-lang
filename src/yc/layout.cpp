@@ -46,6 +46,7 @@ TypeLayout scalarLayout(yca::ValueType type)
 	case ValueType::Handle:
 	case ValueType::VariablePointer:
 	case ValueType::FunctionPointer:
+	case ValueType::NamedFunctionPointer:
 	case ValueType::Class:
 	case ValueType::Interface:
 	case ValueType::ComInterface:

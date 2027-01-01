@@ -213,6 +213,7 @@ std::string_view primitiveTypeName(yca::ValueType type)
 	case ValueType::Array:
 	case ValueType::VariablePointer:
 	case ValueType::FunctionPointer:
+	case ValueType::NamedFunctionPointer:
 	case ValueType::None:
 	case ValueType::Unknown:
 		break;
@@ -268,6 +269,7 @@ Program::Program(std::vector<const yca::INode*> sources, const std::vector<const
 				break;
 			case yca::NodeKind::Struct:
 			case yca::NodeKind::Enum:
+			case yca::NodeKind::FunctionPointer:
 				typeOwners_.emplace(&child, TypeOwner{ {}, package });
 				break;
 			case yca::NodeKind::Class:

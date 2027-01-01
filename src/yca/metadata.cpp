@@ -24,6 +24,7 @@ constexpr uint16_t externalTypeKind = 5;
 constexpr uint16_t classKind = 6;
 constexpr uint16_t interfaceKind = 7;
 constexpr uint16_t comInterfaceKind = 8;
+constexpr uint16_t functionPointerKind = 9;
 
 // IID のバイト数
 constexpr size_t iidSize = 16;
@@ -183,7 +184,9 @@ public:
 		Reader reader(metadata);
 		require(reader.bytes(magic.size()) == magic);
 		if (reader.integer<uint16_t>() != supportedMajorVersion) throw MetadataError{ Status::UnsupportedMetadata };
-		allowsUnknown_ = reader.integer<uint16_t>() != 0;
+		const uint16_t minorVersion = reader.integer<uint16_t>();
+		allowsUnknown_ = minorVersion >= 1;
+		allowsFunctionPointer_ = minorVersion >= 2;
 		require(reader.integer<uint32_t>() == metadata.size());
 		const uint32_t recordCount = reader.integer<uint32_t>();
 		require(reader.integer<uint32_t>() == 0); // reserved
@@ -192,7 +195,7 @@ public:
 			const uint16_t kind = reader.integer<uint16_t>();
 			const uint16_t flags = reader.integer<uint16_t>();
 			Reader payload(reader.bytes(reader.integer<uint32_t>()));
-			if (kind < packageKind || kind > comInterfaceKind) {
+			if (kind < packageKind || kind > functionPointerKind) {
 				require(allowsUnknown_);
 				continue;
 			}
@@ -219,10 +222,15 @@ public:
 			case interfaceKind:
 				readInterface(payload);
 				break;
-			default:
+			case comInterfaceKind:
 				// マイナーバージョン 1 で追加した
 				require(allowsUnknown_);
 				readComInterface(payload);
+				break;
+			default:
+				// マイナーバージョン 2 で追加した
+				require(allowsFunctionPointer_);
+				readFunctionPointer(payload);
 				break;
 			}
 			require(payload.atEnd() || allowsUnknown_);
@@ -232,6 +240,7 @@ public:
 		checkStructures();
 		checkInterfaces();
 		checkComInterfaces();
+		checkFunctionPointers();
 		checkClasses();
 		checkExposure();
 	}
@@ -514,6 +523,17 @@ private:
 		addType(declaration, Type(ValueType::ComInterface, *node));
 	}
 
+	/// <summary>関数ポインタ型のレコードを読む。</summary>
+	void readFunctionPointer(Reader& payload)
+	{
+		const Declaration declaration = readDeclaration(payload);
+		const Signature signature = readSignature(payload);
+		require(!signature.returnsOwner);
+		Node* const node = add(declaration, NodeKind::ReferenceFunctionPointer, { signature.parameters, signature.returnType });
+		functionPointers_.push_back(node);
+		addType(declaration, Type(ValueType::NamedFunctionPointer, *node));
+	}
+
 	/// <summary>Windows の GUID の配置の IID を、8-4-4-4-12 桁の表記にする。</summary>
 	static std::string iidText(std::string_view iid)
 	{
@@ -623,9 +643,15 @@ private:
 			node->type = ValueType::Unknown;
 		}
 		for (const Node* node : ownerTypes_) require(isObject(node->type) || node->type == ValueType::Unknown);
-		for (const Node* node : elements_) require(!isObject(node->type));
+		for (const Node* node : elements_) require(!isObject(node->type) && !isNonNullableFunctionPointer(node->type));
 		for (const Node* node : ownedElements_) require(node->type.kind != ValueType::ComInterface);
-		for (const Node* node : nullableTypes_) require(isObject(node->type) || node->type == ValueType::Unknown);
+		for (const Node* node : nullableTypes_) require(canBeNullable(node->type) || node->type == ValueType::Unknown);
+	}
+
+	/// <summary>「?」の付かない関数ポインタ型かどうかを返す。値が 0 になり得る場所には使えない。</summary>
+	static bool isNonNullableFunctionPointer(Type type)
+	{
+		return isFunctionPointer(type) && !type.isNullable;
 	}
 
 	/// <summary>public な宣言が、internal な型を使っていないことを調べる。</summary>
@@ -640,7 +666,7 @@ private:
 		};
 		for (const Node* package : reference_.ast.root->children) {
 			for (const Node* node : package->children) {
-				if (node->kind == NodeKind::ReferenceFunction) {
+				if (node->kind == NodeKind::ReferenceFunction || node->kind == NodeKind::ReferenceFunctionPointer) {
 					checkParameters(*node->children[0]);
 					check(node->children[1]);
 				} else if (node->kind == NodeKind::ReferenceStruct) {
@@ -669,7 +695,10 @@ private:
 		for (const Node* structure : structures_) {
 			const Node* const base = structure->children[0];
 			require(!base || base->type.kind == ValueType::Struct || base->type.kind == ValueType::Unknown);
-			for (size_t i = 1; i < structure->children.size(); ++i) require(!isObject(structure->children[i]->children[0]->type));
+			for (size_t i = 1; i < structure->children.size(); ++i) {
+				const Type type = structure->children[i]->children[0]->type;
+				require(!isObject(type) && !isNonNullableFunctionPointer(type));
+			}
 		}
 		orderStructures(structures_, [](const Node&, Node&) { require(false); });
 		for (const Node* structure : structures_) {
@@ -702,6 +731,19 @@ private:
 				}
 				require(!method.children[1] || isComAbiType(method.children[1]->type));
 			}
+		}
+	}
+
+	/// <summary>関数ポインタ型の引数と戻り値が、外部のコードとの間で受け渡せる型であることを調べる。</summary>
+	void checkFunctionPointers() const
+	{
+		for (const Node* declaration : functionPointers_) {
+			for (const Node* parameter : declaration->children[0]->children) {
+				require(!parameter->has(NodeFlagOwner) && !isObject(parameter->children[0]->type));
+			}
+			if (!declaration->children[1]) continue;
+			const Type result = declaration->children[1]->type;
+			require(!isObject(result) && !isString(result) && !isNonNullableFunctionPointer(result));
 		}
 	}
 
@@ -835,15 +877,17 @@ private:
 
 	Reference& reference_;
 	bool allowsUnknown_ = false; // 未知の種類のレコードと、レコードの末尾の余分なデータを読み飛ばす
+	bool allowsFunctionPointer_ = false; // 関数ポインタ型のレコードを使える
 	std::unordered_map<uint32_t, Package> packages_; // キーはレコードの番号
 	std::set<std::string_view> packageNames_;
 	std::unordered_map<std::string, Type> types_; // キーは「パッケージ名.型名」
 	std::unordered_map<std::string, ExternalType> externalTypes_; // キーは types_ と同じ
-	std::vector<Node*> unresolved_; // 構造体・列挙・クラス・インタフェースを表す Type のノード
+	std::vector<Node*> unresolved_; // 構造体・列挙・クラス・インタフェース・関数ポインタ型を表す Type のノード
 	std::vector<const Node*> structures_;
 	std::vector<const Node*> classes_;
 	std::vector<const Node*> interfaces_;
 	std::vector<const Node*> comInterfaces_;
+	std::vector<const Node*> functionPointers_;
 	std::set<const Node*> ownerTypes_; // クラスまたはインタフェースでなければならない箇所の、Type のノード
 	std::unordered_map<const Node*, std::string_view> typeTexts_; // readType で作ったノードの、メタデータの中での書き方
 	std::set<const Node*> elements_; // 「$」の無い配列の要素の型の、Type のノード

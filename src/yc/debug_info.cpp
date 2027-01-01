@@ -229,6 +229,7 @@ llvm::DIType* DebugInfo::createType(yca::ValueType type)
 	case ValueType::Handle:
 	case ValueType::VariablePointer:
 	case ValueType::FunctionPointer:
+	case ValueType::NamedFunctionPointer:
 		return builder_.createPointerType(nullptr, pointerBits); // void*
 	case ValueType::Struct:
 	case ValueType::Enum:

@@ -88,6 +88,8 @@ std::string_view kindName(NodeKind kind)
 	case NodeKind::ComInterface: return "ComInterface";
 	case NodeKind::ReferenceComInterface: return "ReferenceComInterface";
 	case NodeKind::ComOperation: return "ComOperation";
+	case NodeKind::FunctionPointer: return "FunctionPointer";
+	case NodeKind::ReferenceFunctionPointer: return "ReferenceFunctionPointer";
 	}
 	return "?";
 }

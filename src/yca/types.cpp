@@ -188,6 +188,7 @@ uint32_t integerBits(Type type)
 bool canConvert(Type from, Type to)
 {
 	if (from == to || from == ValueType::Unknown || to == ValueType::Unknown) return true;
+	if (isFunctionPointer(from) && to == ValueType::Handle) return true; // null は 0 になる
 	if (from.isNullable && !to.isNullable) return false;
 	if (to.isNullable) return canConvert(withoutNull(from), withoutNull(to));
 	if (from == ValueType::Float) return to == ValueType::Double;
@@ -218,14 +219,16 @@ bool canCast(Type from, Type to)
 	if (isCharacter(from)) return isInteger(to) || isCharacter(to);
 	if (isPointer(from)) return to == ValueType::Handle;
 	if (from.kind == ValueType::Enum) return isInteger(to);
-	if (isObject(from)) return canConvert(from, to);
-	return from == ValueType::Handle && isInteger(to);
+	if (isObject(from) || isFunctionPointer(from)) return canConvert(from, to);
+	// 値が 0 の場合があるので、null を許す関数ポインタ型にだけ変換できる
+	return from == ValueType::Handle && (isInteger(to) || (isFunctionPointer(to) && to.isNullable));
 }
 
 std::optional<Type> commonType(Type left, Type right)
 {
 	if (left == ValueType::Unknown || right == ValueType::Unknown) return ValueType::Unknown;
-	left.isNullable = right.isNullable = left.isNullable || right.isNullable;
+	// handle には「?」が付かないので、null を許すかどうかを揃えない
+	if (left != ValueType::Handle && right != ValueType::Handle) left.isNullable = right.isNullable = left.isNullable || right.isNullable;
 	if (canConvert(left, right)) return right;
 	if (canConvert(right, left)) return left;
 	return std::nullopt;
@@ -265,6 +268,21 @@ bool isInterface(const Node& declaration)
 bool isComInterface(const Node& declaration)
 {
 	return declaration.kind == NodeKind::ComInterface || declaration.kind == NodeKind::ReferenceComInterface;
+}
+
+bool isFunctionPointer(const Node& declaration)
+{
+	return declaration.kind == NodeKind::FunctionPointer || declaration.kind == NodeKind::ReferenceFunctionPointer;
+}
+
+bool isFunctionPointer(Type type)
+{
+	return type.kind == ValueType::NamedFunctionPointer;
+}
+
+bool canBeNullable(Type type)
+{
+	return isObject(type) || isFunctionPointer(type);
 }
 
 bool isComAbiType(Type type)
@@ -319,6 +337,7 @@ Type declaredType(const Node& declaration)
 	if (isClass(declaration)) return { ValueType::Class, declaration };
 	if (isInterface(declaration)) return { ValueType::Interface, declaration };
 	if (isComInterface(declaration)) return { ValueType::ComInterface, declaration };
+	if (isFunctionPointer(declaration)) return { ValueType::NamedFunctionPointer, declaration };
 	return {};
 }
 

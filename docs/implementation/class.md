@@ -8,7 +8,7 @@
 - 型の表し方、構造体の値の扱い、メタデータの考え方は [struct-enum.md](struct-enum.md) と同じです。ここには、違うところだけを書きます。
 - 次のものは対象外です。
   - 配列（[array.md](array.md) 参照）、`object` 型、`null`（[null.md](null.md) 参照）、`is`・`as`、`lock`、例外処理（[exception.md](exception.md) 参照）。
-  - 関数ポインタを通した呼び出し。
+  - 関数ポインタを通した呼び出し（[function-pointer.md](function-pointer.md) 参照）。
   - `abstract`。
 
 後から変えると DLL の互換性が失われるもの（オブジェクトの配置、シンボル名、メタデータ）は、インタフェースの分まで先に決めます。実装は 3 段階に分けます（「10」参照）。
@@ -427,7 +427,7 @@ virtual const INode* getConvertedTypeDeclaration() const noexcept = 0;
   - EXE、DLL、別の DLL の 3 つにまたがる継承と実装。
   - クラスを使わないソースのメタデータとインポートが、今までと変わらないこと。
   - `-g`：プロパティの値と `this` を DbgHelp で読めること。
-  - `docs/example/002.y` をコンパイルできること。関数ポインタ型の宣言を除いたもので確認する。
+  - `docs/example/002.y` と同じ形の、ウィンドウクラスを登録するプログラムを実行できること。
 
 ## 10. 実装の順序
 

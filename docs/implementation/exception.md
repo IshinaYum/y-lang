@@ -8,7 +8,7 @@
 - 所有権と破棄は [class.md](class.md)、配列は [array.md](array.md)、`null` は [null.md](null.md) と同じです。ここには、違うところだけを書きます。
 - 次のものは対象外です。
   - 仕様の「11. 未確定事項」にあるもの。
-  - 関数ポインタを通した呼び出し（呼び出し方が未確定のため）。
+  - 関数ポインタを通した呼び出し（[function-pointer.md](function-pointer.md) 参照）。
 
 ## 2. 巻き戻しの方式
 
