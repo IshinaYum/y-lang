@@ -707,6 +707,27 @@ public:
 		assertBody("0:20002(2,13)", R"("abc" /* */ "def";)");
 	}
 
+	/// <summary>文字リテラルの値とエラー。</summary>
+	TEST_METHOD(CharacterLiterals)
+	{
+		for (const char* valid : { "'a';", "'\"';", "'\\'';", "'\\\\'u8;", "'\\u{1F600}'u32;", "'あ';", "'😀'u32;", "'\\0'u16;", "' ';" }) assertBody("", valid);
+		assertBody("0:1000d(2,5)", "a = '';");
+		assertBody("0:1000d(2,1)", "'ab';");
+		// 結合文字は、画面では 1 文字に見えても 2 つの文字
+		assertBody("0:1000d(2,1)", "'e\u0301';");
+		assertBody("0:1000e(2,5)", "foo('a);\nbar();");
+		assertBody("0:1000e(2,1)", "'");
+		// 行継続は使えない
+		assertBody("0:1000e(2,1)", std::string_view("'\\\n").substr(0, 3));
+		assertBody("0:10005(2,4)", "'a'U8;");
+		assertBody("0:10006(2,2)", "'\\x';");
+		assertBody("0:10009(2,2)", "'\\uD83D';");
+		// 隣り合うリテラルは連結しない
+		assertBody("0:20002(2,5)", "'a' 'b';");
+		const Analysis analysis({ "package p; public func f() { 'a'u8; 'b }" });
+		Assert::IsTrue(analysis.token("'a'u8").kind == yca::TokenKind::String);
+	}
+
 	/// <summary>トークンの種類と修飾。</summary>
 	TEST_METHOD(TokenKinds)
 	{
@@ -1103,7 +1124,7 @@ public:
 	{
 		assertSemantic("", "var a: int64 = 1 + 1i64; var b: double = 1 / 2.0; var c: bool = 1i8 < 2i16; var d = -n; var e = +1.5;");
 		assertSemantic("30018@2 30018@3 30018@4", "1i64 + 1u64;\n1i8 * 1u8;\n1 + 1f32;");
-		assertSemantic("30029@2 30029@3 30029@4", "true + 1;\n\"a\" + \"b\";\n-true;");
+		assertSemantic("30029@2 30029@3 30029@4", "true + 1;\n\"a\" - \"b\";\n-true;");
 		assertSemantic("30019@2 3002b@3", "1i64 < 1u64;\ntrue < false;");
 		assertSemantic("3001a@2 3001a@3", "1 == 1i64;\n1 != true;");
 		assertSemantic("", "\"a\" == \"b\"; true != false;");
@@ -1932,7 +1953,7 @@ public:
 		check("", "public prop a: int32 { get { 1 } owner set { } } publicted prop b: int32 { get { 1 } internal set { } } private prop c: int32 { private set { } get { 1 } }");
 		// 所有権
 		check("30034@3", "public prop m: M = new();");
-		check("30060@3 30060@4 30060@5", "public prop $m: int32 = 0;\npublic method f($a: string) { }\npublic func $g(): int32 { 1 }");
+		check("30060@3 30060@4 30060@5", "public prop $m: int32 = 0;\npublic method f($a: int8) { }\npublic func $g(): int32 { 1 }");
 		check("30060@3", "public func $g() { }");
 		// 公開範囲
 		check("3005b@3 3005b@4 3005b@5 3005b@6", "public prop $m: H = new();\nprotected method f(h: H) { }\npublicted func g(): HS { { x = 1 } }\ninstance C(h: H) { }");
@@ -2826,7 +2847,7 @@ public:
 		const auto check = [&](std::string_view expected, std::string_view body) { assertCodes(expected, declarations + std::string(body) + "\n}"); };
 		check("", "a[0] = c[0]; a[n] = 1; a[w] = 1; a[cast<int64>(u)] = 1; s[0].x = t[0].x; a[1i8] = 1; a[a[0]] = 1;");
 		check("30067@3 30067@4 30067@5 30067@6 30067@7", "c[0] = 1;\nc[0] += 1;\nc[0]++;\nt[0] = { x = 1 };\nt[0].x = 1;");
-		check("3006a@3 3006a@4 3006a@5 3006a@6", "n[0];\nb[0] = 1;\n\"a\"[0];\na[0][0];");
+		check("3006a@3 3006a@4 3006a@5 3006a@6", "n[0];\nb[0] = 1;\n1.5[0];\na[0][0];");
 		check("3006b@3 3006b@4 3006b@5 3006b@6 3006b@7", "a[u];\na[1.0];\na[true] = 1;\na[e];\na[\"a\"];");
 		check("30049@3 30049@4 30049@5", "a.length = 1;\na.length += 1;\n++c.length;");
 		check("30007@3 30007@4 30007@5", "a.size;\na.x();\na.length.x;");
@@ -4184,6 +4205,159 @@ public:
 		// 値が 0 になることのある場所
 		check(yca::Status::InvalidMetadata, library({ structRecord(0, 1, "S", "", { { "p", "a.P" } }), pointer }));
 		check(yca::Status::InvalidMetadata, library({ pointer, functionRecord(0, 1, "f", { "array<a.P>" }) }));
+	}
+};
+
+/// <summary>文字列の操作と所有権、文字リテラルのテスト。</summary>
+TEST_CLASS(StringTests)
+{
+	/// <summary>文字列を使う関数の本体を解析し、診断を「コード@行」の形で比べる。本体は 2 行目から始まる。</summary>
+	static void check(std::string_view expected, std::string_view body)
+	{
+		const std::string source = "package p; public struct F { s: string; } public class C { public prop $o: string; public prop b: string = null; public prop a: string { get { b } set { } } public C($s: string) { o = $s; } } "
+			"public interface I { prop v: string; } public func own($s: string) { } public func use(s: string) { } public func $make(): string { null } public func get(): string { null } public func text($s: string, k: const string, t: string, n: int32, h: handle, c: C, i: I) {\n"
+			+ std::string(body) + "\n}";
+		Assert::AreEqual(std::string(expected), Analysis({ source }).codes(), std::wstring(body.begin(), body.end()).c_str());
+	}
+
+public:
+	/// <summary>連結できる型と、結果を受け取る側。</summary>
+	TEST_METHOD(Concatenation)
+	{
+		check("", "var $a: string = t + \"b\"; var $b = a + s + k; own(a + b); use(a + b); use((a + b)); a + b; a += \"x\"; a += a; c.o = t + t; c.o += t; c.a = t + t; (a + b).length; (a + b) == t; a + b is null;");
+		check("", "if (n == 1 && t + \"a\" == \"b\") { } const $x: string = if (n == 1) t + \"a\" else new(t); const $y = if (n == 1) { t + \"b\" } else { $make() };");
+		// 型の組み合わせ
+		check("30018@2 30018@3 30029@4 30029@5 30029@6 30029@7 30029@8 30029@9", "t + \"a\"u8;\n\"a\"u32 + \"a\"u8;\nt + 1;\n1 + t;\nt + 'a';\nt - t;\nt * t;\nt + c;");
+		check("30029@2 30018@3 30029@4", "s += 1;\ns += \"a\"u8;\ns -= t;");
+		check("3002b@2 3001a@3", "t < t;\nt == \"a\"u8;");
+		// 所有者で受け取っていない
+		check("3003b@2 3003b@3 3003b@4 3003b@5 3003b@6 3003b@7 3003b@8", "var a = t + t;\nvar b: string = t + t;\nc.b = t + t;\ni.v = t + t;\nvar f: F = { s = t + t };\nuse(if (n == 1) t + t else t);\nconst $x: string[] = [t + t];");
+		check("3003b@3 3003b@4", "var f: F = { s = t };\nf.s = t + t;\nvar $x: string[] = new(1); x[0] = t + t;");
+		check("3003b@3 3003b@4 3003b@5 3003b@6 3003b@7", "var l = t; var f: F = { s = t }; var $x: string[] = new(1);\nl += t;\nf.s += t;\nx[0] += t;\nc.b += t;\nc.a += t;");
+		assertCodes("3003b@2 3003b@3", "package p; public class C { public static prop s: string { get {\nreturn \"a\" + \"b\"; } } public func f(): string {\n\"a\" + \"b\" } }");
+		// 変更できないもの
+		check("30014@2 3003b@2 30013@4", "k += t;\nconst $a: string = t + t;\na += t;");
+		// 連結は所有権を受け取らない
+		check("3003b@2 3003b@3 3003b@4", "const $a: string = $s + t;\nconst $b: string = t + $make();\n$make() == t;");
+	}
+
+	/// <summary>文字列の所有者と、それを受け取る側。</summary>
+	TEST_METHOD(Ownership)
+	{
+		check("", "var $a: string = null; a = $make(); var r: string = a; r = s; c.b = a; c.a = a; const f: F = { s = a }; use(a); use(make()); own($a); const $x: array<$string> = [$s, null, $make(), new(t)]; x[0] = t + t; r = x[0]; x[1] $$ x[2]; x[0] $$ c.o; const $y: string[] = [r, x[0]]; use(y[0]);");
+		check("3003e@2 3003e@3 3003e@4 3003e@5 3003e@6 3003e@7 3003e@8", "var $a: string = \"a\";\na = t;\nown(\"a\");\na = get();\nc.o = c.b;\nconst $x: array<$string> = [t];\nx[0] = \"a\";");
+		check("30041@2 30042@3 30041@4 30042@6 30041@7", "var $a: string = s;\nown(s);\na = c.o;\nconst $x: array<$string> = new(1);\nown(x[0]);\na = x[0];");
+		check("30040@3 3003c@4 3003c@6 3003e@8 30060@9", "own($s);\nuse(s);\nown(c.$o);\nconst $x: array<$string> = new(1);\nown($x[0]);\nconst $y: string[] = new(1);\nown($y[0]);\n$y[0][0];");
+		check("3003d@2 3003d@3 3003e@4", "const $a: string = make();\nconst b: string = make();\nconst $d: string = $get();");
+		check("3003e@3 3003e@4 3003e@5 30060@6 30060@6", "var $a: string = null; var l = t; var f: F = { s = t }; const $y: string[] = new(1); var m = 1;\na $$ l;\na $$ f.s;\na $$ y[0];\nm $$ m;");
+		assertCodes("3005f@2", "package p; public func f(): string { const $s: string = \"a\" + \"b\";\ns }");
+		// 配列の要素の「$」は、型に含める
+		check("3000c@3 3000c@4", "const $x: array<$string> = new(1); const $y: string[] = new(1);\nconst a: string[] = x;\nconst b: array<$string> = y;");
+		check("", "const $x: array<$string> = new(1); const r: array<const $string> = x; const p: handle = x.handle;");
+		assertCodes("2001b@2 2001b@3", "package p; public com interface I iid \"00112233-4455-6677-8899-aabbccddeeff\" { }\nimport \"a.dll\" { internal func f($s: string); }\npublic P: func($s: string);");
+		assertCodes("30073@2 30074@2", "package p; public com interface J iid \"00112233-4455-6677-8899-aabbccddeef0\" {\npublic method m($s: string); }");
+		// 所有権を渡す関数は、関数ポインタ型の宣言と合わない
+		assertCodes("30081@2 30081@3", "package p; public P: func(s: string); public Q: func(h: handle); internal func f($s: string) { } internal func g(s: string) { } public func h() {\nconst a: P = addressof(f);\nconst b: Q = addressof(g); const c: P = addressof(g); }");
+	}
+
+	/// <summary>クラスのプロパティと、インタフェースの実装。</summary>
+	TEST_METHOD(Properties)
+	{
+		assertCodes("", "package p; public class C { public prop $a: string = null; public prop $b: string = new(\"b\"); public prop $c: string = \"a\" + \"b\"; public static prop $d: string = null; public prop e: string = \"e\"; public ~C() { const $x: string = $a; } }");
+		assertCodes("3003e@2 30062@3 3003e@4", "package p; public class C {\npublic prop $a: string = \"a\";\npublic static prop $b: string = new(\"b\");\npublic static prop $d: string = \"d\"; }");
+		assertCodes("20002@2", "package p; public class C {\npublic readonly prop $a: string; public C() { a = null; } }");
+		const std::string interfaces = "package p; public interface G { prop v: string { get; } } public interface S { prop v: string; } public class B: G { public prop v: string = null; }\n";
+		assertCodes("", interfaces + "public class C: G { public prop $v: string = null; } public class D: S { public prop v: string = null; }");
+		assertCodes("3004f@2", interfaces + "public class C: S { public prop $v: string = null; }");
+	}
+
+	/// <summary>new() に渡せる引数。</summary>
+	TEST_METHOD(Creation)
+	{
+		check("", "var $a: string = new(\"a\"); a = new(s); a = new(h); a = new(h, n); a = new(h, 3i64); a = new(t + t); a = new(make()); own(new(t)); var $b: string8 = new(\"a\"u8); b = new(h); const m = 1; a = new(addressof(m));");
+		check("3004a@3 3004a@4 3004a@5 3004a@6 3004a@7 3004a@8 3004a@9 3004a@10", "var $a: string = null;\na = new();\na = new(null);\na = new(\"a\"u8);\na = new(1);\na = new(h, 1.5);\na = new(s, 1);\na = new(h, 1, 2);\na = new(h, null);");
+		check("3003b@2 3003b@3 3003b@4 3003b@5", "var a: string = new(t);\nuse(new(t));\nvar $b: string = new($make());\nvar $d: string = new(new(t));");
+		assertCodes("3004c@2", "package p; public func f(t: string) {\nvar $a = new(t); }");
+		// 所有権を要求しない文字列型の引数は、コンストラクタの選択で new() の候補にならない
+		assertCodes("", "package p; public class T { } public class C { public C($t: T) { } public C(s: string) { } } public class D { public D($s: string) { } public D(n: int32) { } } public func f() { const $c: C = new(new()); const $d: D = new(new(\"a\")); }");
+	}
+
+	/// <summary>長さ・添え字・handle・部分文字列。</summary>
+	TEST_METHOD(Members)
+	{
+		check("", "var l: int64 = t.length + \"abc\".length; var p: handle = t.handle; var e: char16 = t[0]; var e8: char8 = \"a\"u8[n]; var e32: char32 = \"a\"u32[1i64]; var $a: string = t.$substring(0, n); use(t.substring(1i8, 2i64)); t.substring(0, 1).length; \"abc\".substring(0, 1)[0]; a = c.o.$substring(0, 1); own((t + t).$substring(0, 1)); (t.substring)(0, 1);");
+		check("30049@2 30049@3 30015@4 30015@5 30029@5 30015@6", "t.length = 1;\ns.handle = h;\ns[0] = 'a';\ns[0] += 'a';\ns[0]++;");
+		check("3006b@2 3006b@3 30007@4 30007@5 30007@6 30007@7", "t[1.5];\nt[t];\nt.size;\nvar x = t.substring;\nt.substring = 1;\nt.substring.length;");
+		check("3000f@2 3000f@3 3000d@4 3000d@5", "t.substring();\nt.substring(1, 2, 3);\nt.substring(1.5, 1);\nt.substring(0, \"a\");");
+		check("3003d@2 3003d@3 3003d@4 3003d@5 3003d@6", "var $a: string = t.substring(0, 1);\nvar b: string = t.substring(0, 1);\nown(t.substring(0, 1));\n$s.substring(0, 1);\nuse(if (n == 1) t.substring(0, 1) else t);");
+		check("3003b@2 3003b@3", "t.$substring(0, 1);\nuse(t.$substring(0, 1));");
+	}
+
+	/// <summary>文字リテラルの型と値、文字の比較。</summary>
+	TEST_METHOD(Characters)
+	{
+		check("", "var a: char16 = 'a'; var b: char8 = 'a'u8; var d: char32 = '😀'u32; a < 'b'; a >= t[0]; b <= b; d > d; a == 'a'; cast<int32>('a');");
+		check("30083@2 30083@3 30083@4", "'あ'u8;\n'\\u{80}'u8;\n'😀';");
+		check("3000c@2 30019@3 30019@4 3002b@5 30029@6 30029@7", "var a: char16 = 'a'u8;\n'a'u8 < 'a'u16;\n'a' < 1;\n'a' < t;\n'a' + 'b';\n'a' - 1;");
+		assertCodes("", "package p; public class C { public static prop c: char = 'a'; public static prop d: char8 = '\\n'u8; }");
+
+		yca::Options options;
+		options.charType = yca::CharType::Char8;
+		Assert::AreEqual(std::string("30083@3"), Analysis({ "package p; public func f() {\nvar a: char8 = 'a';\n'あ'; }" }, options).codes());
+	}
+
+	/// <summary>構文木のノード。</summary>
+	TEST_METHOD(Nodes)
+	{
+		const Analysis valid({ "package p; public func use(s: string) { } public func f(t: string) { const $a: string = t + \"b\"; use(t + \"c\"); const c = 'あ'u16; const $b: string = t.$substring(1, 2); }" });
+		Assert::AreEqual(std::string(), valid.errors());
+		const yca::INode* root = nullptr;
+		assertStatus(yca::Status::Ok, valid.result().getRoot(0, &root));
+		const yca::INode* const body = root->getChild(2)->getChild(2);
+		// 所有者が受け取る連結だけに、印が付く
+		const yca::INode* const owned = body->getChild(0)->getChild(1);
+		const yca::INode* const borrowed = body->getChild(1)->getChild(0)->getChild(1);
+		Assert::IsTrue(owned->getKind() == yca::NodeKind::Binary && owned->getType() == yca::ValueType::String16 && owned->getFlags() == yca::NodeFlagOwner);
+		Assert::IsTrue(borrowed->getKind() == yca::NodeKind::Binary && borrowed->getFlags() == yca::NodeFlagNone);
+		const yca::INode* const character = body->getChild(2)->getChild(1);
+		Assert::IsTrue(character->getKind() == yca::NodeKind::CharacterLiteral && character->getType() == yca::ValueType::Char16 && character->getIntegerValue() == 0x3042 && textOf(character) == "あ");
+		const yca::INode* const substring = body->getChild(3)->getChild(1)->getChild(0);
+		Assert::IsTrue(substring->getKind() == yca::NodeKind::Substring && substring->getType() == yca::ValueType::String16 && substring->getChildCount() == 3);
+		Assert::IsTrue(substring->getChild(0)->getKind() == yca::NodeKind::Name && substring->getChild(1)->getConvertedType() == yca::ValueType::Int64);
+		Assert::IsTrue(valid.token("substring").kind == yca::TokenKind::Method);
+	}
+
+	/// <summary>参照する DLL の、文字列型の所有者。以前の形式の番号では読めないこと。</summary>
+	TEST_METHOD(References)
+	{
+		const auto library = [](const std::vector<std::string>& records, uint16_t minor = 3) {
+			std::vector<std::string> all{ packageRecord("a") };
+			all.insert(all.end(), records.begin(), records.end());
+			return metadataOf(all, 6, minor);
+		};
+		const std::string owners = classRecord(0, 1, "C", 16, { { "s", 1, "string16", 1, 1, 8 }, { "t", 1, "string16", 3, 1, 0 } }, { { 1, { "$string16" } } }, { { "make", 1, 1, { "$string8" }, "$string16" } });
+		const std::string valid = library({ owners, functionRecord(0, 1, "list", { "array<$string16>" }) });
+		Assert::AreEqual(std::string("3003e@2 3003d@3 3000d@4"), Analysis({ "package p; using a; public func f(t: string, $x: string[]) { const $c: C = new(new(t)); const $m: string = C.$make(new(\"a\"u8)); c.s += m; C.t = $m; C.t = null;\n"
+			"c.s = t;\nconst $n: string = C.make(null);\nlist(x); }" }, {}, { valid }).codes());
+
+		const yca::Options options;
+		yca::IAnalyzer* created = nullptr;
+		assertStatus(yca::Status::Ok, ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
+		const std::unique_ptr<yca::IAnalyzer, Releaser> analyzer(created);
+		const auto check = [&](yca::Status expected, const std::string& metadata) { assertStatus(expected, addReference(*analyzer, "a.dll", metadata)); };
+		check(yca::Status::Ok, valid);
+		for (const uint16_t minor : { uint16_t{ 0 }, uint16_t{ 2 } }) {
+			check(yca::Status::InvalidMetadata, library({ owners }, minor));
+			check(yca::Status::InvalidMetadata, library({ functionRecord(0, 1, "list", { "array<$string16>" }) }, minor));
+		}
+		// readonly とアクセサ、文字列型ではない静的プロパティ
+		check(yca::Status::InvalidMetadata, library({ classRecord(0, 1, "C", 16, { { "s", 1, "string16", 5, 1, 8 } }, {}, {}) }));
+		check(yca::Status::InvalidMetadata, library({ classRecord(0, 1, "C", 16, { { "s", 1, "string16", 9, 1, 0 } }, {}, {}) }));
+		check(yca::Status::InvalidMetadata, library({ classRecord(0, 1, "C", 16, { { "s", 1, "array<int8>", 3, 1, 0 } }, {}, {}) }));
+		check(yca::Status::InvalidMetadata, library({ classRecord(0, 1, "C", 16, {}, {}, { { "f", 1, 1, { "$int8" }, "" } }) }));
+		// 継承元
+		check(yca::Status::InvalidMetadata, library({ classRecord(0, 1, "C", 16, {}, {}, {}, "string16") }));
+		check(yca::Status::InvalidMetadata, library({ interfaceRecord(0, 1, "I", { "string16" }, {}, {}) }));
 	}
 };
 

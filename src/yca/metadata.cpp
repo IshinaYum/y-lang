@@ -187,6 +187,7 @@ public:
 		const uint16_t minorVersion = reader.integer<uint16_t>();
 		allowsUnknown_ = minorVersion >= 1;
 		allowsFunctionPointer_ = minorVersion >= 2;
+		allowsOwnedString_ = minorVersion >= 3;
 		require(reader.integer<uint32_t>() == metadata.size());
 		const uint32_t recordCount = reader.integer<uint32_t>();
 		require(reader.integer<uint32_t>() == 0); // reserved
@@ -585,7 +586,8 @@ private:
 		if (isAccessor) node->flags |= NodeFlagAccessor;
 		if (isOverride) node->flags |= NodeFlagOverride;
 		if (flags & ownerProperty) {
-			require(!isAccessor && !isReadonly && !isStatic);
+			// 静的プロパティの所有者にできるのは文字列だけ
+			require(!isAccessor && !isReadonly && (!isStatic || isString(type->type)));
 			node->flags |= NodeFlagOwner;
 			ownerTypes_.insert(type);
 		}
@@ -642,7 +644,7 @@ private:
 			use.isOwnedElement = ownedElements_.contains(node);
 			node->type = ValueType::Unknown;
 		}
-		for (const Node* node : ownerTypes_) require(isObject(node->type) || node->type == ValueType::Unknown);
+		for (const Node* node : ownerTypes_) require(isObject(node->type) || (allowsOwnedString_ && isString(node->type)) || node->type == ValueType::Unknown);
 		for (const Node* node : elements_) require(!isObject(node->type) && !isNonNullableFunctionPointer(node->type));
 		for (const Node* node : ownedElements_) require(node->type.kind != ValueType::ComInterface);
 		for (const Node* node : nullableTypes_) require(canBeNullable(node->type) || node->type == ValueType::Unknown);
@@ -804,7 +806,7 @@ private:
 	}
 
 	/// <summary>型を読み、Type のノードを作る。</summary>
-	/// <param name="isOwner">所有者を表す箇所の型、または継承元かどうか。その場合は、クラスまたはインタフェースでなければならない。</param>
+	/// <param name="isOwner">所有者を表す箇所の型、または継承元かどうか。その場合は、所有権の対象になる型でなければならない。</param>
 	Node* readType(Reader& payload, bool isOwner = false)
 	{
 		const std::string_view text = payload.text();
@@ -819,7 +821,7 @@ private:
 	Node* readBaseType(Reader& payload)
 	{
 		Node* const node = readType(payload, true);
-		require(!node->has(NodeFlagNullable));
+		require(!node->has(NodeFlagNullable) && !isString(node->type));
 		return node;
 	}
 
@@ -853,7 +855,7 @@ private:
 	}
 
 	/// <summary>配列の型の、Type のノードを作る。</summary>
-	/// <param name="text">「array&lt;T&gt;」または「array&lt;const T&gt;」。T がクラスまたはインタフェースの場合は「$T」。</param>
+	/// <param name="text">「array&lt;T&gt;」または「array&lt;const T&gt;」。T がクラスまたはインタフェースの場合は「$T」。文字列型の場合は、要素が所有するときに「$T」。</param>
 	Node* createArrayType(std::string_view text)
 	{
 		constexpr std::string_view constMark = "const ";
@@ -878,6 +880,7 @@ private:
 	Reference& reference_;
 	bool allowsUnknown_ = false; // 未知の種類のレコードと、レコードの末尾の余分なデータを読み飛ばす
 	bool allowsFunctionPointer_ = false; // 関数ポインタ型のレコードを使える
+	bool allowsOwnedString_ = false; // 文字列型の所有者を使える
 	std::unordered_map<uint32_t, Package> packages_; // キーはレコードの番号
 	std::set<std::string_view> packageNames_;
 	std::unordered_map<std::string, Type> types_; // キーは「パッケージ名.型名」
@@ -888,7 +891,7 @@ private:
 	std::vector<const Node*> interfaces_;
 	std::vector<const Node*> comInterfaces_;
 	std::vector<const Node*> functionPointers_;
-	std::set<const Node*> ownerTypes_; // クラスまたはインタフェースでなければならない箇所の、Type のノード
+	std::set<const Node*> ownerTypes_; // 所有権の対象になる型でなければならない箇所の、Type のノード
 	std::unordered_map<const Node*, std::string_view> typeTexts_; // readType で作ったノードの、メタデータの中での書き方
 	std::set<const Node*> elements_; // 「$」の無い配列の要素の型の、Type のノード
 	std::set<const Node*> ownedElements_; // 「$」の付いた配列の要素の型の、Type のノード

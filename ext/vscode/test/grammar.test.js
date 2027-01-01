@@ -116,6 +116,17 @@ const cases = [
     ["\"line1\\\nline2\" a", "a", "variable.other"],
     ["\"abc\nvar", "var", "storage.type"],
     ["\"abc\\\\\nvar", "var", "storage.type"],
+    // 文字リテラル
+    ["'a' b", "a", "string.quoted.single"],
+    ["'a' b", "b", "variable.other"],
+    ["'a'u16 b", "u16", "storage.type.string"],
+    ["'\\'' b", "\\'", "constant.character.escape"],
+    ["'\\'' b", "b", "variable.other"],
+    ["'\"' b", "b", "variable.other"],
+    ["\"'\" b", "b", "variable.other"],
+    ["'\\u{1F600}'", "\\u{1F600}", "constant.character.escape"],
+    ["'\\x'", "\\x", "invalid.illegal.escape"],
+    ["'a\nvar", "var", "storage.type"],
     // 宣言・型・呼び出し
     ["func addInt(", "addInt", "entity.name.function"],
     ["class myClass {", "myClass", "entity.name.type"],

@@ -12,6 +12,9 @@
       "include": "#strings"
     },
     {
+      "include": "#characters"
+    },
+    {
       "include": "#numbers"
     },
     {
@@ -64,6 +67,27 @@
         {
           "name": "constant.character.escape.y-lang",
           "match": "\\\\(?:['\"\\\\0nrt]|u[0-9A-Fa-f]{4}|u\\{[0-9A-Fa-f]{1,8}\\}|\\n)"
+        },
+        {
+          "name": "invalid.illegal.escape.y-lang",
+          "match": "\\\\."
+        }
+      ]
+    },
+    "characters": {
+      "comment": "文字が 1 つであることは調べない。閉じる ' がなくても行末で終わる。",
+      "name": "string.quoted.single.y-lang",
+      "begin": "'",
+      "end": "'(?:(u8|u16|u32)(?![A-Za-z0-9_]))?|(?=\\n)",
+      "endCaptures": {
+        "1": {
+          "name": "storage.type.string.y-lang"
+        }
+      },
+      "patterns": [
+        {
+          "name": "constant.character.escape.y-lang",
+          "match": "\\\\(?:['\"\\\\0nrt]|u[0-9A-Fa-f]{4}|u\\{[0-9A-Fa-f]{1,8}\\})"
         },
         {
           "name": "invalid.illegal.escape.y-lang",

@@ -156,6 +156,33 @@ public:
 		}
 	}
 
+	/// <summary>文字列の所有権を、DLL との間で移せること。</summary>
+	TEST_METHOD(Strings)
+	{
+		for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"lib.y", "package lib; using system;\n"
+				"public class Name { public prop $text: string; public static prop $last: string = null; public Name($t: string) { text = $t; } public method $join(s: string): string { text + s } }\n"
+				"public class Failure: ArgumentException { public Failure(s: string): base(s + \"!\") { } }\n"
+				"public func $make(s: string): string { new(s) }\n"
+				"public func drop($s: string): int64 { s.length }\n"
+				"public func $list(): array<$string> { [\"a\" + \"b\", null] }\n"
+				"public func fail(s: string) { throw<Failure> new(s + \"?\"); }\n");
+			directory.write(L"main.y", "package app; using lib; using system;\n"
+				"internal class Mine: Failure { public Mine(): base(\"m\" + \"n\") { } }\n"
+				"public func entrypoint(): int32 {\n"
+				"	const $n: Name = new($make(\"x\")); n.text += \"y\"; const $j: string = n.$join(\"z\"); if (j != \"xyz\" || drop(j + \"w\") != 4i64 || drop($j) != 3i64) { return 1; }\n"
+				"	const $a: array<$string> = $list(); a[1] = a[0] + \"c\"; if (a[0] != \"ab\" || a[1] != \"abc\") { return 2; }\n"
+				"	Name.last = \"p\" + \"q\"; Name.last += \"r\"; if (Name.last != \"pqr\") { return 3; } Name.last = null;\n"
+				"	try { fail(\"e\" + \"f\"); } catch (e: ArgumentException) { if (e.message != \"ef?!\") { return 4; } }\n"
+				"	try { throw<Mine> new(); } catch (e: Failure) { if (e.message != \"mn!\") { return 5; } }\n"
+				"	0\n}\n");
+			compile(option + L"--target=dll lib.y", directory);
+			compile(option + L"-r lib.dll main.y", directory);
+			Assert::AreEqual(0, run(L"main.exe", directory), option.c_str());
+		}
+	}
+
 	/// <summary>エイリアスのオプションが DLL と違っていても、DLL の実際の型を使うこと。</summary>
 	TEST_METHOD(DifferentAliases)
 	{

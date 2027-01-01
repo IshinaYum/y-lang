@@ -271,6 +271,8 @@ private:
 			scanNumber();
 		} else if (c == '"') {
 			scanString();
+		} else if (c == '\'') {
+			scanCharacter();
 		} else if (!scanSymbol()) {
 			scanInvalid();
 		}
@@ -447,6 +449,63 @@ private:
 		token.value = std::move(value);
 		token.suffix = suffix;
 		// 閉じられていない文字列は、後ろの ';' や ')' も取り込んでいる
+		if (!closed) {
+			token.suppressErrors = true;
+			suppressNext_ = true;
+		}
+	}
+
+	/// <summary>文字リテラルを読む。型の 1 単位で表せるかどうかは、意味解析で調べる。</summary>
+	void scanCharacter()
+	{
+		const SourcePosition begin = position_;
+		const size_t errorCount = errors_.size();
+		std::string value;
+		size_t count = 0;
+		bool closed = false;
+
+		advance();
+		while (!atEnd() && peek() != '\r' && peek() != '\n') {
+			if (peek() == '\'') {
+				advance();
+				closed = true;
+				break;
+			}
+			++count;
+			if (peek() == '\\') {
+				// 文字列リテラルと異なり、行継続は使えない
+				if (const char next = peek(1); next == '\r' || next == '\n') {
+					advance();
+					break;
+				}
+				scanEscape(value);
+				continue;
+			}
+			const uint32_t characterBegin = position_.offset;
+			advance();
+			value += text_.substr(characterBegin, position_.offset - characterBegin);
+		}
+
+		std::string_view suffix;
+		if (closed) {
+			const SourcePosition suffixBegin = position_;
+			suffix = takeIdentifierPart();
+			if (!suffix.empty() && suffix != "u8" && suffix != "u16" && suffix != "u32") {
+				report(ErrorCode::InvalidStringSuffix, suffixBegin,
+					"文字リテラルの直後に、接尾辞として使えない '" + std::string(suffix) + "' があります");
+			}
+			if (count != 1) {
+				report(ErrorCode::InvalidCharacterCount, begin, count == 0 ? "文字リテラルに文字がありません" : "文字リテラルに 2 つ以上の文字があります。文字列は '\"' で囲みます");
+			}
+		} else {
+			report(ErrorCode::UnterminatedCharacter, begin, "文字リテラルが閉じられていません");
+		}
+
+		const bool valid = errors_.size() == errorCount;
+		LexToken& token = addToken(LexKind::Character, valid ? TokenKind::String : TokenKind::Unknown, begin);
+		token.value = std::move(value);
+		token.suffix = suffix;
+		// 閉じられていない文字リテラルは、後ろの ';' や ')' も取り込んでいる
 		if (!closed) {
 			token.suppressErrors = true;
 			suppressNext_ = true;

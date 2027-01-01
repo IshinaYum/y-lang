@@ -19,6 +19,7 @@ enum class LexKind {
 	Integer,
 	Float,
 	String,
+	Character,
 	Symbol,        // 演算子と記号
 };
 
@@ -40,9 +41,9 @@ struct LexToken {
 	bool afterComment = false;
 	/// <summary>字句エラーの影響を受けているため、ここでの構文エラーを報告しない。</summary>
 	bool suppressErrors = false;
-	/// <summary>文字列リテラルの内容（エスケープ処理後の UTF-8）。</summary>
+	/// <summary>文字列リテラルと文字リテラルの内容（エスケープ処理後の UTF-8）。</summary>
 	std::string value;
-	/// <summary>文字列リテラルの接尾辞。</summary>
+	/// <summary>文字列リテラルと文字リテラルの接尾辞。</summary>
 	std::string_view suffix;
 
 	/// <summary>指定した記号またはキーワードかどうかを返す。</summary>

@@ -20,6 +20,8 @@ enum class ErrorCode : uint32_t {
 	UnicodeEscapeOutOfRange = 0x0001000a,
 	UnterminatedString = 0x0001000b,
 	InvalidUtf8 = 0x0001000c,
+	InvalidCharacterCount = 0x0001000d,
+	UnterminatedCharacter = 0x0001000e,
 
 	MissingToken = 0x00020001,
 	UnexpectedToken = 0x00020002,
@@ -181,6 +183,7 @@ enum class ErrorCode : uint32_t {
 	ComInterfaceElement = 0x00030080,
 	FunctionPointerMismatch = 0x00030081,
 	NonNullableFunctionPointer = 0x00030082,
+	CharacterOutOfRange = 0x00030083,
 
 	IfTypeConverted = 0x00040001,
 };

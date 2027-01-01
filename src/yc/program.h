@@ -33,6 +33,12 @@ bool isComInterface(const yca::INode& node);
 /// <summary>オブジェクトを指す型（クラス・インタフェース・配列・COM インタフェース）かどうかを返す。</summary>
 bool isObject(yca::ValueType type);
 
+/// <summary>文字列型かどうかを返す。</summary>
+bool isString(yca::ValueType type);
+
+/// <summary>所有権の対象になる型（オブジェクトを指す型と文字列型）かどうかを返す。</summary>
+bool isOwnable(yca::ValueType type);
+
 /// <summary>クラスまたはインタフェースの型かどうかを返す。</summary>
 bool isClassOrInterface(yca::ValueType type);
 

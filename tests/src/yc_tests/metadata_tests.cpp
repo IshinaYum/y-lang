@@ -423,6 +423,22 @@ public:
 		Assert::AreEqual(std::string("package b\nexternal a.dll p Q\n0 1 f(q:p.Q?)\n"), describe(readMetadata(directory.path() / L"b.dll")));
 	}
 
+	/// <summary>文字列型の所有者を記録すること。所有者がある場合だけ、以前のコンパイラでは読めない番号にする。</summary>
+	TEST_METHOD(OwnedStrings)
+	{
+		const auto minorVersionOf = [](const std::string& source) {
+			const TemporaryDirectory directory;
+			directory.write(L"a.y", "package p; " + source);
+			compile(L"--target=dll a.y", directory);
+			return static_cast<int>(static_cast<uint8_t>(readMetadata(directory.path() / L"a.dll")[10]));
+		};
+		Assert::AreEqual(0, minorVersionOf("public func f(s: string): string { s } public class C { public prop s: string = null; } public func g(a: string[]) { }"));
+		for (const char* source : { "public func f($s: string) { }", "internal func f($s: string) { }", "public func $f(): string { null }", "public func f(a: array<$string8>) { }",
+			"public class C { public prop $s: string = null; }", "public class C { public static prop $s: string = null; }", "public class C { public method $m(): string { null } }", "public class C { public C($s: string) { } }" }) {
+			Assert::AreEqual(3, minorVersionOf(source));
+		}
+	}
+
 	/// <summary>インタフェースと、その実装、オーバーライドを記録すること。</summary>
 	TEST_METHOD(Interfaces)
 	{

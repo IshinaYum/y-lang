@@ -341,7 +341,7 @@ private:
 	void expectAfterExpression(std::string_view text)
 	{
 		const LexKind kind = current().kind;
-		if (isOnSameLine() && (kind == LexKind::Identifier || kind == LexKind::Integer || kind == LexKind::Float || kind == LexKind::String)) {
+		if (isOnSameLine() && (kind == LexKind::Identifier || kind == LexKind::Integer || kind == LexKind::Float || kind == LexKind::String || kind == LexKind::Character)) {
 			failUnexpected();
 		}
 		expect(text);
@@ -1561,6 +1561,12 @@ private:
 			return ast_.create(NodeKind::FloatLiteral, token.begin, token.text);
 		case LexKind::String:
 			return parseString();
+		case LexKind::Character: {
+			take();
+			Node* const node = ast_.create(NodeKind::CharacterLiteral, token.begin, token.value);
+			node->detail = token.suffix;
+			return node;
+		}
 		case LexKind::Keyword:
 			return parseKeywordExpression();
 		case LexKind::Symbol:
