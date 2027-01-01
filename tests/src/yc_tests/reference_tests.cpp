@@ -121,6 +121,41 @@ public:
 		}
 	}
 
+	/// <summary>DLL の関数ポインタ型を使えること。DLL の関数も指せること。</summary>
+	TEST_METHOD(FunctionPointers)
+	{
+		for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"types.y", "package types; public struct Pair { a: int32; b: int32; } public struct Table { op: OP?; }\n"
+				"public OP: func(p: Pair, n: int64): int32;\n"
+				"public func first(p: Pair, n: int64): int32 { p.a + cast<int32>(n) }\n");
+			directory.write(L"lib.y", "package lib; using types;\n"
+				"public func apply(op: OP, p: Pair): int32 { op(p, 1i64) }\n"
+				"public func find(exists: bool): OP? { if (exists) addressof(second) else null }\n"
+				"internal func second(p: Pair, n: int64): int32 { p.b * cast<int32>(n) }\n"
+				"public class Holder { public static prop last: OP? = null; public prop op: OP; public Holder(op: OP) { this.op = op; last = op; } public method run(p: Pair): int32 { op(p, 2i64) } }\n");
+			directory.write(L"main.y", "package app; using types; using lib;\n"
+				"internal func mine(p: Pair, n: int64): int32 { p.a * 100 + p.b * 10 + cast<int32>(n) }\n"
+				"public func entrypoint(): int32 {\n"
+				"	const p: Pair = { a = 3, b = 4 };\n"
+				"	if (apply(addressof(mine), p) != 341) { return 1; }\n"
+				"	if (apply(addressof(first), p) != 4) { return 2; }\n"
+				"	const s = find(true); if (s is null || s(p, 5i64) != 20 || find(false) is not null) { return 3; }\n"
+				"	const $h: Holder = new(s); if (h.run(p) != 8 || h.op != s || Holder.last != s) { return 4; }\n"
+				"	const t: Table = { op = addressof(mine) }; const o = t.op; if (o is null || o(p, 9i64) != 349) { return 5; }\n"
+				"	0\n}\n");
+			compile(option + L"--target=dll types.y", directory);
+			compile(option + L"--target=dll -r types.dll lib.y", directory);
+			compile(option + L"-r lib.dll -r types.dll main.y", directory);
+			Assert::AreEqual(0, run(L"main.exe", directory), option.c_str());
+			// 型を宣言した DLL を指定していない場合
+			directory.write(L"missing.y", "package app; public func entrypoint(): int32 { const s = lib.find(true); 0 }");
+			const ProcessResult missing = runCompiler(L"--check -r lib.dll missing.y", directory);
+			Assert::AreEqual(1, missing.exitCode);
+			Assert::IsTrue(missing.error.find("types.dll") != std::string::npos);
+		}
+	}
+
 	/// <summary>エイリアスのオプションが DLL と違っていても、DLL の実際の型を使うこと。</summary>
 	TEST_METHOD(DifferentAliases)
 	{

@@ -329,6 +329,7 @@ public:
 		case ValueType::Handle:
 		case ValueType::VariablePointer:
 		case ValueType::FunctionPointer:
+		case ValueType::NamedFunctionPointer:
 			return llvm::Type::getInt64Ty(context());
 		case ValueType::Float:
 			return llvm::Type::getFloatTy(context());
@@ -2287,7 +2288,7 @@ private:
 		case NodeKind::Call: {
 			llvm::Value* const value = emitCall(node, nullptr);
 			// $ の無い呼び出しで返されたオブジェクトは、式全体の評価が終わった後に破棄する
-			if (hasFlag(*withoutParentheses(*node.getChild(0)).getDeclaration(), yca::NodeFlagOwner)) holdObject(value, node.getType());
+			if (isObject(node.getType()) && hasFlag(*withoutParentheses(*node.getChild(0)).getDeclaration(), yca::NodeFlagOwner)) holdObject(value, node.getType());
 			return value;
 		}
 		case NodeKind::ComOperation:
@@ -2520,12 +2521,28 @@ private:
 	llvm::Value* emitCall(const INode& node, llvm::Value* destination)
 	{
 		const INode& callee = withoutParentheses(*node.getChild(0));
+		if (callee.getType() == ValueType::NamedFunctionPointer) return emitPointerCall(node, callee, destination);
 		const INode& function = *callee.getDeclaration();
 		const Signature signature = signatureOf(function);
 		llvm::Value* const object = signature.hasThis ? objectOf(callee) : nullptr;
 		std::vector<llvm::Value*> arguments;
 		emitArguments(node, 1, signature, arguments);
 		return object ? emitMemberCall(function, MemberFunction::Method, object, arguments, destination) : emitCallTo(function, nullptr, arguments, destination);
+	}
+
+	/// <summary>関数ポインタを通した呼び出しを生成する。</summary>
+	/// <param name="node">Call のノード。</param>
+	/// <param name="callee">呼び出す式。型は、null を許さない関数ポインタ型。</param>
+	/// <param name="destination">構造体の戻り値を書き込む領域。戻り値が構造体でない場合は nullptr。</param>
+	/// <returns>戻り値。値を返さない場合と、構造体を返す場合は nullptr。</returns>
+	llvm::Value* emitPointerCall(const INode& node, const INode& callee, llvm::Value* destination)
+	{
+		const Signature signature = signatureOf(*callee.getTypeDeclaration());
+		llvm::Value* const address = builder_.CreateIntToPtr(emitValue(callee), builder_.getPtrTy());
+		std::vector<llvm::Value*> arguments;
+		emitArguments(node, 1, signature, arguments);
+		// addressof で得たアドレスは、例外を外に出さない中継の関数を指す
+		return emitInvoke(signature, address, nullptr, arguments, destination, false);
 	}
 
 	/// <summary>呼び出しの引数を、左から順に評価する。</summary>

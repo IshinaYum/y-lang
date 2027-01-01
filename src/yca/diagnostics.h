@@ -179,6 +179,8 @@ enum class ErrorCode : uint32_t {
 	TryWithoutValue = 0x0003007e,
 	ReadonlyInitializationInTry = 0x0003007f,
 	ComInterfaceElement = 0x00030080,
+	FunctionPointerMismatch = 0x00030081,
+	NonNullableFunctionPointer = 0x00030082,
 
 	IfTypeConverted = 0x00040001,
 };

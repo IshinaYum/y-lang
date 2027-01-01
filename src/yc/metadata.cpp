@@ -17,6 +17,7 @@ constexpr std::string_view magic = "YLANGMD1";
 constexpr uint16_t majorVersion = 6;
 constexpr uint16_t minorVersion = 0;
 constexpr uint16_t comMinorVersion = 1; // COM インタフェースのレコードがある場合
+constexpr uint16_t functionPointerMinorVersion = 2; // 関数ポインタ型のレコードがある場合
 constexpr size_t headerSize = 24;
 
 constexpr uint16_t packageKind = 1;
@@ -27,6 +28,7 @@ constexpr uint16_t externalTypeKind = 5;
 constexpr uint16_t classKind = 6;
 constexpr uint16_t interfaceKind = 7;
 constexpr uint16_t comInterfaceKind = 8;
+constexpr uint16_t functionPointerKind = 9;
 
 // 引数のレコードの isConst
 constexpr uint8_t constParameter = 1;
@@ -64,6 +66,8 @@ struct Package {
 	Declarations interfaces;
 	/// <summary>COM インタフェース。</summary>
 	Declarations comInterfaces;
+	/// <summary>関数ポインタ型。</summary>
+	Declarations functionPointers;
 	/// <summary>関数。</summary>
 	Declarations functions;
 };
@@ -129,9 +133,9 @@ public:
 	{
 	}
 
-	/// <summary>関数レコードの payload を作る。</summary>
+	/// <summary>関数または関数ポインタ型のレコードの payload を作る。</summary>
 	/// <param name="packageIndex">所属パッケージのレコード番号。</param>
-	/// <param name="function">Function のノード。</param>
+	/// <param name="function">Function または FunctionPointer のノード。</param>
 	std::string function(uint32_t packageIndex, const yca::INode& function)
 	{
 		std::string payload = begin(packageIndex, function);
@@ -404,6 +408,9 @@ std::map<std::string_view, Package> collectPackages(const std::vector<const yca:
 			case yca::NodeKind::ComInterface:
 				package->comInterfaces.emplace(textOf(child), &child);
 				break;
+			case yca::NodeKind::FunctionPointer:
+				package->functionPointers.emplace(textOf(child), &child);
+				break;
 			case yca::NodeKind::Function:
 				package->functions.emplace(textOf(child), &child);
 				break;
@@ -431,6 +438,7 @@ std::string createMetadata(const Program& program)
 	std::string enumerationRecords;
 	std::string interfaceRecords;
 	std::string comInterfaceRecords;
+	std::string functionPointerRecords;
 	std::string classRecords;
 	std::string functionRecords;
 	PayloadWriter writer(program);
@@ -443,6 +451,7 @@ std::string createMetadata(const Program& program)
 		for (const auto& [enumerationName, enumeration] : package.enumerations) add(enumerationRecords, enumKind, writer.enumeration(packageIndex, *enumeration));
 		for (const auto& [interfaceName, declaration] : package.interfaces) add(interfaceRecords, interfaceKind, writer.interfaceRecord(packageIndex, *declaration));
 		for (const auto& [interfaceName, declaration] : package.comInterfaces) add(comInterfaceRecords, comInterfaceKind, writer.comInterfaceRecord(packageIndex, *declaration));
+		for (const auto& [pointerName, declaration] : package.functionPointers) add(functionPointerRecords, functionPointerKind, writer.function(packageIndex, *declaration));
 		for (const auto& [className, declaration] : package.classes) add(classRecords, classKind, writer.classRecord(packageIndex, *declaration));
 		for (const auto& [functionName, function] : package.functions) add(functionRecords, functionKind, writer.function(packageIndex, *function));
 		++packageIndex;
@@ -456,11 +465,11 @@ std::string createMetadata(const Program& program)
 		add(externalRecords, externalTypeKind, payload);
 	}
 
-	const std::string records = packageRecords + externalRecords + structureRecords + enumerationRecords + interfaceRecords + comInterfaceRecords + classRecords + functionRecords;
+	const std::string records = packageRecords + externalRecords + structureRecords + enumerationRecords + interfaceRecords + comInterfaceRecords + functionPointerRecords + classRecords + functionRecords;
 	std::string result(magic);
 	append(result, majorVersion);
 	// 追加した種類のレコードが無い場合は、以前のコンパイラでも読める
-	append(result, comInterfaceRecords.empty() ? minorVersion : comMinorVersion);
+	append(result, !functionPointerRecords.empty() ? functionPointerMinorVersion : !comInterfaceRecords.empty() ? comMinorVersion : minorVersion);
 	append(result, checkedLength(headerSize + records.size()));
 	append(result, recordCount);
 	append(result, uint32_t{ 0 }); // reserved

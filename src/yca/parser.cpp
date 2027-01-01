@@ -465,6 +465,7 @@ private:
 		if (current().is("import")) return parseImport();
 		const LexToken& keyword = isAccessModifier(current()) ? next() : current();
 		if (isComInterfaceAt(isAccessModifier(current()) ? 1 : 0)) return parseComInterface();
+		if (isFunctionPointerAt(isAccessModifier(current()) ? 1 : 0)) return parseFunctionPointer();
 		if (keyword.is("struct")) return parseStruct();
 		if (keyword.is("enum")) return parseEnum();
 		if (keyword.is("class")) return parseClass();
@@ -772,6 +773,28 @@ private:
 		return isContextual(ahead(count), "com") && ahead(count + 1).is("interface");
 	}
 
+	/// <summary>指定した数だけ先に、関数ポインタ型の宣言の「名前: func」があるかどうかを返す。名前にキーワードを書いた場合も含める。</summary>
+	bool isFunctionPointerAt(size_t count) const
+	{
+		return (ahead(count).kind == LexKind::Identifier || ahead(count).kind == LexKind::Keyword) && ahead(count + 1).is(":") && ahead(count + 2).is("func");
+	}
+
+	/// <summary>関数ポインタ型の宣言を読む。</summary>
+	Node* parseFunctionPointer()
+	{
+		const SourcePosition begin = current().begin;
+		const Access access = parseAccess("関数ポインタ型");
+		const LexToken& name = parseDeclaredName(TokenKind::Class);
+		Node* const node = setName(ast_.create(NodeKind::FunctionPointer, begin, name.text), name);
+		node->access = access;
+		expect(":");
+		expect("func");
+		node->children = { parseParameterList(true), nullptr };
+		if (accept(":")) node->children[1] = parseType();
+		expectSemicolon();
+		return node;
+	}
+
 	/// <summary>COM インタフェースの宣言を読む。</summary>
 	Node* parseComInterface()
 	{
@@ -1070,7 +1093,7 @@ private:
 	}
 
 	/// <summary>引数の宣言の一覧を読む。</summary>
-	/// <param name="isExtern">外部関数の引数かどうか。</param>
+	/// <param name="isExtern">外部関数または関数ポインタ型の引数かどうか。</param>
 	Node* parseParameterList(bool isExtern)
 	{
 		Node* list = ast_.create(NodeKind::ParameterList, current().begin);
@@ -1079,7 +1102,7 @@ private:
 		do {
 			const LexToken& mark = current();
 			const bool isOwner = accept("$");
-			if (isOwner && isExtern) report(ErrorCode::ExternOwnerParameter, mark.begin, "外部関数の引数名に '$' は付けられません");
+			if (isOwner && isExtern) report(ErrorCode::ExternOwnerParameter, mark.begin, "外部関数と関数ポインタ型の引数名に '$' は付けられません");
 			const LexToken& name = parseDeclaredName(TokenKind::Parameter);
 			Node* parameter = setName(ast_.create(NodeKind::Parameter, name.begin, name.text), name);
 			if (isOwner) parameter->flags |= NodeFlagOwner;

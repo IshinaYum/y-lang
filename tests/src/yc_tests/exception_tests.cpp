@@ -276,6 +276,32 @@ public:
 		assertRun(0, source, "	try { const $s: Safe = new(); raise(1u32); } catch (e: A) { log(3u32); }\n	expect(1u32, 11238u64);");
 	}
 
+	/// <summary>関数ポインタを通した呼び出しから、例外が伝わらずに異常終了すること。呼び出された関数の中では捕捉できること。</summary>
+	TEST_METHOD(FunctionPointers)
+	{
+		const std::string source = "internal RAISE: func(n: uint32): uint32;\n"
+			"internal class Quit { public ~Quit() { ExitProcess(77u32); } }\n"
+			"internal func safe(n: uint32): uint32 { try { raise(n) } catch (e: A) { return e.code + 40u32; } catch { return 1u32; } }\n"
+			"internal func nested(n: uint32): uint32 { const $t: T = new(n); const r: RAISE = addressof(safe); r(n) }\n";
+		assertRun(0, source, "	const s: RAISE = addressof(safe); if (s(1u32) != 45u32) { return 1; } Log.order = 0u64;\n"
+			"	const n: RAISE = addressof(nested); if (n(1u32) != 45u32) { return 2; }\n"
+			// 引数で送出した例外は、呼び出す側に伝わる
+			"	try { s(raise(1u32)); return 3; } catch (e: A) { }");
+		assertRun(uncaughtExitCode, source, "	const $q: Quit = new(); const r: RAISE = addressof(raise); try { r(1u32); } catch { return 1; } finally { ExitProcess(78u32); }");
+
+		// 別の DLL の関数を指す場合
+		for (const wchar_t* options : { L"-O0", L"-O2" }) {
+			const TemporaryDirectory directory;
+			directory.write(L"lib.y", "package lib; using system; public F: func(n: int32): int32; public func fail(n: int32): int32 { if (n == 1) { throw<Exception> new(); } n } public func get(): F { addressof(fail) }");
+			compile(std::wstring(options) + L" --target=dll lib.y", directory);
+			for (const std::string pointer : { "addressof(fail)", "get()" }) {
+				directory.write(L"main.y", "package app; using lib; public func entrypoint(): int32 { const f: F = " + pointer + "; if (f(7) != 7) { return 1; } try { f(1); return 2; } catch { return 3; } }");
+				compile(std::wstring(options) + L" -r lib.dll main.y", directory);
+				Assert::AreEqual(uncaughtExitCode, runProcess(directory.path() / L"main.exe", L"", directory).exitCode, options);
+			}
+		}
+	}
+
 	/// <summary>DLL をまたいで、例外が伝わり、同じクラスとして捕捉できること。</summary>
 	TEST_METHOD(Libraries)
 	{

@@ -146,7 +146,7 @@ std::string describe(const std::string& metadata, int majorVersion = 6)
 	Assert::AreEqual(0u, reader.integer<uint32_t>());
 
 	std::string result;
-	bool hasComInterface = false;
+	int expectedMinorVersion = 0;
 	for (uint32_t i = 0; i < recordCount; ++i) {
 		const uint16_t kind = reader.integer<uint16_t>();
 		Assert::AreEqual(0, static_cast<int>(reader.integer<uint16_t>()));
@@ -208,7 +208,7 @@ std::string describe(const std::string& metadata, int majorVersion = 6)
 			result += "\n" + describeProperties(payload);
 			result += describeMethods(payload);
 		} else if (kind == 8) {
-			hasComInterface = true;
+			expectedMinorVersion = 1;
 			result += "com " + std::to_string(payload.integer<uint32_t>());
 			const std::string name = payload.text();
 			result += " " + std::to_string(payload.integer<uint8_t>()) + " " + name + " ";
@@ -219,7 +219,12 @@ std::string describe(const std::string& metadata, int majorVersion = 6)
 			}
 			result += "\n" + describeMethods(payload);
 		} else {
-			Assert::AreEqual(2, static_cast<int>(kind));
+			if (kind == 9) {
+				expectedMinorVersion = 2;
+				result += "pointer ";
+			} else {
+				Assert::AreEqual(2, static_cast<int>(kind));
+			}
 			const uint32_t package = payload.integer<uint32_t>();
 			const std::string name = payload.text();
 			const int visibility = payload.integer<uint8_t>();
@@ -228,7 +233,7 @@ std::string describe(const std::string& metadata, int majorVersion = 6)
 		Assert::IsTrue(payload.atEnd(), L"レコードに余分なデータがある");
 	}
 	Assert::IsTrue(reader.atEnd(), L"末尾に余分なデータがある");
-	Assert::AreEqual(hasComInterface ? 1 : 0, minorVersion);
+	Assert::AreEqual(expectedMinorVersion, minorVersion);
 	return result;
 }
 
@@ -391,6 +396,31 @@ public:
 		directory.write(L"b.y", "package b; using p; public func f($j: J, k: J?) { }");
 		compile(L"--target=dll -r a.dll b.y", directory);
 		Assert::AreEqual(std::string("package b\nexternal a.dll p J\n0 1 f($j:p.J,k:p.J?)\n"), describe(readMetadata(directory.path() / L"b.dll")));
+	}
+
+	/// <summary>関数ポインタ型を記録すること。</summary>
+	TEST_METHOD(FunctionPointers)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"a.y", "package p;\n"
+			"public struct S { q: Q?; }\n"
+			"public com interface I iid \"00112233-4455-6677-8899-aabbccddeeff\" { }\n"
+			"public Q: func(a: const int, s: S, b: Q): Q?;\n"
+			"internal H: func();\n"
+			"public class C { public prop q: Q? = null; }\n"
+			"public func f(q: Q, a: array<Q?>): Q { q }\n");
+		compile(L"--target=dll a.y", directory);
+		Assert::AreEqual(std::string("package p\nstruct 0 1 S q:p.Q?\n"
+			"com 0 1 I 33221100554477668899aabbccddeeff\n"
+			"pointer 0 3 H()\n"
+			"pointer 0 1 Q(a:const int32,s:p.S,b:p.Q):p.Q?\n"
+			"class 0 1 C size=16\n  prop q 1 p.Q? flags=0 set=1 at=8\n  new 1 ()\n"
+			"0 1 f(q:p.Q,a:array<p.Q?>):p.Q\n"), describe(readMetadata(directory.path() / L"a.dll")));
+
+		// 別の DLL の型を使うだけの場合は、以前と同じ形式
+		directory.write(L"b.y", "package b; using p; public func f(q: Q?) { }");
+		compile(L"--target=dll -r a.dll b.y", directory);
+		Assert::AreEqual(std::string("package b\nexternal a.dll p Q\n0 1 f(q:p.Q?)\n"), describe(readMetadata(directory.path() / L"b.dll")));
 	}
 
 	/// <summary>インタフェースと、その実装、オーバーライドを記録すること。</summary>

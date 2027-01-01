@@ -17,7 +17,7 @@ struct Node;
 struct Type {
 	/// <summary>種類。</summary>
 	ValueType kind = ValueType::None;
-	/// <summary>Struct・Enum・Class・Interface・ComInterface の場合は、宣言のノード。Array の場合は、配列の型を書いた Type のノード。それ以外は nullptr。</summary>
+	/// <summary>Struct・Enum・Class・Interface・ComInterface・NamedFunctionPointer の場合は、宣言のノード。Array の場合は、配列の型を書いた Type のノード。それ以外は nullptr。</summary>
 	const Node* declaration = nullptr;
 	/// <summary>「?」の付いた、null を許す型かどうか。文字列型は null を持てるが、常に false。</summary>
 	bool isNullable = false;
@@ -28,7 +28,7 @@ struct Type {
 	constexpr Type(ValueType valueKind) : kind(valueKind)
 	{
 	}
-	/// <summary>構造体・列挙・クラス・インタフェース・配列の型を作る。</summary>
+	/// <summary>構造体・列挙・クラス・インタフェース・配列・関数ポインタの型を作る。</summary>
 	constexpr Type(ValueType valueKind, const Node& node) : kind(valueKind), declaration(&node)
 	{
 	}
@@ -101,6 +101,15 @@ bool isInterface(const Node& declaration);
 /// <summary>COM インタフェースの宣言かどうかを返す。通常のインタフェースの場合は false。</summary>
 bool isComInterface(const Node& declaration);
 
+/// <summary>関数ポインタ型の宣言かどうかを返す。</summary>
+bool isFunctionPointer(const Node& declaration);
+
+/// <summary>名前を宣言した関数ポインタ型かどうかを返す。addressof の結果を型のない変数で受け取ったものは含まない。</summary>
+bool isFunctionPointer(Type type);
+
+/// <summary>「?」を付けられる型かどうかを返す。</summary>
+bool canBeNullable(Type type);
+
 /// <summary>COM メソッドの引数と戻り値に使える型かどうかを返す（com.md の「2. ABI と呼び出し」）。誤りのために決まらない型は true。</summary>
 /// <remarks>構造体の場合は、すべてのフィールドも調べる。構造体が循環していないこと。</remarks>
 bool isComAbiType(Type type);
@@ -121,7 +130,7 @@ Type withoutArray(Type type);
 /// <summary>別のコンパイル単位から参照できることがある、メンバーのアクセス修飾子かどうかを返す。</summary>
 bool isVisibleOutside(Access access);
 
-/// <summary>構造体・列挙・クラス・インタフェース・COM インタフェースの宣言が表す型を返す。それ以外の宣言の場合は None。</summary>
+/// <summary>構造体・列挙・クラス・インタフェース・COM インタフェース・関数ポインタ型の宣言が表す型を返す。それ以外の宣言の場合は None。</summary>
 Type declaredType(const Node& declaration);
 
 /// <summary>構造体の継承元の宣言を返す。無い場合は nullptr。</summary>

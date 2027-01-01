@@ -126,8 +126,8 @@ LLVM の `shl`・`lshr`・`ashr` は、シフト量がビット数以上の場�
 | クラス | `ptr` | オブジェクトの先頭を指す。[class.md](class.md) の「3」参照 |
 | 配列 | `ptr` | オブジェクトの先頭を指す。[array.md](array.md) の「3」参照 |
 | COM インタフェース | `ptr` | COM インタフェースポインタそのもの。[com.md](com.md) の「3」参照 |
-| `null` | `ptr` の 0 | [null.md](null.md) の「3」参照 |
-| `addressof` の結果 | `i64` | `handle` と同じ |
+| `null` | `ptr` の 0 | [null.md](null.md) の「3」参照。関数ポインタ型では `i64` の 0 |
+| `addressof` の結果、関数ポインタ型 | `i64` | `handle` と同じ。[function-pointer.md](function-pointer.md) の「3」参照 |
 
 ### 5.2 文と式
 

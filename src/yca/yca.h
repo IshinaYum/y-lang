@@ -172,11 +172,12 @@ enum class ValueType : uint32_t {
 	Struct = 20, // 構造体。宣言は INode::getTypeDeclaration
 	Enum = 21, // 列挙。値は uint32。宣言は INode::getTypeDeclaration
 	VariablePointer = 22, // addressof（変数）の結果
-	FunctionPointer = 23, // addressof（関数）の結果
+	FunctionPointer = 23, // addressof（関数）の結果。受け取り先が関数ポインタ型の場合は、NamedFunctionPointer
 	Class = 24, // クラス。値はオブジェクトへのポインタ。宣言は INode::getTypeDeclaration
 	Interface = 25, // インタフェース
 	Array = 26, // 配列。値はオブジェクトへのポインタ。INode::getTypeDeclaration は、要素の型を子ノードに持つ Type
 	ComInterface = 27, // COM インタフェース。値は COM インタフェースポインタ。宣言は INode::getTypeDeclaration
+	NamedFunctionPointer = 28, // 名前を宣言した関数ポインタ型。値は関数のアドレス。宣言は INode::getTypeDeclaration
 };
 
 /// <summary>
@@ -215,7 +216,7 @@ enum class NodeKind : uint32_t {
 	Postfix = 27, // 演算子 [式]
 	Binary = 28, // 演算子 [左, 右]
 	Assignment = 29, // 演算子 [左, 右]
-	Call = 30, // [呼び出す式, 引数...]
+	Call = 30, // [呼び出す式, 引数...]。関数ポインタを通した呼び出しの場合は、呼び出す式の型が NamedFunctionPointer
 	Index = 31, // [配列, 添え字]
 	Member = 32, // メンバー名 [式]。配列の length の場合、getDeclaration は nullptr
 	Cast = 33, // [型, 式]
@@ -264,6 +265,8 @@ enum class NodeKind : uint32_t {
 	ComInterface = 76, // COM インタフェース名 [nullptr, InterfaceMethod...]。detail は、小文字にした IID（8-4-4-4-12 桁）。メソッドは vtable のスロット 3 から順に並ぶ
 	ReferenceComInterface = 77, // COM インタフェース名 [nullptr, ReferenceMethod...]。detail は ComInterface と同じ
 	ComOperation = 78, // COM の組み込み操作の名前（adopt・borrow・pointer・iid・addRef・query） [型引数?, 引数...]
+	FunctionPointer = 79, // 関数ポインタ型の名前 [ParameterList, 戻り値の型?]
+	ReferenceFunctionPointer = 80, // 関数ポインタ型の名前 [ParameterList, 戻り値の型?]
 };
 
 /// <summary>アクセス修飾子。Publicted 以降は、クラスのメンバーだけに使う。</summary>
@@ -352,7 +355,7 @@ public:
 	virtual Location getEndLocation() const noexcept = 0;
 
 	/// <summary>
-	/// 型が Struct・Enum・Class・Interface の場合に、その宣言（Struct・ReferenceStruct・Enum・ReferenceEnum・Class・ReferenceClass・Interface・ReferenceInterface）を返す。ComInterface の場合は、ComInterface または ReferenceComInterface を返す。
+	/// 型が Struct・Enum・Class・Interface の場合に、その宣言（Struct・ReferenceStruct・Enum・ReferenceEnum・Class・ReferenceClass・Interface・ReferenceInterface）を返す。ComInterface の場合は、ComInterface または ReferenceComInterface を返す。NamedFunctionPointer の場合は、FunctionPointer または ReferenceFunctionPointer を返す。
 	/// Array の場合は、配列の型を書いた Type を返す。同じ型でも、書いた場所によって違うノードになるので、ポインタで比べてはならない。それ以外は nullptr。
 	/// </summary>
 	virtual const INode* getTypeDeclaration() const noexcept = 0;
