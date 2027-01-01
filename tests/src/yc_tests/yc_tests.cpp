@@ -6,6 +6,7 @@
 #include "command_line.h"
 #include "compiler.h"
 #include "errors.h"
+#include "project_file.h"
 #include "source_files.h"
 #include "test_support.h"
 #include "text.h"
@@ -186,6 +187,52 @@ public:
 		assertFatal(yc::ExitCode::CommandLineError, [&] { yc::parseCommandLine({ L"--project=" + project, L"main.y" }); });
 		assertFatal(yc::ExitCode::CommandLineError, [&] { yc::parseCommandLine({ L"--project=" + project, L"--project=" + project }); });
 		assertFatal(yc::ExitCode::CommandLineError, [&] { yc::parseCommandLine({ L"--project=" + project, L"--target=dll" }); });
+	}
+};
+
+/// <summary>プロジェクトファイルの読み込みのテスト。</summary>
+TEST_CLASS(ProjectFileTests)
+{
+	/// <summary>省略したキーは既定値になり、パスはプロジェクトファイルを基準に解決する。</summary>
+	TEST_METHOD(Defaults)
+	{
+		const TemporaryDirectory directory;
+		const std::wstring project = directory.write(L"app.yproj", R"({"version":1,"sourceDirectories":["."],"sourceFiles":["src/main.y"],"references":["lib/math.dll"]})");
+		const yc::CommandLine settings = yc::readProject(project);
+		Assert::IsTrue(settings.projectMode);
+		Assert::IsTrue(settings.target == yc::Target::Exe && settings.subsystem == yc::Subsystem::Console);
+		Assert::IsTrue(settings.warningLevel == yc::WarningLevel::Default);
+		Assert::IsFalse(settings.optimize || settings.debug || settings.warningsAsErrors);
+		Assert::IsTrue(settings.analysis.intType == yca::IntType::Int32 && settings.analysis.charType == yca::CharType::Char16);
+		Assert::IsTrue(settings.analysis.stringType == yca::StringType::String16 && settings.analysis.stringNewline == yca::StringNewline::Lf);
+		Assert::IsTrue(settings.output.empty() && settings.objectDirectory.empty() && settings.disabledWarnings.empty());
+		Assert::IsTrue(settings.sourceFiles == std::vector<std::wstring>{ (directory.path() / L"src\\main.y").wstring() });
+		Assert::IsTrue(settings.references == std::vector<std::wstring>{ (directory.path() / L"lib\\math.dll").wstring() });
+	}
+
+	/// <summary>指定した値を読み込む。先頭の BOM は無視する。</summary>
+	TEST_METHOD(Values)
+	{
+		const TemporaryDirectory directory;
+		const std::wstring project = directory.write(L"lib.yproj", "\xef\xbb\xbf" R"({"version":1,"sourceFiles":["a.y"],"target":"dll","intType":"int64","charType":"char8","stringType":"string32","stringNewline":"crlf","optimization":"O2","debug":true,"warningLevel":"none","warningsAsErrors":true,"disabledWarnings":["Y00040001"],"objDirectory":"obj"})");
+		const yc::CommandLine settings = yc::readProject(project);
+		Assert::IsTrue(settings.target == yc::Target::Dll && settings.warningLevel == yc::WarningLevel::None);
+		Assert::IsTrue(settings.optimize && settings.debug && settings.warningsAsErrors);
+		Assert::IsTrue(settings.analysis.intType == yca::IntType::Int64 && settings.analysis.charType == yca::CharType::Char8);
+		Assert::IsTrue(settings.analysis.stringType == yca::StringType::String32 && settings.analysis.stringNewline == yca::StringNewline::CrLf);
+		Assert::IsTrue(settings.disabledWarnings == std::set<uint32_t>{ 0x00040001 });
+		Assert::IsTrue(settings.objectDirectory == (directory.path() / L"obj").wstring());
+	}
+
+	/// <summary>ファイルが無い場合と、拡張子や値に誤りがある場合を区別する。</summary>
+	TEST_METHOD(Errors)
+	{
+		const TemporaryDirectory directory;
+		assertFatal(yc::ExitCode::InternalError, [&] { yc::readProject((directory.path() / L"missing.yproj").wstring()); });
+		const std::wstring json = directory.write(L"app.json", R"({"version":1,"sourceFiles":["a.y"]})");
+		assertFatal(yc::ExitCode::CommandLineError, [&] { yc::readProject(json); });
+		const std::wstring project = directory.write(L"app.yproj", R"({"version":1,"sourceFiles":["a.y"],"intType":"int16"})");
+		assertFatal(yc::ExitCode::CommandLineError, [&] { yc::readProject(project); });
 	}
 };
 

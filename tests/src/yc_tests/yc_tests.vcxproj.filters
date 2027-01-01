@@ -37,6 +37,9 @@
     <ClCompile Include="..\..\..\src\yc\diagnostic_format.cpp">
       <Filter>ソース ファイル</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\..\src\yc\project_file.cpp">
+      <Filter>ソース ファイル</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\..\src\yc\source_files.cpp">
       <Filter>ソース ファイル</Filter>
     </ClCompile>
