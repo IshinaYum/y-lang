@@ -171,6 +171,38 @@ function getProjectPaths() {
     return result;
 }
 
+/** ファイルの変更の種類（LSP の FileChangeType）。 */
+const fileChange = { created: 1, changed: 2, deleted: 3 };
+
+/** ディレクトリかどうかを返す。調べられない場合は false。 */
+async function isDirectory(file) {
+    try {
+        return (await fs.promises.stat(file)).isDirectory();
+    } catch {
+        return false;
+    }
+}
+
+/** ワークスペースフォルダ内の、解析に影響するファイルの変更を yls に送る。 */
+function watchFiles(connection) {
+    const watcher = vscode.workspace.createFileSystemWatcher("**/*");
+    const isInput = (uri) => /\.(y|yproj|dll)$/i.test(uri.path);
+    const send = (uri, type) => {
+        if (uri.scheme !== "file" || connection.closed) return;
+        connection.notify("workspace/didChangeWatchedFiles", { changes: [{ uri: uri.toString(), type }] });
+    };
+    // ディレクトリの追加、削除、移動では、中のファイルごとの通知は届かない
+    watcher.onDidCreate(async (uri) => {
+        if (isInput(uri) || await isDirectory(uri.fsPath)) send(uri, fileChange.created);
+    });
+    watcher.onDidChange((uri) => {
+        if (isInput(uri)) send(uri, fileChange.changed);
+    });
+    // 削除後はディレクトリかどうかを調べられないので、すべて送り、yls が判断する
+    watcher.onDidDelete((uri) => send(uri, fileChange.deleted));
+    return watcher;
+}
+
 /** 拡張機能を有効にし、yls と文書を同期する。 */
 async function activate(context) {
     const output = vscode.window.createOutputChannel("y-lang Language Server");
@@ -208,6 +240,8 @@ async function activate(context) {
             workspaceFolders: toWorkspaceFolders(vscode.workspace.workspaceFolders),
             initializationOptions: { projectPaths: getProjectPaths() },
         });
+        // 最初の解析の間の変更を見落とさないように、先に監視を始める
+        context.subscriptions.push(watchFiles(connection));
         connection.notify("initialized");
     } catch (error) {
         output.appendLine(error.message);

@@ -60,6 +60,9 @@ test("文書の変更、診断、セマンティックトークン、ワーク�
             onDidSaveTextDocument: on("save"),
             onDidChangeWorkspaceFolders: on("folders"),
             onDidChangeConfiguration: on("configuration"),
+            createFileSystemWatcher: () => ({
+                onDidCreate: on("fileCreate"), onDidChange: on("fileChange"), onDidDelete: on("fileDelete"), dispose() {},
+            }),
         },
         languages: {
             createDiagnosticCollection: () => ({
@@ -154,9 +157,22 @@ test("文書の変更、診断、セマンティックトークン、ワーク�
         handlers.close(inside);
         await until(() => count("b") > 0);
 
+        // エディターの外での変更、削除、ディレクトリの追加
+        const fileEvent = (...names) => ({ scheme: "file", path: `/${names.join("/")}`, fsPath: path.join(root, ...names), toString: () => fileUri(...names) });
+        fs.writeFileSync(path.join(root, "b", "b.y"), "package p;");
+        handlers.fileChange(fileEvent("b", "b.y"));
+        await until(() => count("b") === 0);
+        fs.rmSync(path.join(root, "b", "other.y"));
+        handlers.fileDelete(fileEvent("b", "other.y"));
+        await until(() => saved.get(fileUri("b", "other.y"))?.length === 0);
+        fs.mkdirSync(path.join(root, "b", "sub"));
+        fs.writeFileSync(path.join(root, "b", "sub", "c.y"), "package p; public func c() { ");
+        await handlers.fileCreate(fileEvent("b", "sub"));
+        await until(() => saved.get(fileUri("b", "sub", "c.y"))?.length > 0);
+
         vscode.workspace.workspaceFolders.pop();
         handlers.folders({ added: [], removed: [folder] });
-        await until(() => count("b") === 0);
+        await until(() => saved.get(fileUri("b", "sub", "c.y")).length === 0);
         assert.equal(messages.length, 1);
     } finally {
         await extension.deactivate();
