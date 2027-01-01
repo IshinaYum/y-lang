@@ -33,7 +33,7 @@
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
-    <YcLLVMInstallDir Condition="'$(YcLLVMInstallDir)'==''">C:/llvm</YcLLVMInstallDir>
+    <YcLLVMInstallDir Condition="'$(YcLLVMInstallDir)'==''">C:/llvm-sdk</YcLLVMInstallDir>
     <!-- LLVM libraries/headers for the C++ API (Release, static, /MD build). -->
     <YcLLVMSdkDir Condition="'$(YcLLVMSdkDir)'==''">C:/llvm-sdk</YcLLVMSdkDir>
     <ExternalIncludePath>$(YcLLVMSdkDir)/include;$(ExternalIncludePath)</ExternalIncludePath>
