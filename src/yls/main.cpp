@@ -4,16 +4,22 @@
 #include "yca.h"
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <fcntl.h>
 #include <io.h>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -199,6 +205,58 @@ Value legend()
 /// <summary>entrypoint がないエラーの診断コード（docs/specs/errors.md）。</summary>
 constexpr uint32_t missingEntrypointCode = 0x00030002;
 
+/// <summary>待ち時間の計算に使う時計。</summary>
+using Clock = std::chrono::steady_clock;
+
+/// <summary>変更を受け取ってから解析を始めるまでの時間。その間の変更は、まとめて解析する。</summary>
+constexpr std::chrono::milliseconds analysisDelay(200);
+
+/// <summary>受信用のスレッドから解析用のスレッドへ、メッセージを渡すキュー。</summary>
+class MessageQueue {
+public:
+	/// <summary>メッセージを追加する。</summary>
+	void push(Value message)
+	{
+		{
+			const std::lock_guard lock(mutex_);
+			messages_.push_back(std::move(message));
+		}
+		changed_.notify_one();
+	}
+
+	/// <summary>受信の終わりを伝える。</summary>
+	void close()
+	{
+		{
+			const std::lock_guard lock(mutex_);
+			isClosed_ = true;
+		}
+		changed_.notify_one();
+	}
+
+	/// <summary>届いているメッセージをすべて取り出す。無い場合は、届くか deadline を過ぎるまで待つ。</summary>
+	/// <param name="deadline">待つ期限。無い場合は、届くまで待つ。</param>
+	/// <param name="messages">取り出したメッセージ。期限を過ぎた場合は空。</param>
+	/// <returns>受信が終わり、残りのメッセージも無い場合は false。</returns>
+	bool take(const std::optional<Clock::time_point>& deadline, std::deque<Value>& messages)
+	{
+		messages.clear();
+		std::unique_lock lock(mutex_);
+		const auto isReady = [&] { return isClosed_ || !messages_.empty(); };
+		if (deadline) changed_.wait_until(lock, *deadline, isReady);
+		else changed_.wait(lock, isReady);
+		if (messages_.empty()) return !isClosed_;
+		messages.swap(messages_);
+		return true;
+	}
+
+private:
+	std::mutex mutex_;
+	std::condition_variable changed_;
+	std::deque<Value> messages_;
+	bool isClosed_ = false;
+};
+
 /// <summary>開いている文書。</summary>
 struct Document {
 	/// <summary>エディターから受け取った URI。</summary>
@@ -255,6 +313,18 @@ struct FolderState {
 	Unit unit;
 	/// <summary>最後に通知した設定エラー。エラーが無い場合は空。</summary>
 	std::string notifiedError;
+	/// <summary>ディスクから読み直す必要があるかどうか。変わっていた場合だけ解析する。</summary>
+	bool needsReload = false;
+	/// <summary>ディスクの変更が無くても、解析する必要があるかどうか。</summary>
+	bool needsAnalysis = false;
+};
+
+/// <summary>解析が終わるまで応答を待たせている、セマンティックトークンの要求。</summary>
+struct TokenRequest {
+	/// <summary>JSON-RPC の id。</summary>
+	Value id;
+	/// <summary>文書の URI。</summary>
+	std::string uri;
 };
 
 /// <summary>最後に通知した診断。</summary>
@@ -266,8 +336,27 @@ struct Published {
 };
 
 /// <summary>ワークスペースフォルダと開いている文書を解析する LSP セッション。</summary>
+/// <remarks>解析用のスレッドだけで使う。標準出力への送信も、このクラスだけが行う。</remarks>
 class Server {
 public:
+	/// <summary>exit を受けるか受信が終わるまで、メッセージの処理と解析を続ける。</summary>
+	/// <returns>shutdown を受けていた場合は true。</returns>
+	bool run(MessageQueue& queue)
+	{
+		std::deque<Value> messages;
+		while (queue.take(deadline_, messages)) {
+			for (const Value& message : messages) {
+				try {
+					if (!handle(message)) return shutdown_;
+				} catch (const std::exception& e) {
+					std::fprintf(stderr, "yls: %s\n", e.what());
+				}
+			}
+			if (deadline_ && *deadline_ <= Clock::now()) advance();
+		}
+		return shutdown_;
+	}
+private:
 	/// <summary>JSON-RPC メッセージを処理する。exit は false を返す。</summary>
 	bool handle(const Value& message)
 	{
@@ -279,6 +368,10 @@ public:
 			return true;
 		}
 		if (method == "shutdown") {
+			// 終了する場合は、残りの解析をしない
+			deadline_.reset();
+			for (const TokenRequest& request : tokenRequests_) respond(request.id, {});
+			tokenRequests_.clear();
 			respond(id, {});
 			shutdown_ = true;
 			return true;
@@ -288,20 +381,18 @@ public:
 			if (id.type != Value::Type::Null) respondError(id, -32002, "Server is not initialized");
 			return true;
 		}
-		if (method == "initialized") refreshAll();
+		if (method == "initialized") schedule();
 		else if (method == "textDocument/didOpen") open(params.at("textDocument"));
 		else if (method == "textDocument/didChange") change(params);
 		else if (method == "textDocument/didSave") save(params.at("textDocument").at("uri").asText());
 		else if (method == "textDocument/didClose") close(params.at("textDocument").at("uri").asText());
 		else if (method == "workspace/didChangeWorkspaceFolders") changeFolders(params.at("event"));
 		else if (method == "workspace/didChangeConfiguration") changeConfiguration(params.at("settings"));
-		else if (method == "textDocument/semanticTokens/full") respondTokens(id, params.at("textDocument").at("uri").asText());
+		else if (method == "workspace/didChangeWatchedFiles") changeFiles(params.at("changes"));
+		else if (method == "textDocument/semanticTokens/full") requestTokens(id, params.at("textDocument").at("uri").asText());
 		else if (id.type != Value::Type::Null) respondError(id, -32601, "Method not found");
 		return true;
 	}
-	/// <summary>shutdown を受けたか返す。</summary>
-	bool shutdown() const { return shutdown_; }
-private:
 	/// <summary>initialize に応答し、ワークスペースフォルダを記録する。解析は initialized で始める。</summary>
 	void initialize(const Value& id, const Value& params)
 	{
@@ -348,6 +439,7 @@ private:
 		if (index == documents_.size()) documents_.push_back(std::move(document));
 		else documents_[index] = std::move(document);
 		refresh(key, true);
+		changedDocuments_.insert(key);
 	}
 
 	/// <summary>文書の全文を置き換える。</summary>
@@ -362,13 +454,35 @@ private:
 		documents_[index].text = std::string(changes.array.back().at("text").asText());
 		documents_[index].version = value.at("version").number;
 		refresh(documents_[index].key, false);
+		changedDocuments_.insert(documents_[index].key);
 	}
 
 	/// <summary>保存された文書を含むフォルダを読み直す。</summary>
 	void save(std::string_view uri)
 	{
 		const size_t index = find(uri);
-		if (index != documents_.size()) refresh(documents_[index].key, true);
+		if (index == documents_.size()) return;
+		const std::wstring& key = documents_[index].key;
+		for (const auto& state : folders_) {
+			if (state->unit.indexes.contains(key) || yls::isWithin(key, state->folder.key())) state->needsReload = true;
+		}
+		schedule();
+	}
+
+	/// <summary>監視で見つかったファイルの変更を反映する。</summary>
+	void changeFiles(const Value& changes)
+	{
+		constexpr int64_t deleted = 3;
+		for (const Value& change : changes.array) {
+			const std::optional<std::wstring> path = yls::pathFromUri(change.at("uri").asText());
+			if (!path) continue;
+			const std::wstring key = yls::pathKey(*path);
+			for (const auto& state : folders_) {
+				if (state->needsReload || !state->folder.isAffectedBy(key, change.at("type").number == deleted)) continue;
+				state->needsReload = true;
+				schedule();
+			}
+		}
 	}
 
 	/// <summary>文書を閉じる。フォルダの入力の場合は、ディスクの内容で解析を続ける。</summary>
@@ -389,10 +503,9 @@ private:
 			std::erase_if(folders_, [&](const std::unique_ptr<FolderState>& state) { return state->uri == uri; });
 		}
 		for (const Value& added : event.at("added").array) {
-			if (FolderState* const state = addFolder(added.at("uri").asText())) reload(*state);
+			addFolder(added.at("uri").asText());
 		}
-		updateLooseUnits(nullptr);
-		publish();
+		schedule();
 	}
 
 	/// <summary>設定 y-lang.projectPath の変更を反映する。</summary>
@@ -400,22 +513,20 @@ private:
 	{
 		projectPaths_ = settings.at("projectPaths");
 		for (const auto& state : folders_) {
-			if (state->folder.setProjectPath(projectPath(state->uri))) reload(*state);
+			if (state->folder.setProjectPath(projectPath(state->uri))) state->needsReload = true;
 		}
-		updateLooseUnits(nullptr);
-		publish();
+		schedule();
 	}
 
 	/// <summary>フォルダに指定された y-lang.projectPath の値を返す。無い場合は空。</summary>
 	std::wstring projectPath(std::string_view uri) const { return yls::toWide(projectPaths_.at(uri).asText()); }
 
-	/// <summary>ワークスペースフォルダを追加する。ファイルではない URI と、追加済みの場合は nullptr。</summary>
-	FolderState* addFolder(std::string_view uri)
+	/// <summary>ワークスペースフォルダを追加する。ファイルではない URI と、追加済みの場合は何もしない。</summary>
+	void addFolder(std::string_view uri)
 	{
 		const std::optional<std::wstring> path = yls::pathFromUri(uri);
-		if (!path || std::any_of(folders_.begin(), folders_.end(), [&](const auto& state) { return state->uri == uri; })) return nullptr;
-		folders_.push_back(std::make_unique<FolderState>(FolderState{ std::string(uri), yls::Folder(*path, projectPath(uri)), {}, {} }));
-		return folders_.back().get();
+		if (!path || std::any_of(folders_.begin(), folders_.end(), [&](const auto& state) { return state->uri == uri; })) return;
+		folders_.push_back(std::make_unique<FolderState>(FolderState{ std::string(uri), yls::Folder(*path, projectPath(uri)), {}, {}, true, true }));
 	}
 
 	/// <summary>URI の文書番号を返す。無い場合は文書数。</summary>
@@ -453,32 +564,75 @@ private:
 		return it == looseUnits_.end() ? nullptr : &it->second;
 	}
 
-	/// <summary>すべてのフォルダを読み直して解析する。</summary>
-	void refreshAll()
+	/// <summary>解析を予約する。予約済みの場合は、その時刻にまとめて解析する。</summary>
+	void schedule()
 	{
-		for (const auto& state : folders_) reload(*state);
-		updateLooseUnits(nullptr);
-		publish();
+		const Clock::time_point now = Clock::now();
+		// 解析を始めた後の変更は、新しく待ち直す
+		if (!deadline_ || *deadline_ <= now) deadline_ = now + analysisDelay;
 	}
 
-	/// <summary>文書の変更に影響されるコンパイル単位を解析し、診断を通知する。</summary>
+	/// <summary>コンパイル単位を 1 つ解析する。すべて最新になった場合は、結果を公開する。</summary>
+	/// <remarks>
+	/// 1 つずつ解析するのは、間に届いた変更を先に反映するため。変更された単位は解析し直してから公開するので、
+	/// 古い内容の解析結果は公開しない。
+	/// </remarks>
+	void advance()
+	{
+		try {
+			if (analyzeNext()) return;
+			publish();
+		} catch (const std::exception& e) {
+			std::fprintf(stderr, "yls: %s\n", e.what());
+			if (hasWork()) return;
+		}
+		deadline_.reset();
+		const std::vector<TokenRequest> requests = std::exchange(tokenRequests_, {});
+		for (const TokenRequest& request : requests) respondTokens(request.id, request.uri);
+	}
+
+	/// <summary>解析が必要なフォルダがあるかどうかを返す。</summary>
+	bool hasWork() const
+	{
+		return std::any_of(folders_.begin(), folders_.end(), [](const auto& state) { return state->needsReload || state->needsAnalysis; });
+	}
+
+	/// <summary>解析が必要なコンパイル単位を 1 つ処理する。無い場合は false を返す。</summary>
+	bool analyzeNext()
+	{
+		for (const auto& state : folders_) {
+			if (!state->needsReload && !state->needsAnalysis) continue;
+			// 失敗した場合に繰り返さないように、先に消す
+			const bool needsReload = std::exchange(state->needsReload, false);
+			bool needsAnalysis = std::exchange(state->needsAnalysis, false);
+			if ((needsReload || state->folder.isStale()) && reload(*state)) needsAnalysis = true;
+			if (needsAnalysis) analyzeFolder(*state);
+			return true;
+		}
+		// どの文書を 1 件ずつ解析するかは、すべてのフォルダの入力が決まってから判断する
+		return analyzeLooseUnit();
+	}
+
+	/// <summary>文書の変更に影響されるコンパイル単位の解析を予約する。</summary>
 	/// <param name="key">開いた、変更した、または閉じた文書。</param>
 	/// <param name="fromDisk">フォルダの設定と入力も、ディスクから読み直す場合は true。</param>
 	void refresh(const std::wstring& key, bool fromDisk)
 	{
 		for (const auto& state : folders_) {
 			const bool isInput = state->unit.indexes.contains(key);
-			if (fromDisk && (isInput || yls::isWithin(key, state->folder.key()))) reload(*state);
-			else if (isInput) analyzeFolder(*state);
+			const bool isInside = yls::isWithin(key, state->folder.key());
+			if (fromDisk && (isInput || isInside)) state->needsReload = true;
+			// 設定を読み込めていないフォルダでは、開いている文書が入力になる
+			if (isInput || (isInside && !state->folder.settings())) state->needsAnalysis = true;
 		}
-		updateLooseUnits(&key);
-		publish();
+		schedule();
 	}
 
-	/// <summary>フォルダを読み直して解析する。設定エラーは、前に通知した内容と違う場合だけ通知する。</summary>
-	void reload(FolderState& state)
+	/// <summary>フォルダを読み直す。設定エラーは、前に通知した内容と違う場合だけ通知する。</summary>
+	/// <returns>解析結果に影響する変更があった場合は true。</returns>
+	static bool reload(FolderState& state)
 	{
-		std::string error = state.folder.reload();
+		auto [error, isChanged] = state.folder.reload();
 		if (!error.empty() && error != state.notifiedError) {
 			Value params = Value::record();
 			params.object["type"] = Value::integer(1);
@@ -486,7 +640,7 @@ private:
 			notify("window/showMessage", std::move(params));
 		}
 		state.notifiedError = std::move(error);
-		analyzeFolder(state);
+		return isChanged;
 	}
 
 	/// <summary>フォルダのコンパイル単位を解析する。開いている文書は、ディスクより優先する。</summary>
@@ -510,16 +664,20 @@ private:
 		analyze(state.unit, inputs, *settings);
 	}
 
-	/// <summary>どのフォルダの解析対象でもない文書を、1 件ずつ解析する。</summary>
-	/// <param name="changed">内容が変わった可能性のある文書。無い場合は nullptr。</param>
-	void updateLooseUnits(const std::wstring* changed)
+	/// <summary>どのフォルダの解析対象でもない文書のうち、解析が必要なものを 1 件解析する。無い場合は false を返す。</summary>
+	bool analyzeLooseUnit()
 	{
 		std::erase_if(looseUnits_, [&](const auto& item) { return !findOpen(item.first) || folderUnit(item.first); });
 		for (const Document& document : documents_) {
 			if (folderUnit(document.key)) continue;
 			const auto [it, isNew] = looseUnits_.try_emplace(document.key);
-			if (isNew || (changed && *changed == document.key)) analyze(it->second, { { document.key, document.uri, document.text } }, yls::Settings{});
+			const bool isChanged = changedDocuments_.erase(document.key) != 0;
+			if (!isNew && !isChanged) continue;
+			analyze(it->second, { { document.key, document.uri, document.text } }, yls::Settings{});
+			return true;
 		}
+		changedDocuments_.clear();
+		return false;
 	}
 
 	/// <summary>コンパイル単位を解析し、結果を unit に保存する。失敗した場合は、診断の無い状態にしてログに書く。</summary>
@@ -651,7 +809,14 @@ private:
 		notify("textDocument/publishDiagnostics", std::move(params));
 	}
 
-	/// <summary>セマンティックトークンの要求に応答する。</summary>
+	/// <summary>セマンティックトークンの要求を受ける。解析の予定がある場合は、終わってから応答する。</summary>
+	void requestTokens(const Value& id, std::string_view uri)
+	{
+		if (deadline_) tokenRequests_.push_back({ id, std::string(uri) });
+		else respondTokens(id, uri);
+	}
+
+	/// <summary>最後に公開した解析結果で、セマンティックトークンの要求に応答する。</summary>
 	void respondTokens(const Value& id, std::string_view uri) const
 	{
 		const size_t index = find(uri);
@@ -680,6 +845,12 @@ private:
 	std::map<std::wstring, Published> published_;
 	/// <summary>フォルダの URI ごとの、設定 y-lang.projectPath の値。</summary>
 	Value projectPaths_;
+	/// <summary>開いた、または変更した後、まだ解析していない文書の key。</summary>
+	std::set<std::wstring> changedDocuments_;
+	/// <summary>解析を始める時刻。解析の予定が無い場合は nullopt。</summary>
+	std::optional<Clock::time_point> deadline_;
+	/// <summary>解析が終わるのを待っている要求。</summary>
+	std::vector<TokenRequest> tokenRequests_;
 	bool initialized_ = false, shutdown_ = false;
 };
 
@@ -690,8 +861,27 @@ int wmain(int argc, wchar_t* argv[])
 {
 	if (argc == 2 && std::wcscmp(argv[1], L"--version") == 0) { std::puts("yls 0.0.1"); return 0; }
 	_setmode(_fileno(stdin), _O_BINARY); _setmode(_fileno(stdout), _O_BINARY);
-	Server server;
-	try { std::string body; while (receive(body)) { try { if (!server.handle(Parser(body).parse())) return server.shutdown() ? 0 : 1; } catch (const std::exception& e) { std::fprintf(stderr, "yls: %s\n", e.what()); } } }
-	catch (const std::exception& e) { std::fprintf(stderr, "yls: %s\n", e.what()); return 1; }
-	return server.shutdown() ? 0 : 1;
+	MessageQueue queue;
+	bool isShutdown = false;
+	std::thread worker([&] { Server server; isShutdown = server.run(queue); });
+	bool hasFailed = false;
+	try {
+		std::string body;
+		bool isExit = false;
+		while (!isExit && receive(body)) {
+			try {
+				Value message = Parser(body).parse();
+				isExit = message.at("method").asText() == "exit";
+				queue.push(std::move(message));
+			} catch (const std::exception& e) {
+				std::fprintf(stderr, "yls: %s\n", e.what());
+			}
+		}
+	} catch (const std::exception& e) {
+		std::fprintf(stderr, "yls: %s\n", e.what());
+		hasFailed = true;
+	}
+	queue.close();
+	worker.join();
+	return !hasFailed && isShutdown ? 0 : 1;
 }

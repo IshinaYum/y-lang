@@ -1,9 +1,11 @@
 """yls の標準入出力 LSP 通信を確認する。"""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -88,12 +90,20 @@ class Session:
 
     def request(self, method, params=None):
         """要求を送り、応答までに届いた通知を記録する。"""
+        return self.wait(self.start(method, params))
+
+    def start(self, method, params=None):
+        """応答を待たずに要求を送り、id を返す。"""
         self.identifier += 1
         send(self.process, {"jsonrpc": "2.0", "id": self.identifier, "method": method, "params": params or {}})
+        return self.identifier
+
+    def wait(self, identifier):
+        """次の応答を待ち、それまでに届いた通知を記録する。"""
         while True:
             message = receive(self.process)
             if "id" in message:
-                assert message["id"] == self.identifier and "error" not in message, message
+                assert message["id"] == identifier and "error" not in message, message
                 return message["result"]
             if message["method"] == "window/showMessage":
                 self.messages.append(message["params"]["message"])
@@ -107,7 +117,7 @@ class Session:
         self.messages.clear()
         self.published.clear()
         notify(self.process, method, params)
-        # 後に送った要求の応答が届けば、通知の処理は終わっている
+        # トークンの要求には、それまでの変更の解析が終わってから応答する
         self.request("textDocument/semanticTokens/full", {"textDocument": {"uri": ""}})
 
     def open(self, uri, text):
@@ -125,6 +135,10 @@ class Session:
     def close(self, uri):
         """文書を閉じる。"""
         self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+
+    def watch(self, *changes):
+        """監視で見つかったファイルの変更を、(パス, 種類) の並びで通知する。"""
+        self.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": file_uri(path), "type": kind} for path, kind in changes]})
 
     def tokens(self, uri):
         """セマンティックトークンを返す。"""
@@ -147,6 +161,7 @@ def project(path, **settings):
     return write(path, json.dumps({"version": 1, **settings}))
 
 
+CREATED, CHANGED, DELETED = 1, 2, 3
 MISSING_ENTRYPOINT = 0x00030002
 DEFINE_F = "package p; public func f() { }"
 CALL_F = "package p; public func g() { f(); }"
@@ -326,9 +341,151 @@ def test_references(root):
         assert session.messages == [] and session.published == [], (session.messages, session.diagnostics)
         session.open(file_uri(source), text)
         write(root / "math.dll", "broken")
-        session.save(file_uri(source))
+        session.watch((root / "math.dll", CHANGED))
         assert len(session.messages) == 1 and "math.dll" in session.messages[0], session.messages
         assert not session.codes(source)
+        # DLL の宣言が変わると、解析し直す
+        library.write_text("package math; public func two(): int32 { 2i32 }", encoding="utf-8")
+        subprocess.run([yc, "--target=dll", "-o", root / "math.dll", library], check=True)
+        session.watch((root / "math.dll", CHANGED))
+        assert session.messages == [] and session.codes(source)
+        # フォルダの外の DLL は監視しないが、次の解析で変更を反映する
+        with tempfile.TemporaryDirectory() as directory:
+            outside = Path(directory).resolve() / "math.dll"
+            shutil.copyfile(root / "math.dll", outside)
+            project(root / "app.yproj", sourceDirectories=["src"], references=[str(outside)])
+            session.watch((root / "app.yproj", CHANGED))
+            assert session.messages == [] and session.codes(source)
+            library.write_text("package math; public func one(): int32 { 1i32 }", encoding="utf-8")
+            subprocess.run([yc, "--target=dll", "-o", outside, library], check=True)
+            session.change(file_uri(source), text + " ")
+            assert session.messages == [] and not session.codes(source)
+
+
+def test_watched_files(root):
+    """監視で見つかった変更を、影響するフォルダだけに反映する。"""
+    source = write(root / "a" / "src" / "sub" / "f.y", DEFINE_F)
+    user = write(root / "a" / "src" / "g.y", CALL_F)
+    other = write(root / "b" / "h.y", CALL_F)
+    app = project(root / "a" / "app.yproj", sourceDirectories=["src"], target="dll")
+    with Session([root / "a", root / "b"]) as session:
+        assert not session.codes(user) and session.codes(other)
+        session.open(file_uri(user), CALL_F)
+        # 変更、削除、追加
+        write(source, "package p; public func h() { }")
+        session.watch((source, CHANGED))
+        assert session.codes(user)
+        assert [item["uri"] for item in session.published] == [file_uri(user)]
+        write(source, DEFINE_F)
+        session.watch((source, CHANGED))
+        assert not session.codes(user)
+        source.unlink()
+        session.watch((source, DELETED))
+        assert session.codes(user)
+        write(source, DEFINE_F)
+        session.watch((source, CREATED))
+        assert not session.codes(user)
+        # ディレクトリの移動は、ディレクトリの変更だけが届く
+        moved = root / "moved"
+        source.parent.rename(moved)
+        session.watch((source.parent, DELETED))
+        assert session.codes(user)
+        moved.rename(source.parent)
+        session.watch((source.parent, CREATED))
+        assert not session.codes(user)
+        # 内容が変わっていない場合と、解析に関係ないファイルの場合は、解析しない
+        session.watch((source, CHANGED), (app, CHANGED), (root / "a" / "x.dll", CREATED), (root / "a" / "x.txt", DELETED))
+        assert session.published == [] and session.messages == []
+        # 開いている文書は、未保存の内容を優先する
+        write(user, "package p; public func g() { ")
+        session.watch((user, CHANGED))
+        assert not session.codes(user)
+        # プロジェクトファイルの変更と、設定エラー
+        project(app, sourceDirectories=["src"])
+        session.watch((app, CHANGED))
+        assert session.codes(app) == [MISSING_ENTRYPOINT]
+        write(app, "{")
+        session.watch((app, CHANGED))
+        assert len(session.messages) == 1 and session.codes(app) == [MISSING_ENTRYPOINT]
+        project(app, sourceDirectories=["src"], target="dll")
+        session.watch((app, CHANGED))
+        assert session.messages == [] and not session.codes(app)
+
+
+def test_files_outside_folder(root):
+    """フォルダの外の入力とプロジェクトは、次に解析するときに変更を反映する。"""
+    folder = root / "work"
+    source = write(root / "lib" / "f.y", DEFINE_F)
+    user = write(folder / "g.y", CALL_F)
+    app = project(root / "app.yproj", sourceDirectories=["lib", "work"], target="dll")
+    with Session([folder], {folder: "../app.yproj"}) as session:
+        assert session.messages == [] and session.published == []
+        session.open(file_uri(user), CALL_F)
+        write(source, "package p; public func changed() { }")
+        session.change(file_uri(user), CALL_F + " ", 2)
+        assert session.codes(user)
+        write(source, DEFINE_F)
+        session.change(file_uri(user), CALL_F, 3)
+        assert not session.codes(user)
+        project(app, sourceDirectories=["lib", "work"])
+        session.change(file_uri(user), CALL_F + " ", 4)
+        assert session.codes(app) == [MISSING_ENTRYPOINT]
+
+
+def test_batched_changes(_):
+    """続けて届いた変更はまとめて解析し、最新の版の結果だけを公開する。"""
+    uri = "untitled:Untitled-1"
+    with Session() as session:
+        session.published.clear()
+        notify(session.process, "textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "y-lang", "version": 1, "text": "package p; #"}})
+        requests = []
+        for version in range(2, 12):
+            text = "package p; #" if version < 11 else "package p; // ok"
+            notify(session.process, "textDocument/didChange", {"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": text}]})
+            requests.append(session.start("textDocument/semanticTokens/full", {"textDocument": {"uri": uri}}))
+        results = [session.wait(identifier)["data"] for identifier in requests]
+        assert [item["version"] for item in session.published] == [11], session.published
+        assert session.diagnostics[uri] == []
+        # どの要求にも、最新の内容のトークンを返す
+        assert results[0] and all(result == results[0] for result in results)
+
+
+def test_changes_during_analysis(root):
+    """解析中に届いた変更を反映し、古い版の結果は公開しない。"""
+    large = "package p; " + "".join(f"public func f{i}(): int32 {{ {i}i32 + {i}i32 }}\n" for i in range(20000))
+    source = write(root / "a.y", large)
+    uri = file_uri(source)
+    with Session([root]) as session:
+        session.open(uri, large)
+        session.published.clear()
+        last = 40
+        for version in range(2, last + 1):
+            text = large if version < last else DEFINE_F
+            notify(session.process, "textDocument/didChange", {"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": text}]})
+            time.sleep(0.03)
+        assert session.tokens(uri)
+        versions = [item["version"] for item in session.published]
+        # 途中の版が公開されることはあるが、順序は戻らず、最後は最新になる
+        assert versions == sorted(versions) and versions[-1] == last, versions
+
+
+def test_shutdown_with_pending_work(_):
+    """解析を待っている要求に応答してから終了する。shutdown が無い場合は、終了コードを 1 にする。"""
+    uri = "untitled:Untitled-1"
+    opened = {"textDocument": {"uri": uri, "languageId": "y-lang", "version": 1, "text": "package p;"}}
+    with Session() as session:
+        notify(session.process, "textDocument/didOpen", opened)
+        tokens = session.start("textDocument/semanticTokens/full", {"textDocument": {"uri": uri}})
+        shutdown = session.start("shutdown")
+        assert session.wait(tokens) is None and session.wait(shutdown) is None
+    for finish in (lambda process: notify(process, "exit"), lambda process: None):
+        process = subprocess.Popen([find_yls()], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        send(process, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        receive(process)
+        notify(process, "textDocument/didOpen", opened)
+        finish(process)
+        process.communicate(timeout=5)
+        assert process.returncode == 1
 
 
 def main():

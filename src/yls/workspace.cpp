@@ -57,6 +57,41 @@ bool startsWithDrive(std::wstring_view path)
 	return path.size() >= 2 && path[1] == L':' && ((path[0] >= L'a' && path[0] <= L'z') || (path[0] >= L'A' && path[0] <= L'Z'));
 }
 
+/// <summary>ファイルのサイズと更新日時を取得する。</summary>
+FileStamp readStamp(const std::wstring& path)
+{
+	FileStamp result;
+	WIN32_FILE_ATTRIBUTE_DATA data{};
+	if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return result;
+	result.exists = true;
+	result.size = (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+	result.time = (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime;
+	return result;
+}
+
+/// <summary>ソースの一覧と内容が同じかどうかを返す。</summary>
+bool isSameSources(const std::vector<SourceFile>& left, const std::vector<SourceFile>& right)
+{
+	return std::equal(left.begin(), left.end(), right.begin(), right.end(), [](const SourceFile& a, const SourceFile& b) {
+		return a.path == b.path && (a.text == b.text || *a.text == *b.text);
+	});
+}
+
+/// <summary>解析結果と診断の表示に影響する内容が、すべて同じかどうかを返す。</summary>
+bool isSameSettings(const Settings& left, const Settings& right)
+{
+	const yc::CommandLine& a = left.options;
+	const yc::CommandLine& b = right.options;
+	return left.project == right.project
+		&& a.target == b.target && a.warningLevel == b.warningLevel
+		&& a.warningsAsErrors == b.warningsAsErrors && a.disabledWarnings == b.disabledWarnings
+		&& a.analysis.intType == b.analysis.intType && a.analysis.charType == b.analysis.charType
+		&& a.analysis.stringType == b.analysis.stringType && a.analysis.stringNewline == b.analysis.stringNewline
+		&& std::equal(left.references.begin(), left.references.end(), right.references.begin(), right.references.end(),
+			[](const Reference& x, const Reference& y) { return x.name == y.name && x.metadata == y.metadata; })
+		&& isSameSources(left.sources, right.sources);
+}
+
 /// <summary>参照する DLL のメタデータを読み込み、yca が対応する形式であることを確認する。</summary>
 std::vector<Reference> readReferences(const yc::CommandLine& options)
 {
@@ -70,7 +105,12 @@ std::vector<Reference> readReferences(const yc::CommandLine& options)
 	}
 	const std::unique_ptr<yca::IAnalyzer, AnalyzerReleaser> analyzer(created);
 	for (const std::wstring& path : paths) {
-		Reference reference{ yc::toUtf8(std::filesystem::path(path).filename().wstring()), yc::readReferenceMetadata(path) };
+		Reference reference;
+		reference.path = yc::absolutePath(path);
+		// 読み込み中の変更を見落とさないように、内容より先に調べる
+		reference.stamp = readStamp(reference.path);
+		reference.name = yc::toUtf8(std::filesystem::path(path).filename().wstring());
+		reference.metadata = yc::readReferenceMetadata(path);
 		const yca::Status status = analyzer->addReference(reference.name.data(), static_cast<uint32_t>(reference.name.size()),
 			reference.metadata.data(), static_cast<uint32_t>(reference.metadata.size()));
 		if (status == yca::Status::UnsupportedMetadata) {
@@ -168,8 +208,9 @@ bool Folder::setProjectPath(std::wstring projectPath)
 	return true;
 }
 
-std::string Folder::reload()
+ReloadResult Folder::reload()
 {
+	ReloadResult result;
 	try {
 		Settings next;
 		next.project = selectProject();
@@ -183,15 +224,19 @@ std::string Folder::reload()
 				if (error.exitCode() != yc::ExitCode::CommandLineError) throw;
 			}
 		} else {
+			next.projectStamp = readStamp(next.project);
 			next.options = yc::readProject(next.project);
 			paths = yc::collectSourceFiles(next.options);
 		}
 		for (const std::wstring& path : paths) next.sources.push_back(readSource(path));
 		next.references = readReferences(next.options);
+		result.isChanged = !settings_ || !isSameSettings(*settings_, next);
 		settings_ = std::move(next);
-		return {};
+		hasFailed_ = false;
 	} catch (const yc::FatalError& error) {
+		hasFailed_ = true;
 		if (settings_) {
+			const std::vector<SourceFile> previous = settings_->sources;
 			for (SourceFile& source : settings_->sources) {
 				try {
 					source = readSource(source.path);
@@ -199,9 +244,36 @@ std::string Folder::reload()
 					// 読めないソースは、前の内容を使い続ける
 				}
 			}
+			result.isChanged = !isSameSources(previous, settings_->sources);
 		}
-		return error.what();
+		result.error = error.what();
 	}
+	return result;
+}
+
+bool Folder::isAffectedBy(const std::wstring& key, bool isDeleted) const
+{
+	if (settings_) {
+		// ディレクトリの削除や移動は、中のファイルごとには通知されない
+		const auto matches = [&](const std::wstring& input) { return input == key || isWithin(input, key); };
+		if (!settings_->project.empty() && matches(pathKey(settings_->project))) return true;
+		if (std::any_of(settings_->sources.begin(), settings_->sources.end(), [&](const SourceFile& source) { return matches(source.key); })) return true;
+		if (std::any_of(settings_->references.begin(), settings_->references.end(), [&](const Reference& reference) { return matches(pathKey(reference.path)); })) return true;
+	}
+	if (!isWithin(key, key_)) return false;
+	if (hasFailed_ || key.ends_with(L".Y") || key.ends_with(L".YPROJ")) return true;
+	// 残りは、参照していない DLL と、ディレクトリ。追加されたディレクトリには、ソースが含まれることがある
+	return !isDeleted && !key.ends_with(L".DLL");
+}
+
+bool Folder::isStale() const
+{
+	if (hasFailed_) return true;
+	if (!settings_) return false;
+	const auto isChanged = [&](const std::wstring& path, const FileStamp& stamp) { return !isWithin(pathKey(path), key_) && readStamp(path) != stamp; };
+	return (!settings_->project.empty() && isChanged(settings_->project, settings_->projectStamp))
+		|| std::any_of(settings_->sources.begin(), settings_->sources.end(), [&](const SourceFile& source) { return isChanged(source.path, source.stamp); })
+		|| std::any_of(settings_->references.begin(), settings_->references.end(), [&](const Reference& reference) { return isChanged(reference.path, reference.stamp); });
 }
 
 const Settings* Folder::settings() const
@@ -237,14 +309,11 @@ SourceFile Folder::readSource(const std::wstring& path) const
 	SourceFile result;
 	result.path = yc::absolutePath(path);
 	result.key = pathKey(result.path);
-	WIN32_FILE_ATTRIBUTE_DATA data{};
-	const bool hasStamp = GetFileAttributesExW(result.path.c_str(), GetFileExInfoStandard, &data) != 0;
-	result.size = (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
-	result.time = (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime;
-	if (hasStamp && settings_) {
+	result.stamp = readStamp(result.path);
+	if (result.stamp.exists && settings_) {
 		const auto& sources = settings_->sources;
 		const auto same = std::find_if(sources.begin(), sources.end(), [&](const SourceFile& source) { return source.key == result.key; });
-		if (same != sources.end() && same->size == result.size && same->time == result.time) {
+		if (same != sources.end() && same->stamp == result.stamp) {
 			result.text = same->text;
 			return result;
 		}
