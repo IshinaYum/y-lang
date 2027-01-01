@@ -1,6 +1,7 @@
 {
   "name": "y-lang",
   "displayName": "y-lang",
+  "icon": "icon.png",
   "description": "y-lang（.y）の構文ハイライト、診断、セマンティックトークン",
   "version": "0.0.4",
   "publisher": "yumcommunication",
