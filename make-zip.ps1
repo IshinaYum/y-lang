@@ -4,7 +4,7 @@ param(
     [string]$OutputPath
 )
 
-$version = '0.0.2'
+$version = '0.0.4'
 $ErrorActionPreference = 'Stop'
 $repositoryRoot = $PSScriptRoot
 $buildDirectory = Join-Path $repositoryRoot "x64\$Configuration"
