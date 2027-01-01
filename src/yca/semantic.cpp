@@ -478,13 +478,18 @@ public:
 	/// <summary>解析する。</summary>
 	void run()
 	{
-		// 同じ名前の定義を、利用者のソースの誤りとして報告するために、組み込みクラスを先に登録する
+		// 同じ名前の定義を、利用者のソースの誤りとして報告するために、組み込みクラスと標準ライブラリを先に登録する
 		visiblePackages_.resize(sources_.size());
 		sourceIndex_ = sources_.size() - 1;
 		collectDeclarations();
 		exception_ = packages_.at(builtinPackage).at(exceptionClassName)->node;
+		const auto isBuiltin = [](const SemanticSource& source) { return source.isBuiltin; };
+		const auto userCount = static_cast<size_t>(std::find_if(sources_.begin(), sources_.end(), isBuiltin) - sources_.begin());
+		for (sourceIndex_ = userCount; sourceIndex_ + 1 < sources_.size(); ++sourceIndex_) {
+			collectDeclarations();
+		}
 		collectReferences();
-		for (sourceIndex_ = 0; sourceIndex_ + 1 < sources_.size(); ++sourceIndex_) {
+		for (sourceIndex_ = 0; sourceIndex_ < userCount; ++sourceIndex_) {
 			collectDeclarations();
 		}
 		resolveEnums();
@@ -732,11 +737,8 @@ private:
 	/// <summary>別の DLL の型を、参照する DLL または組み込みクラスから探す。無い場合は Unknown を返す。</summary>
 	Type findExternalType(const ExternalType& external) const
 	{
-		if (external.library.empty()) {
-			const std::vector<Node*>& classes = sources_.back().ast.root->children;
-			const auto found = std::find_if(classes.begin(), classes.end(), [&](const Node* node) { return node->kind == NodeKind::Class && node->text == external.name; });
-			return Type(ValueType::Class, **found);
-		}
+		// 利用者のソースは、まだ登録していない
+		if (external.library.empty()) return Type(ValueType::Class, *packages_.at(external.package).at(external.name)->node);
 		for (const Reference& reference : references_) {
 			if (!isSameLibrary(reference.ast.root->text, external.library)) continue;
 			for (const Node* package : reference.ast.root->children) {
@@ -3019,10 +3021,17 @@ private:
 	/// <summary>パッケージの中の定義を探す。</summary>
 	DefinitionMatch findDefinition(std::string_view packageName, std::string_view name) const
 	{
-		// ソースと DLL の両方にある場合は、重複を報告済みなので、ソースの定義を使う
+		// 標準ライブラリの意味は、利用者の定義によって変わらない
+		const bool isLibrary = sources_[sourceIndex_].isBuiltin;
 		if (const auto package = packages_.find(packageName); package != packages_.end()) {
-			if (const auto definition = package->second.find(name); definition != package->second.end()) return { definition->second, false };
+			if (const auto definition = package->second.find(name); definition != package->second.end()) {
+				const bool isBuiltin = sources_[definition->second->sourceIndex].isBuiltin;
+				if (isLibrary && !isBuiltin) return {};
+				// ソースと DLL の両方にある場合は、重複を報告済みなので、ソースの定義を使う。標準ライブラリと DLL の場合は、決められない
+				return { definition->second, isBuiltin && !isLibrary && findReferenced(packageName, name) };
+			}
 		}
+		if (isLibrary) return {};
 		const ReferencedDefinition* const referenced = findReferenced(packageName, name);
 		return referenced ? DefinitionMatch{ referenced->definition, referenced->isAmbiguous } : DefinitionMatch{};
 	}

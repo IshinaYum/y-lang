@@ -200,7 +200,11 @@ void build(const CommandLine& commandLine, const std::vector<std::wstring>& sour
 	}
 	const yca::INode* builtin = nullptr;
 	check(result.getBuiltinRoot(&builtin));
-	const Program program(std::move(roots), references, *builtin);
+	std::vector<const yca::INode*> libraries(result.getLibraryCount());
+	for (size_t i = 0; i < libraries.size(); ++i) {
+		check(result.getLibraryRoot(static_cast<uint32_t>(i), &libraries[i]));
+	}
+	const Program program(std::move(roots), references, *builtin, std::move(libraries));
 	const std::string metadata = createMetadata(program);
 
 	const std::filesystem::path output = absolutePath(outputPath(commandLine));

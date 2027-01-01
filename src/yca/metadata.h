@@ -18,7 +18,7 @@ struct ExternalType {
 	Node* node = nullptr;
 	/// <summary>型を定義している DLL のファイル名。組み込みクラスの場合は空。</summary>
 	std::string library;
-	/// <summary>型のパッケージ名。組み込みクラスの場合は空。</summary>
+	/// <summary>型のパッケージ名。</summary>
 	std::string package;
 	/// <summary>型の名前。</summary>
 	std::string name;

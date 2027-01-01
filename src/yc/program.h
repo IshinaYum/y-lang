@@ -89,6 +89,8 @@ enum class BuiltinException : uint32_t {
 	DivideByZero = 4,
 	Overflow = 5,
 	OutOfMemory = 6,
+	Io = 7,     // system.io.IoException（標準ライブラリ）
+	Format = 8, // system.text.FormatException（標準ライブラリ）
 };
 
 /// <summary>クラスまたはインタフェースのメンバーを使う関数の種類。</summary>
@@ -146,7 +148,8 @@ public:
 	/// <param name="sources">ソースごとの構文木の根。意味解析でエラーが無いもの。</param>
 	/// <param name="references">参照する DLL ごとの宣言の根。</param>
 	/// <param name="builtin">組み込みの例外クラスの構文木の根。</param>
-	Program(std::vector<const yca::INode*> sources, const std::vector<const yca::INode*>& references, const yca::INode& builtin);
+	/// <param name="libraries">標準ライブラリのソースごとの構文木の根。</param>
+	Program(std::vector<const yca::INode*> sources, const std::vector<const yca::INode*>& references, const yca::INode& builtin, std::vector<const yca::INode*> libraries);
 
 	/// <summary>ソースごとの構文木の根を返す。</summary>
 	const std::vector<const yca::INode*>& sources() const noexcept
@@ -220,6 +223,25 @@ public:
 		return builtin_;
 	}
 
+	/// <summary>標準ライブラリのソースごとの構文木の根を返す。</summary>
+	const std::vector<const yca::INode*>& libraries() const noexcept
+	{
+		return libraries_;
+	}
+
+	/// <summary>標準ライブラリの宣言を、利用者のソースから直接または間接に使うかどうかを返す。使わないものは出力しない。</summary>
+	/// <param name="declaration">関数、クラスの関数、静的プロパティ、例外クラスの宣言。</param>
+	bool usesLibrary(const yca::INode& declaration) const
+	{
+		return usedLibrary_.contains(&declaration);
+	}
+
+	/// <summary>標準ライブラリのクラスかどうかを返す。</summary>
+	bool isLibraryClass(const yca::INode& declaration) const
+	{
+		return libraryDeclarations_.contains(&declaration);
+	}
+
 	/// <summary>組み込みの例外クラスの宣言を返す。</summary>
 	const yca::INode& builtinClassOf(BuiltinException kind) const
 	{
@@ -260,7 +282,15 @@ public:
 	static std::string importSymbol(std::string_view library, std::string_view name);
 
 private:
-	/// <summary>配列と例外を使うかどうかを調べ、catch に書いた別の DLL のクラスの、型の情報をインポートする。</summary>
+	/// <summary>標準ライブラリのソース 1 つの宣言を登録する。</summary>
+	/// <param name="classes">クラスの追加先。</param>
+	void addLibrary(const yca::INode& source, std::vector<const yca::INode*>& classes);
+
+	/// <summary>標準ライブラリの宣言を使うことを記録する。</summary>
+	/// <returns>初めて使う場合に、続けて調べるノード。無い場合は nullptr。</returns>
+	const yca::INode* useLibrary(const yca::INode& declaration);
+
+	/// <summary>配列と例外と標準ライブラリを使うかどうかを調べ、catch に書いた別の DLL のクラスの、型の情報をインポートする。</summary>
 	void scanSources();
 
 	/// <summary>別の DLL のクラスの、型の情報をインポートする。</summary>
@@ -308,6 +338,10 @@ private:
 	std::map<std::string, ImportedNames> imports_;
 	const yca::INode* entrypoint_ = nullptr;
 	const yca::INode& builtin_;
+	std::vector<const yca::INode*> libraries_;
+	std::unordered_set<const yca::INode*> libraryDeclarations_; // 標準ライブラリの関数・外部関数・クラスと、クラスのメンバー
+	std::unordered_set<const yca::INode*> usedLibrary_; // libraryDeclarations_ のうち、使うもの
+	std::unordered_map<const yca::INode*, std::pair<std::string, std::string>> libraryImports_; // 標準ライブラリの外部関数の、DLL の名前と DLL 内の名前
 	std::vector<const yca::INode*> builtinClasses_; // BuiltinException の値の順
 	bool usesExceptions_ = false;
 	bool usesArrays_ = false;

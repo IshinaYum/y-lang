@@ -183,6 +183,33 @@ public:
 		}
 	}
 
+	/// <summary>標準ライブラリの例外が、DLL との間でも同じクラスになることと、標準ライブラリを公開しないこと。</summary>
+	TEST_METHOD(StandardLibrary)
+	{
+		for (const std::wstring option : { L"-O0 ", L"-O2 " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"lib.y", "package lib; using system.io; using system.text;\n"
+				"public class Missing: IoException { public Missing(): base(\"m\"u16) { } }\n"
+				"public func parse(s: string16): int32 { Utf16.toInt32(s) }\n"
+				"public func fail(kind: int32) { if (kind == 0) { throw<IoException> new(\"i\"u16); } throw<Missing> new(); }\n"
+				"public func messageOf(e: IoException): string16 { e.message }\n"
+				"public func $make(): FormatException { new(\"made\"u16) }\n");
+			directory.write(L"main.y", "package app; using lib; using system.io; using system.text;\n"
+				"internal class Mine: Missing { public Mine() { } }\n"
+				"public func entrypoint(): int32 {\n"
+				"	try { parse(\"x\"); return 1; } catch (e: FormatException) { }\n"
+				"	try { fail(0); return 2; } catch (e: IoException) { if (messageOf(e) != \"i\") { return 3; } }\n"
+				"	try { fail(1); return 4; } catch (e: IoException) { if (e.message != \"m\") { return 5; } }\n"
+				"	try { throw<Mine> new(); } catch (e: IoException) { if (messageOf(e) != \"m\") { return 6; } }\n"
+				"	const $made: FormatException = $make(); if (made.message != \"made\") { return 7; }\n"
+				"	parse(\"0\")\n}\n");
+			compile(option + L"--target=dll lib.y", directory);
+			compile(option + L"-r lib.dll main.y", directory);
+			Assert::AreEqual(0, run(L"main.exe", directory), option.c_str());
+			Assert::IsTrue(read(L"lib.dll", directory).find("system.text.Utf16") == std::string::npos);
+		}
+	}
+
 	/// <summary>エイリアスのオプションが DLL と違っていても、DLL の実際の型を使うこと。</summary>
 	TEST_METHOD(DifferentAliases)
 	{

@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 #include "builtin.h"
+#include "library.h"
 #include "lexer.h"
 #include "metadata.h"
 #include "parser.h"
@@ -53,9 +54,9 @@ struct Source {
 /// <summary>IResult の実装。</summary>
 class Result final : public IResult {
 public:
-	/// <summary>解析対象のソースと、参照する DLL と、組み込みの例外クラスを指定して作る。</summary>
-	Result(const std::vector<Source>& sources, const std::vector<Reference>& references, const Source& builtin)
-		: sources_(sources), references_(references), builtin_(builtin)
+	/// <summary>解析対象のソースと、参照する DLL と、組み込みの例外クラスと、標準ライブラリを指定して作る。</summary>
+	Result(const std::vector<Source>& sources, const std::vector<Reference>& references, const Source& builtin, const std::vector<Source>& libraries)
+		: sources_(sources), references_(references), builtin_(builtin), libraries_(libraries)
 	{
 	}
 
@@ -146,10 +147,27 @@ public:
 		return Status::Ok;
 	}
 
+	/// <summary>IResult::getLibraryCount の実装。</summary>
+	uint32_t getLibraryCount() const noexcept override
+	{
+		return static_cast<uint32_t>(libraries_.size());
+	}
+
+	/// <summary>IResult::getLibraryRoot の実装。</summary>
+	Status getLibraryRoot(uint32_t libraryIndex, const INode** root) const noexcept override
+	{
+		if (!root || libraryIndex >= libraries_.size()) return Status::InvalidArgument;
+		*root = nullptr;
+		if (stage_ != AnalysisStage::Semantic) return Status::InvalidState;
+		*root = libraries_[libraryIndex].ast.root;
+		return Status::Ok;
+	}
+
 private:
 	const std::vector<Source>& sources_;
 	const std::vector<Reference>& references_;
 	const Source& builtin_;
+	const std::vector<Source>& libraries_;
 	std::vector<Diagnostic> diagnostics_;
 	AnalysisStage stage_ = AnalysisStage::Syntax;
 };
@@ -158,9 +176,10 @@ private:
 class Analyzer final : public IEditableAnalyzer {
 public:
 	/// <summary>解析の指定を渡して作る。</summary>
-	explicit Analyzer(const Options& options) : options_(options), result_(sources_, references_, builtin_)
+	explicit Analyzer(const Options& options) : options_(options), result_(sources_, references_, builtin_, libraries_)
 	{
 		builtin_.text = builtinSource;
+		for (const std::string_view text : librarySources) libraries_.emplace_back().text = text;
 	}
 
 	/// <summary>IAnalyzer::release の実装。</summary>
@@ -250,6 +269,10 @@ public:
 			// 前の解析で書き込んだ型は、前のソースの宣言を指すことがある
 			builtin_.tokens.clear();
 			builtin_.ast = Ast{};
+			for (Source& library : libraries_) {
+				library.tokens.clear();
+				library.ast = Ast{};
+			}
 			result_.complete(analyzeAllSemantics());
 			*result = &result_;
 			return Status::Ok;
@@ -280,6 +303,16 @@ private:
 		sortErrors(source.errors);
 	}
 
+	/// <summary>標準ライブラリのソースの字句解析と構文解析を行い、内部で使うパッケージの名前を、利用者のソースに書けないものに変える。</summary>
+	void analyzeLibrary(Source& source) const
+	{
+		analyzeSource(source);
+		for (Node* node : source.ast.root->children) {
+			const bool isPackage = node->kind == NodeKind::PackageDeclaration || node->kind == NodeKind::UsingDeclaration;
+			if (isPackage && node->text == libraryPackageAlias) node->text = libraryPackage;
+		}
+	}
+
 	/// <summary>エラーと警告を位置の順に並べる。</summary>
 	static void sortErrors(SourceErrors& errors)
 	{
@@ -300,6 +333,7 @@ private:
 		if (hasErrors && options_.continueOnSyntaxError == 0) return AnalysisStage::Syntax;
 
 		analyzeSource(builtin_);
+		for (Source& library : libraries_) analyzeLibrary(library);
 		// 誤った構文木から出た意味エラーは信頼できないので、別の場所に記録して捨てる
 		std::vector<SourceErrors> discarded(sources_.size());
 		std::vector<SemanticSource> targets;
@@ -307,10 +341,14 @@ private:
 			Source& source = sources_[i];
 			targets.push_back({ source.ast, source.tokens, hasErrors ? discarded[i] : source.errors });
 		}
+		for (Source& library : libraries_) targets.push_back({ library.ast, library.tokens, library.errors, true });
 		targets.push_back({ builtin_.ast, builtin_.tokens, builtin_.errors, true });
 		analyzeSemantics(targets, references_, options_);
 		// 組み込みクラスの誤りは、利用者には直せない
 		if (!builtin_.errors.empty()) throw std::logic_error("組み込みクラスの解析に失敗しました");
+		for (const Source& library : libraries_) {
+			if (!library.errors.empty()) throw std::logic_error("標準ライブラリの解析に失敗しました");
+		}
 		if (hasErrors) return AnalysisStage::Syntax;
 		for (Source& source : sources_) {
 			sortErrors(source.errors);
@@ -322,6 +360,7 @@ private:
 	std::vector<Source> sources_;
 	std::vector<Reference> references_;
 	Source builtin_; // 組み込みの例外クラス
+	std::vector<Source> libraries_; // 標準ライブラリ
 	Result result_;
 	bool analyzed_ = false;
 };

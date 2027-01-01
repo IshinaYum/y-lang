@@ -44,7 +44,8 @@ struct ProcessResult {
 /// <param name="executable">実行するファイル。</param>
 /// <param name="arguments">コマンドラインの引数。</param>
 /// <param name="directory">作業フォルダ。出力を受け取るファイルもここに作る。</param>
-ProcessResult runProcess(const std::filesystem::path& executable, const std::wstring& arguments, const TemporaryDirectory& directory);
+/// <param name="input">標準入力にするファイルの名前。作業フォルダから探す。空の場合は、非表示のコンソールからのキーの入力。</param>
+ProcessResult runProcess(const std::filesystem::path& executable, const std::wstring& arguments, const TemporaryDirectory& directory, const std::wstring& input = L"");
 
 /// <summary>リポジトリの最上位のフォルダを返す。</summary>
 std::filesystem::path repositoryPath();

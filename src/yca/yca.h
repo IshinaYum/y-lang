@@ -399,6 +399,14 @@ public:
 	/// <param name="root">パッケージ system の宣言の根。</param>
 	virtual Status getBuiltinRoot(const INode** root) const noexcept = 0;
 
+	/// <summary>コンパイラに組み込まれた標準ライブラリの、ソースの数を返す。</summary>
+	virtual uint32_t getLibraryCount() const noexcept = 0;
+
+	/// <summary>標準ライブラリのソース 1 つの、構文木の根（NodeKind::CompilationUnit）を取得する。意味解析まで終わっていない場合は InvalidState。</summary>
+	/// <param name="libraryIndex">標準ライブラリのソースの番号（0 から）。</param>
+	/// <param name="root">構文木の根。</param>
+	virtual Status getLibraryRoot(uint32_t libraryIndex, const INode** root) const noexcept = 0;
+
 protected:
 	~IResult() = default;
 };

@@ -613,14 +613,14 @@ private:
 		type.name = payload.text();
 		require(!type.library.empty() && isQualifiedName(type.package) && isIdentifierShape(type.name));
 		std::string name = type.package + "." + type.name;
-		require(!types_.contains(name) && !isBuiltinClass(name) && externalTypes_.emplace(std::move(name), std::move(type)).second);
+		require(!types_.contains(name) && !isReservedClass(name) && externalTypes_.emplace(std::move(name), std::move(type)).second);
 	}
 
 	/// <summary>この DLL の型を、型の名前から探せるようにする。</summary>
 	void addType(const Declaration& declaration, Type type)
 	{
 		std::string name = declaration.package->text + "." + std::string(declaration.name);
-		require(!externalTypes_.contains(name) && !isBuiltinClass(name));
+		require(!externalTypes_.contains(name) && !isReservedClass(name));
 		types_.emplace(std::move(name), type);
 	}
 
@@ -634,10 +634,14 @@ private:
 				continue;
 			}
 			const auto external = externalTypes_.find(node->text);
-			const bool isBuiltin = isBuiltinClass(node->text);
-			require(isBuiltin || external != externalTypes_.end());
+			const bool isBuiltin = external == externalTypes_.end();
+			require(!isBuiltin || isBuiltinClass(node->text));
 			ExternalType& use = isBuiltin ? reference_.externalTypes.emplace_back() : reference_.externalTypes.emplace_back(external->second);
-			if (isBuiltin) use.name = node->text.substr(builtinPackage.size() + 1);
+			if (isBuiltin) {
+				const size_t separator = node->text.rfind('.');
+				use.package = node->text.substr(0, separator);
+				use.name = node->text.substr(separator + 1);
+			}
 			use.node = node;
 			use.isOwner = ownerTypes_.contains(node);
 			use.isElement = elements_.contains(node);

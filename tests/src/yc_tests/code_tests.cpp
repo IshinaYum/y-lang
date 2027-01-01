@@ -2725,4 +2725,295 @@ public:
 	}
 };
 
+/// <summary>標準ライブラリ（docs/specs/library.md）のテスト。</summary>
+TEST_CLASS(LibraryTests)
+{
+	static constexpr const char* usings = "using system;\nusing system.io;\nusing system.text;\n";
+
+	/// <summary>例外の種類を番号で返す関数。0 は例外なし、1 は FormatException、2 は OverflowException、3 は ArgumentException。</summary>
+	static constexpr const char* declarations =
+		"internal func failure16(s: string16, kind: int32): int32 {\n"
+		"	try { if (kind == 0) { Utf16.toInt32(s); } if (kind == 1) { Utf16.toInt64(s); } if (kind == 2) { Utf16.toUInt64(s); } }\n"
+		"	catch (e: FormatException) { return 1; } catch (e: OverflowException) { return 2; }\n"
+		"	0\n"
+		"}\n"
+		"internal func failure8(s: string8, kind: int32): int32 {\n"
+		"	try { if (kind == 0) { Utf8.toInt32(s); } if (kind == 1) { Utf8.toInt64(s); } if (kind == 2) { Utf8.toUInt64(s); } }\n"
+		"	catch (e: FormatException) { return 1; } catch (e: OverflowException) { return 2; }\n"
+		"	0\n"
+		"}\n"
+		"internal func failureHex(digits: int32): int32 { try { Utf16.fromHex(0u64, digits); } catch (e: ArgumentException) { return 3; } 0 }\n";
+
+	/// <summary>標準入力を 1 行ずつ、かっこで囲んで標準出力へ書くプログラム。</summary>
+	static constexpr const char* echo =
+		"package t; using system.io;\n"
+		"public func entrypoint(): int32 {\n"
+		"	loop { const $line: string = Console.$readLine(); if (line is null) { break; } Console.write(\"[\" + line + \"]\"); }\n"
+		"	if (Console.readLine() is null) 0 else 1\n"
+		"}\n";
+
+	/// <summary>入力を渡してプログラムを実行し、標準出力を確認する。</summary>
+	static void checkInput(const std::filesystem::path& executable, const TemporaryDirectory& directory, std::string_view input, const std::string& expected)
+	{
+		directory.write(L"input.txt", input);
+		const ProcessResult result = runProcess(executable, L"", directory, L"input.txt");
+		Assert::AreEqual(0, result.exitCode);
+		Assert::AreEqual(expected, result.output);
+	}
+
+	/// <summary>標準入出力を指定せずに、新しい非表示のコンソールでプログラムを実行し、終了コードを返す。</summary>
+	static DWORD runWithConsole(const std::filesystem::path& executable, const TemporaryDirectory& directory)
+	{
+		STARTUPINFOW startup{};
+		startup.cb = sizeof(startup);
+		PROCESS_INFORMATION process{};
+		std::wstring commandLine = L"\"" + executable.wstring() + L"\"";
+		Assert::IsTrue(CreateProcessW(executable.c_str(), commandLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, directory.path().c_str(), &startup, &process));
+		const DWORD wait = WaitForSingleObject(process.hProcess, 30000);
+		if (wait != WAIT_OBJECT_0) TerminateProcess(process.hProcess, 99);
+		DWORD exitCode = 0;
+		GetExitCodeProcess(process.hProcess, &exitCode);
+		CloseHandle(process.hThread);
+		CloseHandle(process.hProcess);
+		Assert::AreEqual(DWORD{ WAIT_OBJECT_0 }, wait, L"プログラムが終了しない");
+		return exitCode;
+	}
+
+public:
+	/// <summary>文字列と数値の変換。</summary>
+	TEST_METHOD(Numbers)
+	{
+		CheckProgram program(declarations, usings);
+		for (const char* condition : {
+			"Utf16.toInt32(\"-12\") == -12", "Utf16.toInt32(\"+007\") == 7", "Utf16.toInt32(\"2147483647\") == 2147483647", "Utf16.toInt32(\"-2147483648\") == -2147483647 - 1",
+			"Utf16.toInt64(\"9223372036854775807\") == 9223372036854775807i64", "Utf16.toInt64(\"-9223372036854775808\") == -9223372036854775807i64 - 1i64",
+			"Utf16.toUInt64(\"18446744073709551615\") == 18446744073709551615u64", "Utf16.toUInt64(\"+0\") == 0u64", "Utf16.toInt32(\"-0\") == 0", "Utf16.toInt64(\"000000000000000000000000000001\") == 1i64",
+			"Utf8.toInt32(\"-12\"u8) == -12", "Utf8.toInt64(\"-9223372036854775808\"u8) == -9223372036854775807i64 - 1i64", "Utf8.toUInt64(\"18446744073709551615\"u8) == 18446744073709551615u64",
+			"Utf16.toInt32Or(\"12\", 5) == 12", "Utf16.toInt32Or(\"2147483648\", 5) == 5", "Utf16.toInt32Or(\"x\", 5) == 5", "Utf16.toInt32Or(null, 5) == 5",
+			"Utf16.toInt64Or(\"-7\", 5i64) == -7i64", "Utf16.toInt64Or(\"9223372036854775808\", 5i64) == 5i64", "Utf16.toUInt64Or(\"7\", 5u64) == 7u64", "Utf16.toUInt64Or(\"-1\", 5u64) == 5u64",
+			"Utf8.toInt32Or(\"\"u8, 5) == 5", "Utf8.toInt64Or(\"8\"u8, 5i64) == 8i64", "Utf8.toUInt64Or(\"8\"u8, 5u64) == 8u64",
+			// 値が範囲外で、形式も正しくない場合は、形式の誤り
+			"failure16(\"99999999999999999999999x\", 1) == 1", "failure16(\"2147483648\", 0) == 2", "failure16(\"-2147483649\", 0) == 2", "failure16(\"9223372036854775808\", 1) == 2",
+			"failure16(\"-9223372036854775809\", 1) == 2", "failure16(\"18446744073709551616\", 2) == 2", "failure16(\"18446744073709551620\", 2) == 2", "failure16(\"-0\", 2) == 1",
+			"failure16(\"\", 0) == 1", "failure16(null, 0) == 1", "failure16(\"+\", 0) == 1", "failure16(\"-\", 1) == 1", "failure16(\"+-1\", 0) == 1", "failure16(\" 1\", 0) == 1", "failure16(\"1 \", 0) == 1",
+			"failure16(\"1,000\", 0) == 1", "failure16(\"0x1\", 0) == 1", "failure16(\"１\", 0) == 1", "failure16(\"1\\0\", 0) == 1", "failure16(\"1/\", 0) == 1", "failure16(\"1:\", 0) == 1",
+			"failure8(\"2147483648\"u8, 0) == 2", "failure8(\"9223372036854775808\"u8, 1) == 2", "failure8(\"-1\"u8, 2) == 1", "failure8(null, 0) == 1", "failure8(\"1\"u8, 0) == 0",
+			"Utf16.fromInt64(-9223372036854775807i64 - 1i64) == \"-9223372036854775808\"", "Utf16.fromInt64(0) == \"0\"", "Utf16.fromInt64(-10i8) == \"-10\"", "Utf16.fromInt64(4294967295u32) == \"4294967295\"",
+			"Utf16.fromUInt64(18446744073709551615u64) == \"18446744073709551615\"", "Utf8.fromInt64(-12) == \"-12\"u8", "Utf8.fromUInt64(12u64) == \"12\"u8", "Utf8.fromHex(171u64, 4) == \"00ab\"u8",
+			"Utf16.fromHex(0u64, 1) == \"0\"", "Utf16.fromHex(4096u64, 1) == \"1000\"", "Utf16.fromHex(255u64, 16) == \"00000000000000ff\"", "Utf16.fromHex(18446744073709551615u64, 3) == \"ffffffffffffffff\"",
+			"Utf16.fromHex(0x123456789abcdefu64, 16) == \"0123456789abcdef\"", "failureHex(0) == 3", "failureHex(17) == 3", "failureHex(-1) == 3", "failureHex(16) == 0",
+			"system.text.Utf16.toInt32(\"3\") == 3",
+		}) program.check(condition);
+		program.run();
+	}
+
+	/// <summary>文字コードの変換。正しくない並びは U+FFFD に置き換える。</summary>
+	TEST_METHOD(Encodings)
+	{
+		CheckProgram program("internal func $bytes(a: uint8, b: uint8, c: uint8, d: uint8, n: int32): string8 { const $x: uint8[] = [a, b, c, d]; new(x.handle, n) }\n"
+			"internal func $units(a: uint16, b: uint16, c: uint16, n: int32): string16 { const $x: uint16[] = [a, b, c]; new(x.handle, n) }\n", usings);
+		program.statement("const $a: string16 = system.text.Utf8.$toUtf16(\"あ\"u8); const $b: string8 = Utf16.$toUtf8(a);");
+		for (const char* condition : {
+			"a == \"あ\"u16 && b == \"あ\"u8", "Utf16.toUtf8(null) is null", "Utf8.toUtf16(null) is null", "Utf16.toUtf8(\"\") == \"\"u8", "Utf8.toUtf16(\"\"u8) == \"\"",
+			"Utf16.toUtf8(\"\\u{7f}\\u{80}\\u{7ff}\\u{800}\\u{ffff}\\u{10000}\\u{10ffff}\") == \"\\u{7f}\\u{80}\\u{7ff}\\u{800}\\u{ffff}\\u{10000}\\u{10ffff}\"u8",
+			"Utf8.toUtf16(\"\\u{7f}\\u{80}\\u{7ff}\\u{800}\\u{d7ff}\\u{e000}\\u{ffff}\\u{10000}\\u{10ffff}\"u8) == \"\\u{7f}\\u{80}\\u{7ff}\\u{800}\\u{d7ff}\\u{e000}\\u{ffff}\\u{10000}\\u{10ffff}\"",
+			"Utf16.toUtf8(\"a\\0b\") == \"a\\0b\"u8", "Utf8.toUtf16(\"\\u{feff}a\"u8) == \"\\u{feff}a\"",
+			// 対になっていないサロゲート
+			"Utf16.toUtf8(units(0xd800u16, 97u16, 0u16, 2)) == \"\\u{fffd}a\"u8", "Utf16.toUtf8(units(97u16, 0xdbffu16, 0u16, 2)) == \"a\\u{fffd}\"u8", "Utf16.toUtf8(units(0xdc00u16, 0xd800u16, 0xdc00u16, 3)) == \"\\u{fffd}\\u{10000}\"u8",
+			// 途中で終わる並び、続きのバイトだけの並び、長すぎる表現、サロゲート、範囲外
+			"Utf8.toUtf16(bytes(0xe3u8, 0x81u8, 0u8, 0u8, 2)) == \"\\u{fffd}\"", "Utf8.toUtf16(bytes(0xe3u8, 0x81u8, 97u8, 0u8, 3)) == \"\\u{fffd}a\"", "Utf8.toUtf16(bytes(0x80u8, 97u8, 0xffu8, 0xc2u8, 4)) == \"\\u{fffd}a\\u{fffd}\\u{fffd}\"",
+			"Utf8.toUtf16(bytes(0xc0u8, 0x80u8, 0xc1u8, 0xbfu8, 4)) == \"\\u{fffd}\\u{fffd}\\u{fffd}\\u{fffd}\"", "Utf8.toUtf16(bytes(0xe0u8, 0x9fu8, 97u8, 0u8, 3)) == \"\\u{fffd}\\u{fffd}a\"",
+			"Utf8.toUtf16(bytes(0xedu8, 0xa0u8, 0x80u8, 97u8, 4)) == \"\\u{fffd}\\u{fffd}\\u{fffd}a\"", "Utf8.toUtf16(bytes(0xf0u8, 0x8fu8, 0xbfu8, 0xbfu8, 4)) == \"\\u{fffd}\\u{fffd}\\u{fffd}\\u{fffd}\"",
+			"Utf8.toUtf16(bytes(0xf4u8, 0x90u8, 0x80u8, 0x80u8, 4)) == \"\\u{fffd}\\u{fffd}\\u{fffd}\\u{fffd}\"", "Utf8.toUtf16(bytes(0xf0u8, 0x9fu8, 0x98u8, 97u8, 4)) == \"\\u{fffd}a\"",
+			"Utf8.toUtf16(bytes(0xf5u8, 0x80u8, 97u8, 0u8, 3)) == \"\\u{fffd}\\u{fffd}a\"",
+		}) program.check(condition);
+		program.run();
+	}
+
+	/// <summary>ファイルへの出力と、書けない場合の例外。</summary>
+	TEST_METHOD(Output)
+	{
+		const std::string source = "package t; using system.io;\n"
+			"import \"kernel32.dll\" {\n"
+			"	internal func SetStdHandle(id: uint32, value: handle): int32;\n"
+			"	internal func CreateFileW(path: string16, access: uint32, share: uint32, security: handle, mode: uint32, flags: uint32, template: handle): handle;\n"
+			"	internal func CloseHandle(value: handle): int32;\n"
+			"	internal func WriteFile(a: int32): int32 as \"GetCurrentProcessId\";\n" // 標準ライブラリが内部で使う名前と衝突しない
+			"}\n"
+			"internal func fails(): bool { try { Console.write(\"x\"); } catch (e: IoException) { return e.message.length > 0i64; } false }\n"
+			"public func entrypoint(): int32 {\n"
+			"	const $half: char16[] = [cast<char16>(0xd83d), 'z'u16]; const $broken: string16 = new(half.handle, 2);\n"
+			"	Console.write(\"é あ\\n\"); Console.writeLine(\"😀\"); Console.write(null); Console.write(\"\"); Console.writeLine(null); Console.write(broken);\n"
+			"	Console.writeError(\"い\"); Console.writeErrorLine(\"う\");\n"
+			"	if (WriteFile(0) == 0) { return 1; }\n"
+			"	const file = CreateFileW(\"main.y\"u16, 0x80000000u32, 7u32, cast<handle>(0), 3u32, 0u32, cast<handle>(0));\n"
+			"	SetStdHandle(0xfffffff5u32, file); if (!fails()) { return 2; }\n"
+			"	CloseHandle(file); if (fails()) { return 3; }\n"
+			"	SetStdHandle(0xfffffff5u32, cast<handle>(0)); if (fails()) { return 4; }\n"
+			"	0\n}\n";
+		for (const bool optimize : { false, true }) {
+			const TemporaryDirectory directory;
+			const ProcessResult result = runProcess(compile(directory, source, optimize), L"", directory);
+			Assert::AreEqual(0, result.exitCode);
+			Assert::AreEqual(std::string("é あ\n😀\r\n\r\n\xef\xbf\xbdz"), result.output);
+			Assert::AreEqual(std::string("いう\r\n"), result.error);
+		}
+	}
+
+	/// <summary>大きな出力を、分けて書くこと。</summary>
+	TEST_METHOD(LargeOutput)
+	{
+		const TemporaryDirectory directory;
+		const std::filesystem::path executable = compile(directory, "package t; using system.io; public func entrypoint(): int32 {\n"
+			"	var $s: string = new(\"0123456789abcdef\"); for (var i = 0; i < 18; ++i) { s += s; } Console.write(s); 0 }", true);
+		const ProcessResult result = runProcess(executable, L"", directory);
+		Assert::AreEqual(0, result.exitCode);
+		Assert::AreEqual(size_t{ 16 } << 18, result.output.size());
+		Assert::IsTrue(result.output.ends_with("0123456789abcdef"));
+	}
+
+	/// <summary>ファイルとパイプからの入力。</summary>
+	TEST_METHOD(Input)
+	{
+		for (const bool optimize : { false, true }) {
+			const TemporaryDirectory directory;
+			const std::filesystem::path executable = compile(directory, echo, optimize);
+			const auto check = [&](std::string_view input, const std::string& expected) { checkInput(executable, directory, input, expected); };
+			check("", "");
+			check("a", "[a]");
+			check("\n", "[]");
+			check("a\r\n\nb\n\r\nあ", "[a][][b][][あ]");
+			check("a\rb\r\r\nc\r", "[a\rb\r][c\r]");
+			// 先頭の BOM だけを読み飛ばす
+			check("\xef\xbb\xbf" "a\n\xef\xbb\xbf" "b", "[a][\xef\xbb\xbf" "b]");
+			check("\xef\xbb\xbf", "");
+			check("\xef\xbb\xbf\n", "[]");
+			check("x\xff\n", "[x\xef\xbf\xbd]");
+
+			// 読み取る単位（8192 バイト）の境目と、それより長い行
+			std::string input;
+			std::string expected;
+			for (const size_t length : { size_t{ 8190 }, size_t{ 8191 }, size_t{ 8192 }, size_t{ 1 }, size_t{ 8193 }, size_t{ 4095 }, size_t{ 4096 }, size_t{ 100000 }, size_t{ 0 }, size_t{ 3 } }) {
+				const std::string line(length, static_cast<char>('a' + expected.size() % 26));
+				input += line + "\r\n";
+				expected += "[" + line + "]";
+			}
+			check(input, expected);
+
+			directory.write(L"input.txt", "a\r\nあ\n" + input);
+			wchar_t command[MAX_PATH];
+			Assert::IsTrue(GetEnvironmentVariableW(L"ComSpec", command, MAX_PATH) != 0);
+			const ProcessResult piped = runProcess(command, L"/d /c \"type input.txt | .\\main.exe\"", directory);
+			Assert::AreEqual(0, piped.exitCode, widen(piped.error).c_str());
+			Assert::AreEqual("[a][あ]" + expected, piped.output);
+		}
+	}
+
+	/// <summary>入力元がない場合と、読み取れない場合。</summary>
+	TEST_METHOD(MissingInput)
+	{
+		assertExitCode(0, "package t; using system.io;\n"
+			"import \"kernel32.dll\" {\n"
+			"	internal func SetStdHandle(id: uint32, value: handle): int32;\n"
+			"	internal func CreateFileW(path: string16, access: uint32, share: uint32, security: handle, mode: uint32, flags: uint32, template: handle): handle;\n"
+			"	internal func CloseHandle(value: handle): int32;\n"
+			"}\n"
+			"public func entrypoint(): int32 {\n"
+			"	SetStdHandle(0xfffffff6u32, cast<handle>(0)); if (Console.readLine() is not null) { return 1; }\n"
+			"	const file = CreateFileW(\"new.txt\"u16, 0x40000000u32, 7u32, cast<handle>(0), 2u32, 0u32, cast<handle>(0));\n"
+			"	SetStdHandle(0xfffffff6u32, file);\n"
+			"	try { Console.readLine(); return 2; } catch (e: IoException) { }\n"
+			"	CloseHandle(file); if (Console.readLine() is not null) { return 3; }\n"
+			"	0\n}\n");
+	}
+
+	/// <summary>コンソールの画面への出力と、キーの入力。コンソールのない GUI アプリケーションでは、何もしないこと。</summary>
+	TEST_METHOD(ConsoleDevice)
+	{
+		const std::string source = "package t; using system.io;\n"
+			"import \"kernel32.dll\" {\n"
+			"	internal func GetStdHandle(id: uint32): handle;\n"
+			"	internal func ReadConsoleOutputCharacterW(output: handle, buffer: handle, length: uint32, position: uint32, read: handle): int32;\n"
+			"	internal func WriteConsoleInputW(input: handle, records: handle, length: uint32, written: handle): int32;\n"
+			"}\n"
+			"internal struct Key { kind: uint16; isDown: int32; count: uint16; code: uint16; scan: uint16; character: char16; state: uint32; }\n"
+			"internal func send(text: string16) {\n"
+			"	for (var i = 0; i < text.length; ++i) {\n"
+			"		var key: Key = { kind = 1u16, isDown = 1, count = 1u16, code = if (text[i] == '\\r'u16) 13u16 else 0u16, scan = 0u16, character = text[i], state = 0u32 }; var n: uint32 = 0u32;\n"
+			"		WriteConsoleInputW(GetStdHandle(0xfffffff6u32), addressof(key), 1u32, addressof(n));\n"
+			"	}\n"
+			"}\n"
+			"public func entrypoint(): int32 {\n"
+			"	Console.write(\"aéz\"); Console.writeError(\"!\");\n"
+			"	const $screen: char16[] = new(4); var n: uint32 = 0u32;\n"
+			"	if (ReadConsoleOutputCharacterW(GetStdHandle(0xfffffff5u32), screen.handle, 4u32, 0u32, addressof(n)) == 0) { return 1; }\n"
+			"	const $shown: string16 = new(screen.handle, 4); if (shown != \"aéz!\"u16) { return 2; }\n"
+			"	send(\"xé\\r\\r\\u{1a}\\r\"u16);\n"
+			"	if (Console.readLine() != \"xé\") { return 3; } if (Console.readLine() != \"\") { return 4; } if (Console.readLine() is not null) { return 5; }\n"
+			// 16384 単位ずつ書く。境目は、サロゲートペアの途中
+			"	var $s: string = new(\"a\"); for (var i = 0; i < 14; ++i) { s += s; } s = s.substring(0, 16383) + \"😀\" + s; Console.writeLine(s);\n"
+			"	0\n}\n";
+		const TemporaryDirectory directory;
+		Assert::AreEqual(DWORD{ 0 }, runWithConsole(compile(directory, source, false), directory));
+
+		directory.write(L"gui.y", "package t; using system.io; public func entrypoint(): int32 { Console.writeLine(\"a\"); Console.writeErrorLine(\"b\"); if (Console.readLine() is null) 7 else 8 }");
+		const ProcessResult result = runCompiler(L"--subsystem=windows gui.y", directory);
+		Assert::AreEqual(0, result.exitCode, widen(result.error).c_str());
+		Assert::AreEqual(DWORD{ 7 }, runWithConsole(directory.path() / L"gui.exe", directory));
+	}
+
+	/// <summary>例外クラスの、送出、継承、捕捉。</summary>
+	TEST_METHOD(Exceptions)
+	{
+		CheckProgram program("internal class Missing: IoException { public Missing(): base(\"m\"u16 + \"n\"u16) { } }\n"
+			"internal func kindOf(n: int32): int32 {\n"
+			"	try {\n"
+			"		if (n == 0) { throw<IoException> new(); } if (n == 1) { throw<FormatException> new(\"f\"u16); } if (n == 2) { throw<Missing> new(); } if (n == 3) { throw<Exception> new(); }\n"
+			"	} catch (e: Missing) { return if (e.message == \"mn\"u16) 2 else -1; } catch (e: IoException) { return if (e.message is null) 0 else -1; } catch (e: FormatException) { return if (e.message == \"f\"u16) 1 else -1; } catch { return 3; }\n"
+			"	-2\n"
+			"}\n", usings);
+		for (const char* condition : { "kindOf(0) == 0", "kindOf(1) == 1", "kindOf(2) == 2", "kindOf(3) == 3" }) program.check(condition);
+		program.run();
+	}
+
+	/// <summary>エイリアスの指定によらずに使えることと、使わない機能を出力に含めないこと。</summary>
+	TEST_METHOD(Options)
+	{
+		const TemporaryDirectory directory;
+		const auto build = [&](const std::wstring& options, const std::string& body) {
+			directory.write(L"main.y", "package t; using system.io; using system.text; public func entrypoint(): int32 {\n" + body + "}");
+			const ProcessResult result = runCompiler(options + L" main.y", directory);
+			Assert::AreEqual(0, result.exitCode, widen(result.error).c_str());
+			return yc::readSourceFile((directory.path() / L"main.exe").wstring());
+		};
+		for (const wchar_t* options : { L"--int-type=int64 --string-type=string8 --char-type=char32", L"--string-type=string32 --char-type=char8 --string-newline=crlf -g", L"-O2 -g" }) {
+			build(options, "Console.writeLine(\"あ\"u16 + Utf8.toUtf16(\"い\"u8) + Utf16.fromInt64(12i32)); Utf8.toInt32(\"0\"u8)");
+			Assert::AreEqual(std::string("あい12\r\n"), runProcess(directory.path() / L"main.exe", L"", directory).output);
+		}
+		for (const wchar_t* options : { L"-O0", L"-O2" }) {
+			const std::string unused = build(options, "0");
+			Assert::AreEqual(size_t{ 3072 }, unused.size());
+			const std::string output = build(options, "Console.write(\"a\"); 0");
+			Assert::IsTrue(output.find("WriteFile") != std::string::npos && output.find("ReadFile") == std::string::npos && output.find("ReadConsoleW") == std::string::npos);
+		}
+	}
+
+	/// <summary>標準ライブラリが作る文字列と配列を、すべて破棄すること。</summary>
+	TEST_METHOD(Ownership)
+	{
+		CheckProgram program("import \"kernel32.dll\" { internal func GetProcessHeap(): handle; internal func HeapWalk(heap: handle, entry: handle): int32;\n"
+			"	internal func SetStdHandle(id: uint32, value: handle): int32; internal func CreateFileW(path: string16, access: uint32, share: uint32, security: handle, mode: uint32, flags: uint32, template: handle): handle; }\n"
+			"internal struct Entry { data: handle; size: uint32; overhead: uint8; region: uint8; flags: uint16; a: int64; b: int64; c: int64; }\n"
+			"internal func blocks(): int32 { var entry: Entry = { size = 0u32 }; var count = 0; while (HeapWalk(GetProcessHeap(), addressof(entry)) != 0) { if ((entry.flags & 4u16) != 0u16) { ++count; } } count }\n"
+			"internal func work() {\n"
+			"	Console.write(Utf8.toUtf16(Utf16.toUtf8(\"あ\"u16))); Console.writeLine(\"b\"u16); Console.readLine(); Utf16.fromInt64(1); Utf8.fromHex(1u64, 2); Utf8.toInt32Or(\"x\"u8, 1);\n"
+			"	try { Utf16.toInt32(\"x\"u16); } catch { } try { Utf8.toInt32(\"99999999999\"u8); } catch { } try { Utf16.fromHex(1u64, 0); } catch { }\n"
+			"}\n", usings);
+		program.statement("SetStdHandle(0xfffffff6u32, CreateFileW(\"main.y\"u16, 0x80000000u32, 7u32, cast<handle>(0), 3u32, 0u32, cast<handle>(0)));");
+		program.statement("work(); work(); const before = blocks(); work(); work();");
+		program.check("blocks() == before");
+		program.run();
+	}
+};
+
 } // namespace yc_tests

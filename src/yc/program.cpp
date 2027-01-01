@@ -250,8 +250,9 @@ std::string iidOf(const yca::INode& declaration)
 	return result;
 }
 
-Program::Program(std::vector<const yca::INode*> sources, const std::vector<const yca::INode*>& references, const yca::INode& builtin)
-	: sources_(std::move(sources)), builtin_(builtin)
+Program::Program(std::vector<const yca::INode*> sources, const std::vector<const yca::INode*>& references, const yca::INode& builtin,
+	std::vector<const yca::INode*> libraries)
+	: sources_(std::move(sources)), builtin_(builtin), libraries_(std::move(libraries))
 {
 	// EXE の開始位置の処理が使う
 	imports_["kernel32.dll"].emplace("ExitProcess", false);
@@ -265,6 +266,7 @@ Program::Program(std::vector<const yca::INode*> sources, const std::vector<const
 		builtinClasses_.push_back(&child);
 		classes.push_back(&child);
 	}
+	for (const yca::INode* source : libraries_) addLibrary(*source, classes);
 	for (const yca::INode* source : sources_) {
 		std::string prefix;
 		std::string_view package;
@@ -319,6 +321,59 @@ Program::Program(std::vector<const yca::INode*> sources, const std::vector<const
 	}
 }
 
+void Program::addLibrary(const yca::INode& source, std::vector<const yca::INode*>& classes)
+{
+	std::string_view package;
+	for (uint32_t i = 0; i < source.getChildCount(); ++i) {
+		const yca::INode& child = *source.getChild(i);
+		switch (child.getKind()) {
+		case yca::NodeKind::PackageDeclaration:
+			package = textOf(child);
+			break;
+		case yca::NodeKind::ImportDeclaration:
+			for (uint32_t j = 0; j < child.getChildCount(); ++j) {
+				const yca::INode& function = *child.getChild(j);
+				const std::string library(textOf(child));
+				const std::string name(textOf(function));
+				symbols_.emplace(&function, importSymbol(library, name));
+				libraryImports_.emplace(&function, std::pair(library, name));
+				libraryDeclarations_.insert(&function);
+			}
+			break;
+		case yca::NodeKind::Function:
+			symbols_.emplace(&child, std::string(package) + "." + std::string(textOf(child)));
+			libraryDeclarations_.insert(&child);
+			break;
+		case yca::NodeKind::Struct:
+			typeOwners_.emplace(&child, TypeOwner{ {}, package });
+			break;
+		case yca::NodeKind::Class:
+			typeOwners_.emplace(&child, TypeOwner{ {}, package });
+			classes.push_back(&child);
+			libraryDeclarations_.insert(&child);
+			for (uint32_t j = 1; j < child.getChildCount(); ++j) libraryDeclarations_.insert(child.getChild(j));
+			// 継承元のあるクラスは、例外クラスだけ
+			if (baseClassOf(child)) builtinClasses_.push_back(&child);
+			break;
+		default:
+			break;
+		}
+	}
+}
+
+const yca::INode* Program::useLibrary(const yca::INode& declaration)
+{
+	if (!libraryDeclarations_.contains(&declaration)) return nullptr;
+	// 関数だけを持つクラスは、使う関数だけを出力する
+	if (isClass(declaration) && builtinIdentifierOf(declaration) == 0) return nullptr;
+	if (!usedLibrary_.insert(&declaration).second) return nullptr;
+	if (const auto import = libraryImports_.find(&declaration); import != libraryImports_.end()) {
+		imports_[import->second.first].emplace(import->second.second, false);
+		return nullptr;
+	}
+	return &declaration;
+}
+
 uint32_t Program::builtinIdentifierOf(const yca::INode& declaration) const
 {
 	const auto found = std::find(builtinClasses_.begin(), builtinClasses_.end(), &declaration);
@@ -369,6 +424,10 @@ void Program::scanSources()
 	while (!stack.empty()) {
 		const yca::INode& node = *stack.back();
 		stack.pop_back();
+		for (const yca::INode* declaration : { node.getDeclaration(), node.getTypeDeclaration() }) {
+			const yca::INode* const used = declaration ? useLibrary(*declaration) : nullptr;
+			if (used) stack.push_back(used);
+		}
 		if (node.getType() == yca::ValueType::Array) usesArrays_ = true;
 		if (canThrow(node)) usesExceptions_ = true;
 		if (node.getKind() == yca::NodeKind::Catch && node.getTypeDeclaration() && isImportedClass(*node.getTypeDeclaration())) importTypeOf(*node.getTypeDeclaration());
