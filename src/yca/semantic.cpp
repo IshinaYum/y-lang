@@ -3661,8 +3661,9 @@ private:
 
 		const bool isComparison = op == "<" || op == "<=" || op == ">" || op == ">=";
 		const Type failed = isComparison ? ValueType::Bool : ValueType::Unknown;
-		if (!checkOperands(isComparison ? ErrorCode::ComparisonOperand : ErrorCode::ArithmeticOperand, node, "整数と浮動小数",
-			left, right, isNumeric)) {
+		const bool isRemainder = op == "%";
+		if (!checkOperands(isComparison ? ErrorCode::ComparisonOperand : ErrorCode::ArithmeticOperand, node, isRemainder ? "整数" : "整数と浮動小数",
+			left, right, [&](Type type) { return isRemainder ? isInteger(type) : isNumeric(type); })) {
 			return failed;
 		}
 		const std::optional<Type> type = commonType(left, right);

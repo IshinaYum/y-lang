@@ -636,7 +636,7 @@ public:
 		assertSource("", "// a\npackage p; /* b * / */ // c");
 		assertSource("0:10002(1,12)", "package p; /* b");
 		assertBody("0:10001(2,5)", "var あい = 1;");
-		assertBody("0:10001(2,3)", "a % b;");
+		assertBody("0:10001(2,3)", "a # b;");
 	}
 
 	/// <summary>数値リテラル。</summary>
@@ -756,6 +756,8 @@ public:
 		assertExpression("Prefix -[Postfix ++[Index[Call[Member y[Name x], Integer 1], Integer 0]]]", "-x.y(1)[0]++");
 		Assert::AreEqual(std::string("Move[Member p[Name o]]"), compactBody("$o.p"));
 		assertExpression("Binary -[Binary -[Name a, Name b], Name c]", "a - b - c");
+		assertExpression("Binary +[Name a, Binary *[Binary %[Binary /[Name b, Name c], Name d], Name e]]", "a + b / c % d * e");
+		assertExpression("Assignment %=[Name a, Assignment <<=[Name b, Assignment >>=[Name c, Binary >>[Name d, Name e]]]]", "a %= b <<= c >>= d >> e");
 		assertExpression("Binary ||[Name a, Binary ^^[Name b, Binary &&[Name c, Binary |[Name d, Binary ^[Name e, Binary &[Name f, "
 			"Binary !=[Name g, Binary <[Name h, Binary <<[Name i, Name j]]]]]]]]]",
 			"a || b ^^ c && d | e ^ f & g != h < i << j");
@@ -1097,6 +1099,9 @@ public:
 		assertSemantic("3001a@2 3001a@3", "1 == 1i64;\n1 != true;");
 		assertSemantic("", "\"a\" == \"b\"; true != false;");
 		assertSemantic("3002a@3 3002a@4", "var d = 1.0;\nd++;\n--d;");
+		// 剰余は整数だけ
+		assertSemantic("", "var a: int64 = 7 % 2i64; var b: uint8 = 7u8 % 2u8;");
+		assertSemantic("30029@2 30029@3 30029@4 30018@5", "1.5 % 2.0;\n1 % 2.0;\ntrue % 1;\n1i64 % 1u64;");
 		// エラーは 1 件だけで、外側の演算には広がらない
 		assertSemantic("30029@2", "var a: string = (true + 1) * 2 - 3;");
 	}
@@ -1130,6 +1135,11 @@ public:
 	TEST_METHOD(CompoundAssignments)
 	{
 		assertSemantic("30020@4 30018@6 30029@7", "var l = 1i64;\nl += n;\nn += l;\nvar u = 1u8;\nu -= 1i8;\nn *= true;");
+		assertSemantic("30020@4 30029@6 30018@7", "var l = 1i64;\nl %= n;\nn %= l;\nvar d = 1.5;\nd %= 2.0;\nn %= 1u32;");
+		assertSemantic("30013@3", "const a = 7;\na %= 2;");
+		// シフト量の規則は、<< と >> と同じ
+		assertSemantic("", "var a = 1i8; a <<= 7u64; a >>= 1u8; n <<= 31u8; var c = 33u32; n >>= c;");
+		assertSemantic("3001e@2 3001f@3 3001f@4 3001c@6", "n <<= 1;\nn <<= 32u8;\nn >>= (33u64);\nvar d = 1.5;\nd <<= 1u8;");
 		assertSemantic("3001b@2 3001c@4 3001d@5", "n &&= true;\nvar b = true; b ||= false;\nb &= true;\nn |= 1i64;");
 	}
 

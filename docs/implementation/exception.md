@@ -157,12 +157,12 @@ done:
 |------|------|
 | 配列の添え字 | `IndexOutOfRangeException` |
 | 負の要素数 | `ArgumentException` |
-| 整数のゼロ除算 | `DivideByZeroException` |
+| 整数のゼロ除算（`%` を含む） | `DivideByZeroException` |
 | 最小値 `/ -1`、浮動小数から整数への `cast` | `OverflowException` |
 | `$yc.allocate` の失敗、確保する大きさの桁あふれ | `OutOfMemoryException` |
 
 - `OutOfMemoryException` のオブジェクトは、`$yc.allocate` を使わずに確保します。それも失敗した場合は、その場で終了します。再帰を避けるためです。
-- `/=` は、除算が終わってから左側に書きます。
+- `/=` と `%=` は、計算が終わってから左側に書きます。
 
 ### 4.6 生成の途中の失敗
 

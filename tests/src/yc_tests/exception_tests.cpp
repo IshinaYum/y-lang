@@ -189,6 +189,9 @@ public:
 			"	const $p: P = new();\n"
 			"	try { p.t = new(raise(3u32)); } catch { log(p.t.id); } expect(4u32, 12u64);\n"
 			"	try { p.n /= cast<int32>(raise(0u32)); } catch (e: DivideByZeroException) { log(cast<uint32>(p.n)); } expect(5u32, 18u64);\n"
+			"	try { p.n %= cast<int32>(raise(0u32)); } catch (e: DivideByZeroException) { log(cast<uint32>(p.n)); } expect(7u32, 18u64);\n"
+			// 剰余の左側で作った一時的なオブジェクトも破棄すること
+			"	try { log(make(3u32).id % raise(0u32)); } catch (e: DivideByZeroException) { log(4u32); } expect(8u32, 134u64);\n"
 			// 評価されなかった一時的なオブジェクトを、次の繰り返しで破棄しないこと
 			"	var i: int32 = 0;\n"
 			"	while (i < 3) { ++i; try { if (i == 1 && make(3u32).id + raise(3u32) == 0u32 || i == 3) { log(5u32); } } catch { log(4u32); } }\n"

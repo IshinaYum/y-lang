@@ -389,7 +389,7 @@
       "patterns": [
         {
           "name": "keyword.operator.assignment.y-lang",
-          "match": "&&=|\\|\\|=|\\^\\^=|[-+*/&|^]=|=(?!=)|\\$\\$"
+          "match": "&&=|\\|\\|=|\\^\\^=|<<=|>>=|[-+*/%&|^]=|=(?!=)|\\$\\$"
         },
         {
           "name": "keyword.operator.shift.y-lang",
@@ -413,7 +413,7 @@
         },
         {
           "name": "keyword.operator.arithmetic.y-lang",
-          "match": "[-+*/]"
+          "match": "[-+*/%]"
         },
         {
           "name": "keyword.operator.other.y-lang",

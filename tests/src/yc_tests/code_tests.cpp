@@ -223,7 +223,7 @@ std::vector<Type> samples()
 TEST_CLASS(OperatorTests)
 {
 public:
-	/// <summary>整数の加減乗除と単項演算。桁あふれは上位ビットを切り捨て、除算はゼロ方向に切り捨てること。</summary>
+	/// <summary>整数の加減乗除、剰余、単項演算。桁あふれは上位ビットを切り捨て、除算はゼロ方向に切り捨てること。</summary>
 	TEST_METHOD(IntegerArithmetic)
 	{
 		CheckProgram program;
@@ -241,6 +241,8 @@ public:
 					add("*", static_cast<Type>(a * b));
 					const bool overflows = std::is_signed_v<Type> && left == (std::numeric_limits<Type>::min)() && right == static_cast<Type>(-1);
 					if (right != 0 && !overflows) add("/", static_cast<Type>(left / right));
+					// 最小値 % -1 は 0 で、例外にならない
+					if (right != 0) add("%", overflows ? Type{ 0 } : static_cast<Type>(left % right));
 				}
 				program.check("-" + opaque(left) + " == " + literal(static_cast<Type>(0 - static_cast<uint64_t>(left))));
 				program.check("+" + opaque(left) + " == " + literal(left));
@@ -249,6 +251,8 @@ public:
 		});
 		program.check("127i8 + 1i8 == -128i8 && 255u8 + 1u8 == 0u8 && 0u32 - 1u32 == 4294967295u32");
 		program.check("-7 / 2 == -3 && 7 / -2 == -3 && -7 / -2 == 3");
+		program.check("-7 % 2 == -1 && 7 % -2 == 1 && -7 % -2 == -1 && 7 % 2 == 1");
+		program.check("(-2147483647 - 1) % -1 == 0 && 7 % 4i64 == 3i64");
 		program.run();
 	}
 
@@ -370,6 +374,14 @@ public:
 		program.check("a == 10 && b == -3 && w == -33i64");
 		program.statement("s &= 4u8; s |= 3u8; s ^= 1u8; d += 1; d /= 2;");
 		program.check("s == 6u8 && d == 1.25");
+		program.statement("var i = -17; var j = 17i64; var k = 200u8; var m = -128i8;");
+		program.statement("i %= 5; j %= i; k %= 7u8; m %= -1i8;");
+		program.check("i == -2 && j == 1i64 && k == 4u8 && m == 0i8");
+		// シフト量は、左側と違う型でもよい。下位のビットだけを使う
+		program.statement("i = -3; j = 1i64; k = 129u8; m = -128i8; var n = 33u32;");
+		program.statement("i <<= n; j <<= 63u8; k >>= 7u64; m >>= 7u16;");
+		program.check("i == -6 && j == -9223372036854775807i64 - 1i64 && k == 1u8 && m == -1i8");
+		program.check("(i >>= 1u8) == -3 && i == -3 && (i %= 2) == -1");
 		program.check("(a += 1) == 11 && a == 11");
 		program.check("a++ == 11 && a == 12 && ++a == 13 && a-- == 13 && --a == 11 && (a) == 11");
 		program.statement("s = 255u8; s++;");
@@ -490,11 +502,14 @@ public:
 				? std::to_string(static_cast<double>(std::nextafter(static_cast<float>(minimum), -INFINITY))) : below;
 			cases.push_back("cast<" + name + ">(cast<float>(d(" + belowFloat + ")));");
 			cases.push_back(opaque(Type{ 5 }) + " / " + opaque(Type{ 0 }) + ";");
+			cases.push_back(opaque(Type{ 5 }) + " % " + opaque(Type{ 0 }) + ";");
 			if (std::is_signed_v<Type>) cases.push_back(opaque((Limits::min)()) + " / " + opaque(static_cast<Type>(-1)) + ";");
 		});
 		cases.push_back("var a = 1; a /= one() - 1;");
 		// 計算した結果を使わない場合と、値がコンパイル時に決まる場合も同じ
 		cases.push_back("1 / 0;");
+		cases.push_back("1 % 0;");
+		cases.push_back("var a = 1; a %= one() - 1;");
 		cases.push_back("cast<uint8>(258.0);");
 		cases.push_back("cast<int32>(1.0e10);");
 
