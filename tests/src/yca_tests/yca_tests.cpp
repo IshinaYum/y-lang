@@ -998,6 +998,7 @@ public:
 	TEST_METHOD(Literals)
 	{
 		assertSemantic("", "var a: int32 = 2147483647; a = -2147483648; var b: int8 = -128i8; var c: uint64 = 18446744073709551615u64; var d = -0u8;");
+		assertSemantic("", "var value: uint32 = 0x10cf0000u32;");
 		assertSemantic("", "var a: float = 3.14f32; var b: double = 1e308; var c: double = 123.; var d = 1e-400; var e = 300f32;");
 		assertSemantic("", "var a: string16 = \"a\"; var b: string8 = \"a\"u8; var c: string32 = \"a\"u32; var d: bool = true;");
 		for (const char* literal : { "2147483648", "-2147483649", "256u8", "128i8", "-129i8", "-1u8", "18446744073709551616u64", "99999999999999999999" }) {

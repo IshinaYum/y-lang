@@ -4,8 +4,10 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const Module = require("node:module");
+const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const { pathToFileURL } = require("node:url");
 
 const extensionRoot = path.join(__dirname, "..");
 const server = [
@@ -36,20 +38,31 @@ function tokenTypes(source, data) {
     return result;
 }
 
-test("文書の変更、診断、セマンティックトークン", { skip: !server && "yls.exe が未ビルド" }, async () => {
+test("文書の変更、診断、セマンティックトークン、ワークスペース", { skip: !server && "yls.exe が未ビルド" }, async () => {
     const handlers = {};
     const saved = new Map();
+    const messages = [];
+    const projectPaths = new Map();
+    const on = (name) => (handler) => { handlers[name] = handler; return { dispose() {} }; };
     let provider;
     const vscode = {
         window: {
             createOutputChannel: () => ({ append() {}, appendLine() {}, dispose() {} }),
-            showErrorMessage: (message) => { throw new Error(message); },
+            showErrorMessage: (message) => { messages.push(message); },
         },
         workspace: {
             textDocuments: [],
-            onDidOpenTextDocument: (handler) => { handlers.open = handler; return { dispose() {} }; },
-            onDidChangeTextDocument: (handler) => { handlers.change = handler; return { dispose() {} }; },
-            onDidCloseTextDocument: (handler) => { handlers.close = handler; return { dispose() {} }; },
+            workspaceFolders: [],
+            getConfiguration: (_section, uri) => ({ get: (_name, fallback) => projectPaths.get(uri.toString()) ?? fallback }),
+            onDidOpenTextDocument: on("open"),
+            onDidChangeTextDocument: on("change"),
+            onDidCloseTextDocument: on("close"),
+            onDidSaveTextDocument: on("save"),
+            onDidChangeWorkspaceFolders: on("folders"),
+            onDidChangeConfiguration: on("configuration"),
+            createFileSystemWatcher: () => ({
+                onDidCreate: on("fileCreate"), onDidChange: on("fileChange"), onDidDelete: on("fileDelete"), dispose() {},
+            }),
         },
         languages: {
             createDiagnosticCollection: () => ({
@@ -78,6 +91,17 @@ test("文書の変更、診断、セマンティックトークン", { skip: !se
     const uri = "file:///client-test.y";
     const document = { uri: vscode.Uri.parse(uri), languageId: "y-lang", version: 1, text: "package p; // 😀\n", getText() { return this.text; } };
     vscode.workspace.textDocuments.push(document);
+
+    // プロジェクトが 2 つあるワークスペースフォルダ
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "y-lang-")));
+    const fileUri = (...names) => pathToFileURL(path.join(root, ...names)).href
+        .replace(/^file:\/\/\/([A-Za-z]):/, (_match, drive) => `file:///${drive.toLowerCase()}%3A`);
+    for (const name of ["a", "b"]) {
+        fs.mkdirSync(path.join(root, name));
+        fs.writeFileSync(path.join(root, name, `${name}.y`), `package p; public func ${name}() { `);
+        fs.writeFileSync(path.join(root, `${name}.yproj`), JSON.stringify({ version: 1, sourceDirectories: [name], target: "dll" }));
+    }
+    const folder = { name: "root", uri: { scheme: "file", fsPath: root, toString: () => fileUri() } };
     try {
         await extension.activate({ extensionPath: extensionRoot, subscriptions: [] });
         await until(() => saved.has(uri));
@@ -105,8 +129,53 @@ test("文書の変更、診断、セマンティックトークン", { skip: !se
         assert.equal(saved.get(uri)[0].source, "yca");
 
         handlers.close(document);
-        assert.equal(saved.has(uri), false);
+        await until(() => saved.get(uri)?.length === 0);
+
+        // フォルダの追加。使うプロジェクトを決められないことを通知する
+        assert.deepEqual(messages, []);
+        vscode.workspace.workspaceFolders.push(folder);
+        handlers.folders({ added: [folder], removed: [] });
+        await until(() => messages.length > 0);
+        assert.match(messages[0], /projectPath/);
+
+        // 設定の変更。開いていないファイルの診断を表示し、対象から外れると消す
+        const count = (name) => saved.get(fileUri(name, `${name}.y`))?.length ?? 0;
+        projectPaths.set(fileUri(), "a.yproj");
+        handlers.configuration({ affectsConfiguration: () => true });
+        await until(() => count("a") > 0 && count("b") === 0);
+        projectPaths.set(fileUri(), "b.yproj");
+        handlers.configuration({ affectsConfiguration: () => true });
+        await until(() => count("a") === 0 && count("b") > 0);
+
+        // 保存。ディスクの内容を読み直す。閉じても、残っている誤りの診断は消えない
+        const inside = { uri: vscode.Uri.parse(fileUri("b", "b.y")), languageId: "y-lang", version: 1, getText: () => "package p;" };
+        handlers.open(inside);
+        await until(() => count("b") === 0);
+        fs.writeFileSync(path.join(root, "b", "other.y"), "package p; public func c() { ");
+        handlers.save(inside);
+        await until(() => saved.get(fileUri("b", "other.y"))?.length > 0);
+        handlers.close(inside);
+        await until(() => count("b") > 0);
+
+        // エディターの外での変更、削除、ディレクトリの追加
+        const fileEvent = (...names) => ({ scheme: "file", path: `/${names.join("/")}`, fsPath: path.join(root, ...names), toString: () => fileUri(...names) });
+        fs.writeFileSync(path.join(root, "b", "b.y"), "package p;");
+        handlers.fileChange(fileEvent("b", "b.y"));
+        await until(() => count("b") === 0);
+        fs.rmSync(path.join(root, "b", "other.y"));
+        handlers.fileDelete(fileEvent("b", "other.y"));
+        await until(() => saved.get(fileUri("b", "other.y"))?.length === 0);
+        fs.mkdirSync(path.join(root, "b", "sub"));
+        fs.writeFileSync(path.join(root, "b", "sub", "c.y"), "package p; public func c() { ");
+        await handlers.fileCreate(fileEvent("b", "sub"));
+        await until(() => saved.get(fileUri("b", "sub", "c.y"))?.length > 0);
+
+        vscode.workspace.workspaceFolders.pop();
+        handlers.folders({ added: [], removed: [folder] });
+        await until(() => saved.get(fileUri("b", "sub", "c.y")).length === 0);
+        assert.equal(messages.length, 1);
     } finally {
         await extension.deactivate();
+        fs.rmSync(root, { recursive: true, force: true });
     }
 });

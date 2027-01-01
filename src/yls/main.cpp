@@ -1,17 +1,25 @@
 // main.cpp : yls の LSP 標準入出力サーバー
 #include "pch.h"
+#include "workspace.h"
 #include "yca.h"
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <fcntl.h>
 #include <io.h>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -194,59 +202,655 @@ Value legend()
 	Value v = Value::record(), types = Value::list(), modifiers = Value::list(); for (const char* name : { "comment", "keyword", "type", "number", "string", "operator", "namespace", "class", "struct", "interface", "enum", "function", "method", "property", "enumMember", "variable", "parameter" }) types.array.push_back(Value::text(name)); for (const char* name : { "declaration", "readonly", "static" }) modifiers.array.push_back(Value::text(name)); v.object["tokenTypes"] = std::move(types); v.object["tokenModifiers"] = std::move(modifiers); return v;
 }
 
+/// <summary>entrypoint がないエラーの診断コード（docs/specs/errors.md）。</summary>
+constexpr uint32_t missingEntrypointCode = 0x00030002;
+
+/// <summary>待ち時間の計算に使う時計。</summary>
+using Clock = std::chrono::steady_clock;
+
+/// <summary>変更を受け取ってから解析を始めるまでの時間。その間の変更は、まとめて解析する。</summary>
+constexpr std::chrono::milliseconds analysisDelay(200);
+
+/// <summary>受信用のスレッドから解析用のスレッドへ、メッセージを渡すキュー。</summary>
+class MessageQueue {
+public:
+	/// <summary>メッセージを追加する。</summary>
+	void push(Value message)
+	{
+		{
+			const std::lock_guard lock(mutex_);
+			messages_.push_back(std::move(message));
+		}
+		changed_.notify_one();
+	}
+
+	/// <summary>受信の終わりを伝える。</summary>
+	void close()
+	{
+		{
+			const std::lock_guard lock(mutex_);
+			isClosed_ = true;
+		}
+		changed_.notify_one();
+	}
+
+	/// <summary>届いているメッセージをすべて取り出す。無い場合は、届くか deadline を過ぎるまで待つ。</summary>
+	/// <param name="deadline">待つ期限。無い場合は、届くまで待つ。</param>
+	/// <param name="messages">取り出したメッセージ。期限を過ぎた場合は空。</param>
+	/// <returns>受信が終わり、残りのメッセージも無い場合は false。</returns>
+	bool take(const std::optional<Clock::time_point>& deadline, std::deque<Value>& messages)
+	{
+		messages.clear();
+		std::unique_lock lock(mutex_);
+		const auto isReady = [&] { return isClosed_ || !messages_.empty(); };
+		if (deadline) changed_.wait_until(lock, *deadline, isReady);
+		else changed_.wait(lock, isReady);
+		if (messages_.empty()) return !isClosed_;
+		messages.swap(messages_);
+		return true;
+	}
+
+private:
+	std::mutex mutex_;
+	std::condition_variable changed_;
+	std::deque<Value> messages_;
+	bool isClosed_ = false;
+};
+
 /// <summary>開いている文書。</summary>
-struct Document { std::string uri, text; int64_t version = 0; };
+struct Document {
+	/// <summary>エディターから受け取った URI。</summary>
+	std::string uri;
+	/// <summary>最新の全文。</summary>
+	std::string text;
+	/// <summary>版の番号。</summary>
+	int64_t version = 0;
+	/// <summary>ファイルの pathKey。ファイルではない場合は URI。</summary>
+	std::wstring key;
+	/// <summary>ディスク上のファイルを指す文書かどうか。</summary>
+	bool isFile = false;
+};
+
 /// <summary>yca の解析器を解放する。</summary>
 struct Releaser { /// <summary>解放する。</summary>
 	void operator()(yca::IAnalyzer* a) const noexcept { if (a) a->release(); } };
 
-/// <summary>開いている文書を同じコンパイル単位で解析する LSP セッション。</summary>
+/// <summary>コンパイル単位に渡すソース。</summary>
+struct Input {
+	/// <summary>文書の key と同じ形の値。</summary>
+	std::wstring key;
+	/// <summary>診断の通知に使う URI。</summary>
+	std::string uri;
+	/// <summary>内容。</summary>
+	std::string_view text;
+};
+
+/// <summary>コンパイル単位と、最後の解析の結果。</summary>
+struct Unit {
+	/// <summary>ソースの URI。yca のソース番号の順に並ぶ。</summary>
+	std::vector<std::string> uris;
+	/// <summary>ソースの key に対応する、yca のソース番号。</summary>
+	std::map<std::wstring, uint32_t> indexes;
+	/// <summary>ソースごとの LSP の診断。</summary>
+	std::vector<Value> diagnostics;
+	/// <summary>entrypoint がないエラーの LSP の診断。無い場合は null。</summary>
+	Value missingEntrypoint;
+	/// <summary>解析結果を所有する解析器。</summary>
+	std::unique_ptr<yca::IAnalyzer, Releaser> analyzer;
+	/// <summary>解析結果。解析に失敗した場合は nullptr。</summary>
+	const yca::IResult* result = nullptr;
+	/// <summary>解析した後、まだ診断を通知していないかどうか。</summary>
+	bool isFresh = false;
+};
+
+/// <summary>ワークスペースフォルダと、そのコンパイル単位。</summary>
+struct FolderState {
+	/// <summary>エディターから受け取った URI。</summary>
+	std::string uri;
+	/// <summary>設定と入力。</summary>
+	yls::Folder folder;
+	/// <summary>コンパイル単位。</summary>
+	Unit unit;
+	/// <summary>最後に通知した設定エラー。エラーが無い場合は空。</summary>
+	std::string notifiedError;
+	/// <summary>ディスクから読み直す必要があるかどうか。変わっていた場合だけ解析する。</summary>
+	bool needsReload = false;
+	/// <summary>ディスクの変更が無くても、解析する必要があるかどうか。</summary>
+	bool needsAnalysis = false;
+};
+
+/// <summary>解析が終わるまで応答を待たせている、セマンティックトークンの要求。</summary>
+struct TokenRequest {
+	/// <summary>JSON-RPC の id。</summary>
+	Value id;
+	/// <summary>文書の URI。</summary>
+	std::string uri;
+};
+
+/// <summary>最後に通知した診断。</summary>
+struct Published {
+	/// <summary>通知した URI。</summary>
+	std::string uri;
+	/// <summary>診断の JSON。</summary>
+	std::string diagnostics;
+};
+
+/// <summary>ワークスペースフォルダと開いている文書を解析する LSP セッション。</summary>
+/// <remarks>解析用のスレッドだけで使う。標準出力への送信も、このクラスだけが行う。</remarks>
 class Server {
 public:
+	/// <summary>exit を受けるか受信が終わるまで、メッセージの処理と解析を続ける。</summary>
+	/// <returns>shutdown を受けていた場合は true。</returns>
+	bool run(MessageQueue& queue)
+	{
+		std::deque<Value> messages;
+		while (queue.take(deadline_, messages)) {
+			for (const Value& message : messages) {
+				try {
+					if (!handle(message)) return shutdown_;
+				} catch (const std::exception& e) {
+					std::fprintf(stderr, "yls: %s\n", e.what());
+				}
+			}
+			if (deadline_ && *deadline_ <= Clock::now()) advance();
+		}
+		return shutdown_;
+	}
+private:
 	/// <summary>JSON-RPC メッセージを処理する。exit は false を返す。</summary>
 	bool handle(const Value& message)
 	{
-		std::string method(message.at("method").asText()); const Value& id = message.at("id"); const Value& params = message.at("params");
-		if (method == "initialize") { Value capabilities = Value::record(); capabilities.object["positionEncoding"] = Value::text("utf-16"); capabilities.object["textDocumentSync"] = Value::integer(1); Value semantic = Value::record(); semantic.object["legend"] = legend(); semantic.object["full"] = Value::flag(true); capabilities.object["semanticTokensProvider"] = std::move(semantic); Value result = Value::record(); result.object["capabilities"] = std::move(capabilities); respond(id, std::move(result)); initialized_ = true; return true; }
-		if (method == "shutdown") { respond(id, {}); shutdown_ = true; return true; }
+		const std::string method(message.at("method").asText());
+		const Value& id = message.at("id");
+		const Value& params = message.at("params");
+		if (method == "initialize") {
+			initialize(id, params);
+			return true;
+		}
+		if (method == "shutdown") {
+			// 終了する場合は、残りの解析をしない
+			deadline_.reset();
+			for (const TokenRequest& request : tokenRequests_) respond(request.id, {});
+			tokenRequests_.clear();
+			respond(id, {});
+			shutdown_ = true;
+			return true;
+		}
 		if (method == "exit") return false;
-		if (!initialized_ || shutdown_) { if (id.type != Value::Type::Null) respondError(id, -32002, "Server is not initialized"); return true; }
-		if (method == "textDocument/didOpen") { const Value& doc = params.at("textDocument"); std::string uri(doc.at("uri").asText()); if (uri.empty()) return true; size_t index = find(uri); Document value{ uri, std::string(doc.at("text").asText()), doc.at("version").number }; if (index == documents_.size()) documents_.push_back(std::move(value)); else documents_[index] = std::move(value); analyze(); return true; }
-		if (method == "textDocument/didChange") { const Value& doc = params.at("textDocument"); size_t index = find(doc.at("uri").asText()); if (index == documents_.size()) return true; const Value& changes = params.at("contentChanges"); if (changes.type != Value::Type::Array || changes.array.empty()) return true; for (const Value& change : changes.array) if (change.at("range").type != Value::Type::Null) return true; documents_[index].text = std::string(changes.array.back().at("text").asText()); documents_[index].version = doc.at("version").number; analyze(); return true; }
-		if (method == "textDocument/didClose") { std::string uri(params.at("textDocument").at("uri").asText()); size_t index = find(uri); if (index == documents_.size()) return true; documents_.erase(documents_.begin() + index); publish(uri, Value::list()); analyze(); return true; }
-		if (method == "textDocument/semanticTokens/full") { size_t index = find(params.at("textDocument").at("uri").asText()); if (index == documents_.size()) { respond(id, {}); return true; } Value result = Value::record(); result.object["data"] = tokens(index); respond(id, std::move(result)); return true; }
-		if (id.type != Value::Type::Null) respondError(id, -32601, "Method not found"); return true;
+		if (!initialized_ || shutdown_) {
+			if (id.type != Value::Type::Null) respondError(id, -32002, "Server is not initialized");
+			return true;
+		}
+		if (method == "initialized") schedule();
+		else if (method == "textDocument/didOpen") open(params.at("textDocument"));
+		else if (method == "textDocument/didChange") change(params);
+		else if (method == "textDocument/didSave") save(params.at("textDocument").at("uri").asText());
+		else if (method == "textDocument/didClose") close(params.at("textDocument").at("uri").asText());
+		else if (method == "workspace/didChangeWorkspaceFolders") changeFolders(params.at("event"));
+		else if (method == "workspace/didChangeConfiguration") changeConfiguration(params.at("settings"));
+		else if (method == "workspace/didChangeWatchedFiles") changeFiles(params.at("changes"));
+		else if (method == "textDocument/semanticTokens/full") requestTokens(id, params.at("textDocument").at("uri").asText());
+		else if (id.type != Value::Type::Null) respondError(id, -32601, "Method not found");
+		return true;
 	}
-	/// <summary>shutdown を受けたか返す。</summary>
-	bool shutdown() const { return shutdown_; }
-private:
+	/// <summary>initialize に応答し、ワークスペースフォルダを記録する。解析は initialized で始める。</summary>
+	void initialize(const Value& id, const Value& params)
+	{
+		projectPaths_ = params.at("initializationOptions").at("projectPaths");
+		const Value& folders = params.at("workspaceFolders");
+		if (folders.type == Value::Type::Array) {
+			for (const Value& folder : folders.array) addFolder(folder.at("uri").asText());
+		} else {
+			addFolder(params.at("rootUri").asText());
+		}
+
+		Value semantic = Value::record();
+		semantic.object["legend"] = legend();
+		semantic.object["full"] = Value::flag(true);
+		Value folderSupport = Value::record();
+		folderSupport.object["supported"] = Value::flag(true);
+		folderSupport.object["changeNotifications"] = Value::flag(true);
+		Value workspace = Value::record();
+		workspace.object["workspaceFolders"] = std::move(folderSupport);
+		Value capabilities = Value::record();
+		capabilities.object["positionEncoding"] = Value::text("utf-16");
+		capabilities.object["textDocumentSync"] = Value::integer(1);
+		capabilities.object["semanticTokensProvider"] = std::move(semantic);
+		capabilities.object["workspace"] = std::move(workspace);
+		Value result = Value::record();
+		result.object["capabilities"] = std::move(capabilities);
+		respond(id, std::move(result));
+		initialized_ = true;
+	}
+
+	/// <summary>文書を開く。</summary>
+	void open(const Value& value)
+	{
+		Document document;
+		document.uri = value.at("uri").asText();
+		document.text = value.at("text").asText();
+		document.version = value.at("version").number;
+		if (document.uri.empty()) return;
+		const std::optional<std::wstring> path = yls::pathFromUri(document.uri);
+		document.isFile = path.has_value();
+		document.key = path ? yls::pathKey(*path) : yls::toWide(document.uri);
+		const std::wstring key = document.key;
+		const size_t index = find(document.uri);
+		if (index == documents_.size()) documents_.push_back(std::move(document));
+		else documents_[index] = std::move(document);
+		refresh(key, true);
+		changedDocuments_.insert(key);
+	}
+
+	/// <summary>文書の全文を置き換える。</summary>
+	void change(const Value& params)
+	{
+		const Value& value = params.at("textDocument");
+		const size_t index = find(value.at("uri").asText());
+		if (index == documents_.size()) return;
+		const Value& changes = params.at("contentChanges");
+		if (changes.type != Value::Type::Array || changes.array.empty()) return;
+		for (const Value& change : changes.array) if (change.at("range").type != Value::Type::Null) return;
+		documents_[index].text = std::string(changes.array.back().at("text").asText());
+		documents_[index].version = value.at("version").number;
+		refresh(documents_[index].key, false);
+		changedDocuments_.insert(documents_[index].key);
+	}
+
+	/// <summary>保存された文書を含むフォルダを読み直す。</summary>
+	void save(std::string_view uri)
+	{
+		const size_t index = find(uri);
+		if (index == documents_.size()) return;
+		const std::wstring& key = documents_[index].key;
+		for (const auto& state : folders_) {
+			if (state->unit.indexes.contains(key) || yls::isWithin(key, state->folder.key())) state->needsReload = true;
+		}
+		schedule();
+	}
+
+	/// <summary>監視で見つかったファイルの変更を反映する。</summary>
+	void changeFiles(const Value& changes)
+	{
+		constexpr int64_t deleted = 3;
+		for (const Value& change : changes.array) {
+			const std::optional<std::wstring> path = yls::pathFromUri(change.at("uri").asText());
+			if (!path) continue;
+			const std::wstring key = yls::pathKey(*path);
+			for (const auto& state : folders_) {
+				if (state->needsReload || !state->folder.isAffectedBy(key, change.at("type").number == deleted)) continue;
+				state->needsReload = true;
+				schedule();
+			}
+		}
+	}
+
+	/// <summary>文書を閉じる。フォルダの入力の場合は、ディスクの内容で解析を続ける。</summary>
+	void close(std::string_view uri)
+	{
+		const size_t index = find(uri);
+		if (index == documents_.size()) return;
+		const std::wstring key = documents_[index].key;
+		documents_.erase(documents_.begin() + index);
+		refresh(key, true);
+	}
+
+	/// <summary>ワークスペースフォルダの追加と削除を反映する。</summary>
+	void changeFolders(const Value& event)
+	{
+		for (const Value& removed : event.at("removed").array) {
+			const std::string_view uri = removed.at("uri").asText();
+			std::erase_if(folders_, [&](const std::unique_ptr<FolderState>& state) { return state->uri == uri; });
+		}
+		for (const Value& added : event.at("added").array) {
+			addFolder(added.at("uri").asText());
+		}
+		schedule();
+	}
+
+	/// <summary>設定 y-lang.projectPath の変更を反映する。</summary>
+	void changeConfiguration(const Value& settings)
+	{
+		projectPaths_ = settings.at("projectPaths");
+		for (const auto& state : folders_) {
+			if (state->folder.setProjectPath(projectPath(state->uri))) state->needsReload = true;
+		}
+		schedule();
+	}
+
+	/// <summary>フォルダに指定された y-lang.projectPath の値を返す。無い場合は空。</summary>
+	std::wstring projectPath(std::string_view uri) const { return yls::toWide(projectPaths_.at(uri).asText()); }
+
+	/// <summary>ワークスペースフォルダを追加する。ファイルではない URI と、追加済みの場合は何もしない。</summary>
+	void addFolder(std::string_view uri)
+	{
+		const std::optional<std::wstring> path = yls::pathFromUri(uri);
+		if (!path || std::any_of(folders_.begin(), folders_.end(), [&](const auto& state) { return state->uri == uri; })) return;
+		folders_.push_back(std::make_unique<FolderState>(FolderState{ std::string(uri), yls::Folder(*path, projectPath(uri)), {}, {}, true, true }));
+	}
+
 	/// <summary>URI の文書番号を返す。無い場合は文書数。</summary>
 	size_t find(std::string_view uri) const { for (size_t i = 0; i < documents_.size(); ++i) if (documents_[i].uri == uri) return i; return documents_.size(); }
-	/// <summary>全ソースを yca で解析し、診断を送る。</summary>
-	void analyze()
+
+	/// <summary>key の文書を返す。開いていない場合は nullptr。</summary>
+	const Document* findOpen(const std::wstring& key) const
 	{
-		analyzer_.reset(); result_ = nullptr; yca::Options options; options.continueOnSyntaxError = 1; yca::IAnalyzer* created = nullptr; if (ycaCreateAnalyzer(YCA_API_VERSION, &options, &created) != yca::Status::Ok) return; analyzer_.reset(created);
-		for (const Document& doc : documents_) { if (doc.uri.size() > UINT32_MAX || doc.text.size() > UINT32_MAX || analyzer_->addSource(doc.uri.data(), static_cast<uint32_t>(doc.uri.size()), doc.text.data(), static_cast<uint32_t>(doc.text.size())) != yca::Status::Ok) return; }
-		if (analyzer_->analyze(&result_) != yca::Status::Ok) return; const yca::Diagnostic* diagnostics = nullptr; uint32_t count = 0; if (result_->getDiagnostics(&diagnostics, &count) != yca::Status::Ok) return;
-		std::vector<Value> all(documents_.size(), Value::list());
-		for (uint32_t i = 0; i < count; ++i) { const auto& d = diagnostics[i]; if (d.sourceIndex >= documents_.size()) continue; Value v = Value::record(); uint32_t line = d.line ? d.line - 1 : 0, column = diagnosticColumn(documents_[d.sourceIndex].text, d.line, d.column); v.object["range"] = range(line, column, 1); v.object["severity"] = Value::integer(d.severity == yca::Severity::Warning ? 2 : 1); v.object["code"] = Value::integer(d.code); v.object["source"] = Value::text("yca"); v.object["message"] = Value::text(std::string(d.message, d.messageLength)); all[d.sourceIndex].array.push_back(std::move(v)); }
-		for (size_t i = 0; i < documents_.size(); ++i) publish(documents_[i].uri, std::move(all[i]));
+		const auto it = std::find_if(documents_.begin(), documents_.end(), [&](const Document& document) { return document.key == key; });
+		return it == documents_.end() ? nullptr : &*it;
 	}
+
+	/// <summary>ソースを解析対象に含むフォルダのうち、そのソースを含む最も内側のフォルダのコンパイル単位を返す。無い場合は nullptr。</summary>
+	const Unit* folderUnit(const std::wstring& key) const
+	{
+		const Unit* result = nullptr;
+		size_t depth = 0;
+		for (const auto& state : folders_) {
+			if (!state->unit.indexes.contains(key)) continue;
+			// プロジェクトは、フォルダの外のソースを含むことがある
+			const size_t current = yls::isWithin(key, state->folder.key()) ? state->folder.key().size() : 0;
+			if (!result || current > depth) {
+				result = &state->unit;
+				depth = current;
+			}
+		}
+		return result;
+	}
+
+	/// <summary>文書の診断とトークンに使うコンパイル単位を返す。無い場合は nullptr。</summary>
+	const Unit* ownerOf(const std::wstring& key) const
+	{
+		if (const Unit* const unit = folderUnit(key)) return unit;
+		const auto it = looseUnits_.find(key);
+		return it == looseUnits_.end() ? nullptr : &it->second;
+	}
+
+	/// <summary>解析を予約する。予約済みの場合は、その時刻にまとめて解析する。</summary>
+	void schedule()
+	{
+		const Clock::time_point now = Clock::now();
+		// 解析を始めた後の変更は、新しく待ち直す
+		if (!deadline_ || *deadline_ <= now) deadline_ = now + analysisDelay;
+	}
+
+	/// <summary>コンパイル単位を 1 つ解析する。すべて最新になった場合は、結果を公開する。</summary>
+	/// <remarks>
+	/// 1 つずつ解析するのは、間に届いた変更を先に反映するため。変更された単位は解析し直してから公開するので、
+	/// 古い内容の解析結果は公開しない。
+	/// </remarks>
+	void advance()
+	{
+		try {
+			if (analyzeNext()) return;
+			publish();
+		} catch (const std::exception& e) {
+			std::fprintf(stderr, "yls: %s\n", e.what());
+			if (hasWork()) return;
+		}
+		deadline_.reset();
+		const std::vector<TokenRequest> requests = std::exchange(tokenRequests_, {});
+		for (const TokenRequest& request : requests) respondTokens(request.id, request.uri);
+	}
+
+	/// <summary>解析が必要なフォルダがあるかどうかを返す。</summary>
+	bool hasWork() const
+	{
+		return std::any_of(folders_.begin(), folders_.end(), [](const auto& state) { return state->needsReload || state->needsAnalysis; });
+	}
+
+	/// <summary>解析が必要なコンパイル単位を 1 つ処理する。無い場合は false を返す。</summary>
+	bool analyzeNext()
+	{
+		for (const auto& state : folders_) {
+			if (!state->needsReload && !state->needsAnalysis) continue;
+			// 失敗した場合に繰り返さないように、先に消す
+			const bool needsReload = std::exchange(state->needsReload, false);
+			bool needsAnalysis = std::exchange(state->needsAnalysis, false);
+			if ((needsReload || state->folder.isStale()) && reload(*state)) needsAnalysis = true;
+			if (needsAnalysis) analyzeFolder(*state);
+			return true;
+		}
+		// どの文書を 1 件ずつ解析するかは、すべてのフォルダの入力が決まってから判断する
+		return analyzeLooseUnit();
+	}
+
+	/// <summary>文書の変更に影響されるコンパイル単位の解析を予約する。</summary>
+	/// <param name="key">開いた、変更した、または閉じた文書。</param>
+	/// <param name="fromDisk">フォルダの設定と入力も、ディスクから読み直す場合は true。</param>
+	void refresh(const std::wstring& key, bool fromDisk)
+	{
+		for (const auto& state : folders_) {
+			const bool isInput = state->unit.indexes.contains(key);
+			const bool isInside = yls::isWithin(key, state->folder.key());
+			if (fromDisk && (isInput || isInside)) state->needsReload = true;
+			// 設定を読み込めていないフォルダでは、開いている文書が入力になる
+			if (isInput || (isInside && !state->folder.settings())) state->needsAnalysis = true;
+		}
+		schedule();
+	}
+
+	/// <summary>フォルダを読み直す。設定エラーは、前に通知した内容と違う場合だけ通知する。</summary>
+	/// <returns>解析結果に影響する変更があった場合は true。</returns>
+	static bool reload(FolderState& state)
+	{
+		auto [error, isChanged] = state.folder.reload();
+		if (!error.empty() && error != state.notifiedError) {
+			Value params = Value::record();
+			params.object["type"] = Value::integer(1);
+			params.object["message"] = Value::text(error);
+			notify("window/showMessage", std::move(params));
+		}
+		state.notifiedError = std::move(error);
+		return isChanged;
+	}
+
+	/// <summary>フォルダのコンパイル単位を解析する。開いている文書は、ディスクより優先する。</summary>
+	void analyzeFolder(FolderState& state)
+	{
+		std::vector<Input> inputs;
+		const yls::Settings* const settings = state.folder.settings();
+		if (!settings) {
+			// 設定を一度も読み込めていない場合は、フォルダの開いている文書だけを既定値で解析する
+			for (const Document& document : documents_) {
+				if (document.isFile && yls::isWithin(document.key, state.folder.key())) inputs.push_back({ document.key, document.uri, document.text });
+			}
+			analyze(state.unit, inputs, yls::Settings{});
+			return;
+		}
+		for (const yls::SourceFile& source : settings->sources) {
+			const Document* const document = findOpen(source.key);
+			if (document) inputs.push_back({ source.key, document->uri, document->text });
+			else inputs.push_back({ source.key, yls::uriFromPath(source.path), *source.text });
+		}
+		analyze(state.unit, inputs, *settings);
+	}
+
+	/// <summary>どのフォルダの解析対象でもない文書のうち、解析が必要なものを 1 件解析する。無い場合は false を返す。</summary>
+	bool analyzeLooseUnit()
+	{
+		std::erase_if(looseUnits_, [&](const auto& item) { return !findOpen(item.first) || folderUnit(item.first); });
+		for (const Document& document : documents_) {
+			if (folderUnit(document.key)) continue;
+			const auto [it, isNew] = looseUnits_.try_emplace(document.key);
+			const bool isChanged = changedDocuments_.erase(document.key) != 0;
+			if (!isNew && !isChanged) continue;
+			analyze(it->second, { { document.key, document.uri, document.text } }, yls::Settings{});
+			return true;
+		}
+		changedDocuments_.clear();
+		return false;
+	}
+
+	/// <summary>コンパイル単位を解析し、結果を unit に保存する。失敗した場合は、診断の無い状態にしてログに書く。</summary>
+	static void analyze(Unit& unit, const std::vector<Input>& inputs, const yls::Settings& settings)
+	{
+		unit = Unit{};
+		unit.isFresh = true;
+		for (const Input& input : inputs) {
+			unit.indexes.emplace(input.key, static_cast<uint32_t>(unit.uris.size()));
+			unit.uris.push_back(input.uri);
+			unit.diagnostics.push_back(Value::list());
+		}
+		if (inputs.empty()) return;
+		try {
+			analyzeInputs(unit, inputs, settings);
+		} catch (const std::exception& e) {
+			// 他のコンパイル単位の解析は続ける
+			std::fprintf(stderr, "yls: %s\n", e.what());
+		}
+	}
+
+	/// <summary>1 件以上のソースを解析し、診断と解析結果を unit に保存する。失敗した場合は例外を投げる。</summary>
+	static void analyzeInputs(Unit& unit, const std::vector<Input>& inputs, const yls::Settings& settings)
+	{
+		yca::Options options = settings.options.analysis;
+		options.continueOnSyntaxError = 1;
+		// プロジェクトが無い場合は、DLL 用のソースかどうかを判断できない
+		options.requireEntrypoint = !settings.project.empty() && settings.options.target == yc::Target::Exe ? 1 : 0;
+		yca::IAnalyzer* created = nullptr;
+		check(ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
+		unit.analyzer.reset(created);
+		for (const yls::Reference& reference : settings.references) {
+			check(created->addReference(reference.name.data(), static_cast<uint32_t>(reference.name.size()), reference.metadata.data(), static_cast<uint32_t>(reference.metadata.size())));
+		}
+		for (const Input& input : inputs) {
+			if (input.uri.size() > UINT32_MAX || input.text.size() > UINT32_MAX) throw std::runtime_error("source is too large");
+			check(created->addSource(input.uri.data(), static_cast<uint32_t>(input.uri.size()), input.text.data(), static_cast<uint32_t>(input.text.size())));
+		}
+		const yca::IResult* result = nullptr;
+		check(created->analyze(&result));
+		const yca::Diagnostic* diagnostics = nullptr;
+		uint32_t count = 0;
+		check(result->getDiagnostics(&diagnostics, &count));
+		unit.result = result;
+
+		for (uint32_t i = 0; i < count; ++i) {
+			const yca::Diagnostic& diagnostic = diagnostics[i];
+			if (diagnostic.sourceIndex >= inputs.size()) continue;
+			bool isWarning = diagnostic.severity == yca::Severity::Warning;
+			if (isWarning && !yc::isWarningEnabled(settings.options, diagnostic.code)) continue;
+			if (settings.options.warningsAsErrors) isWarning = false;
+			// entrypoint がないエラーには、ソース上の位置が無い
+			const bool isMissingEntrypoint = diagnostic.code == missingEntrypointCode;
+			const uint32_t line = isMissingEntrypoint || diagnostic.line == 0 ? 0 : diagnostic.line - 1;
+			const uint32_t column = isMissingEntrypoint ? 0 : diagnosticColumn(inputs[diagnostic.sourceIndex].text, diagnostic.line, diagnostic.column);
+			Value value = Value::record();
+			value.object["range"] = range(line, column, 1);
+			value.object["severity"] = Value::integer(isWarning ? 2 : 1);
+			value.object["code"] = Value::integer(diagnostic.code);
+			value.object["source"] = Value::text("yca");
+			value.object["message"] = Value::text(std::string(diagnostic.message, diagnostic.messageLength));
+			if (isMissingEntrypoint) unit.missingEntrypoint = std::move(value);
+			else unit.diagnostics[diagnostic.sourceIndex].array.push_back(std::move(value));
+		}
+	}
+
+	/// <summary>yca の呼び出しが成功したことを確認する。失敗した場合は例外を投げる。</summary>
+	static void check(yca::Status status)
+	{
+		if (status != yca::Status::Ok) throw std::runtime_error("yca status " + std::to_string(static_cast<int32_t>(status)));
+	}
+
+	/// <summary>変わった診断を通知し、対象から外れた文書の診断を消す。</summary>
+	/// <remarks>解析した開いている文書には、内容が同じでも通知する。エディターがトークンの更新を知るため。</remarks>
+	void publish()
+	{
+		std::map<std::wstring, Published> next;
+		std::vector<std::pair<std::wstring, const Document*>> targets;
+		const auto add = [&](const std::wstring& key, const std::string& uri, const Value& diagnostics, bool isFresh) {
+			const Document* const document = findOpen(key);
+			if (!document && diagnostics.array.empty()) return;
+			std::string body;
+			write(body, diagnostics);
+			const auto previous = published_.find(key);
+			const bool isSame = previous != published_.end() && previous->second.uri == uri && previous->second.diagnostics == body;
+			if (!next.try_emplace(key, Published{ uri, std::move(body) }).second) return;
+			if (!isSame || (document && isFresh)) targets.emplace_back(key, document);
+		};
+		std::map<std::wstring, Value> bodies;
+		const auto addUnit = [&](const Unit& unit) {
+			for (const auto& [key, index] : unit.indexes) {
+				if (ownerOf(key) != &unit) continue;
+				bodies[key] = unit.diagnostics[index];
+				add(key, unit.uris[index], unit.diagnostics[index], unit.isFresh);
+			}
+		};
+		for (const auto& state : folders_) addUnit(state->unit);
+		for (const auto& [key, unit] : looseUnits_) addUnit(unit);
+		for (const auto& state : folders_) {
+			if (state->unit.missingEntrypoint.type == Value::Type::Null) continue;
+			const std::wstring& project = state->folder.settings()->project;
+			const std::wstring key = yls::pathKey(project);
+			Value diagnostics = Value::list();
+			diagnostics.array.push_back(state->unit.missingEntrypoint);
+			bodies.try_emplace(key, diagnostics);
+			add(key, yls::uriFromPath(project), diagnostics, false);
+		}
+
+		for (const auto& [key, previous] : published_) {
+			const auto it = next.find(key);
+			if (it == next.end() || it->second.uri != previous.uri) send(previous.uri, Value::list(), nullptr);
+		}
+		for (const auto& [key, document] : targets) send(next.at(key).uri, std::move(bodies.at(key)), document);
+		published_ = std::move(next);
+		for (const auto& state : folders_) state->unit.isFresh = false;
+		for (auto& [key, unit] : looseUnits_) unit.isFresh = false;
+	}
+
 	/// <summary>診断を通知する。</summary>
-	void publish(const std::string& uri, Value diagnostics)
+	/// <param name="uri">対象の URI。</param>
+	/// <param name="diagnostics">診断の一覧。</param>
+	/// <param name="document">開いている場合の文書。開いていない場合は nullptr。</param>
+	static void send(const std::string& uri, Value diagnostics, const Document* document)
 	{
-		Value params = Value::record(); params.object["uri"] = Value::text(uri); params.object["diagnostics"] = std::move(diagnostics); size_t index = find(uri); if (index < documents_.size()) params.object["version"] = Value::integer(documents_[index].version); notify("textDocument/publishDiagnostics", std::move(params));
+		Value params = Value::record();
+		params.object["uri"] = Value::text(uri);
+		params.object["diagnostics"] = std::move(diagnostics);
+		if (document) params.object["version"] = Value::integer(document->version);
+		notify("textDocument/publishDiagnostics", std::move(params));
 	}
-	/// <summary>トークンを行単位に分割し、UTF-16 の差分形式にする。</summary>
-	Value tokens(size_t index) const
+
+	/// <summary>セマンティックトークンの要求を受ける。解析の予定がある場合は、終わってから応答する。</summary>
+	void requestTokens(const Value& id, std::string_view uri)
 	{
-		Value data = Value::list(); if (!result_) return data; const yca::Token* items = nullptr; uint32_t count = 0; if (result_->getTokens(static_cast<uint32_t>(index), &items, &count) != yca::Status::Ok) return data; std::string_view source = documents_[index].text; uint32_t previousLine = 0, previousColumn = 0;
+		if (deadline_) tokenRequests_.push_back({ id, std::string(uri) });
+		else respondTokens(id, uri);
+	}
+
+	/// <summary>最後に公開した解析結果で、セマンティックトークンの要求に応答する。</summary>
+	void respondTokens(const Value& id, std::string_view uri) const
+	{
+		const size_t index = find(uri);
+		if (index == documents_.size()) {
+			respond(id, {});
+			return;
+		}
+		Value result = Value::record();
+		result.object["data"] = tokens(documents_[index]);
+		respond(id, std::move(result));
+	}
+
+	/// <summary>トークンを行単位に分割し、UTF-16 の差分形式にする。</summary>
+	Value tokens(const Document& document) const
+	{
+		const Unit* const unit = ownerOf(document.key);
+		Value data = Value::list(); if (!unit || !unit->result) return data; const yca::Token* items = nullptr; uint32_t count = 0; if (unit->result->getTokens(unit->indexes.at(document.key), &items, &count) != yca::Status::Ok) return data; std::string_view source = document.text; uint32_t previousLine = 0, previousColumn = 0;
 		for (uint32_t i = 0; i < count; ++i) { int type = tokenType(items[i].kind); if (type < 0 || items[i].offset > source.size() || items[i].length > source.size() - items[i].offset) continue; size_t offset = items[i].offset, end = offset + items[i].length; while (offset < end) { while (offset < end && (source[offset] == '\r' || source[offset] == '\n')) { if (source[offset] == '\r' && offset + 1 < end && source[offset + 1] == '\n') ++offset; ++offset; } if (offset == end) break; size_t start = offset; while (offset < end && source[offset] != '\r' && source[offset] != '\n') offset += decode(source, offset).second; auto [line, column] = position(source, start); uint32_t length = position(source, offset).second - column; if (!length) continue; uint32_t deltaLine = line - previousLine, deltaColumn = deltaLine ? column : column - previousColumn; for (uint32_t n : { deltaLine, deltaColumn, length, static_cast<uint32_t>(type), items[i].modifiers & 7u }) data.array.push_back(Value::integer(n)); previousLine = line; previousColumn = column; } }
 		return data;
 	}
 	std::vector<Document> documents_;
-	std::unique_ptr<yca::IAnalyzer, Releaser> analyzer_;
-	const yca::IResult* result_ = nullptr;
+	std::vector<std::unique_ptr<FolderState>> folders_;
+	/// <summary>どのフォルダの解析対象でもない文書のコンパイル単位。文書の key ごとに 1 つ。</summary>
+	std::map<std::wstring, Unit> looseUnits_;
+	/// <summary>消していない診断。文書の key ごとに 1 つ。</summary>
+	std::map<std::wstring, Published> published_;
+	/// <summary>フォルダの URI ごとの、設定 y-lang.projectPath の値。</summary>
+	Value projectPaths_;
+	/// <summary>開いた、または変更した後、まだ解析していない文書の key。</summary>
+	std::set<std::wstring> changedDocuments_;
+	/// <summary>解析を始める時刻。解析の予定が無い場合は nullopt。</summary>
+	std::optional<Clock::time_point> deadline_;
+	/// <summary>解析が終わるのを待っている要求。</summary>
+	std::vector<TokenRequest> tokenRequests_;
 	bool initialized_ = false, shutdown_ = false;
 };
 
@@ -257,8 +861,27 @@ int wmain(int argc, wchar_t* argv[])
 {
 	if (argc == 2 && std::wcscmp(argv[1], L"--version") == 0) { std::puts("yls 0.0.1"); return 0; }
 	_setmode(_fileno(stdin), _O_BINARY); _setmode(_fileno(stdout), _O_BINARY);
-	Server server;
-	try { std::string body; while (receive(body)) { try { if (!server.handle(Parser(body).parse())) return server.shutdown() ? 0 : 1; } catch (const std::exception& e) { std::fprintf(stderr, "yls: %s\n", e.what()); } } }
-	catch (const std::exception& e) { std::fprintf(stderr, "yls: %s\n", e.what()); return 1; }
-	return server.shutdown() ? 0 : 1;
+	MessageQueue queue;
+	bool isShutdown = false;
+	std::thread worker([&] { Server server; isShutdown = server.run(queue); });
+	bool hasFailed = false;
+	try {
+		std::string body;
+		bool isExit = false;
+		while (!isExit && receive(body)) {
+			try {
+				Value message = Parser(body).parse();
+				isExit = message.at("method").asText() == "exit";
+				queue.push(std::move(message));
+			} catch (const std::exception& e) {
+				std::fprintf(stderr, "yls: %s\n", e.what());
+			}
+		}
+	} catch (const std::exception& e) {
+		std::fprintf(stderr, "yls: %s\n", e.what());
+		hasFailed = true;
+	}
+	queue.close();
+	worker.join();
+	return !hasFailed && isShutdown ? 0 : 1;
 }
