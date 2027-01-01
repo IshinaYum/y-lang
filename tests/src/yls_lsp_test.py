@@ -3,7 +3,12 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from urllib.parse import quote
+
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def send(process, message):
@@ -24,58 +29,315 @@ def receive(process):
     return json.loads(process.stdout.read(int(headers["content-length"])))
 
 
-def request(process, identifier, method, params=None):
-    send(process, {"jsonrpc": "2.0", "id": identifier, "method": method, "params": params or {}})
-    result = receive(process)
-    assert result["id"] == identifier, result
-    return result
-
-
 def notify(process, method, params=None):
     send(process, {"jsonrpc": "2.0", "method": method, "params": params or {}})
 
 
-def main():
-    exe = Path(os.environ["YLS_EXE"]) if "YLS_EXE" in os.environ else Path(__file__).resolve().parents[2] / "src" / "yls" / "x64" / "Debug" / "yls.exe"
-    process = subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
-        capabilities = request(process, 1, "initialize")["result"]["capabilities"]
-        assert capabilities["textDocumentSync"] == 1
-        assert capabilities["positionEncoding"] == "utf-16"
-        notify(process, "initialized")
+def find_yls():
+    """テストする yls.exe を返す。"""
+    if "YLS_EXE" in os.environ:
+        return Path(os.environ["YLS_EXE"])
+    return ROOT / "src" / "yls" / "x64" / "Debug" / "yls.exe"
+
+
+def find_yc():
+    """参照する DLL の作成に使う yc.exe を返す。無い場合は None。"""
+    candidates = [Path(os.environ["YC_EXE"])] if "YC_EXE" in os.environ else [ROOT / "x64" / name / "yc.exe" for name in ("Debug", "Release")]
+    return next((path for path in candidates if path.exists()), None)
+
+
+def file_uri(path):
+    """VSCode の Uri.toString() と同じ形の URI を返す。"""
+    text = Path(path).resolve().as_posix()
+    return "file:///" + quote(text[0].lower() + text[1:], safe="/-._~")
+
+
+class Session:
+    """yls の 1 つの LSP セッション。"""
+
+    def __init__(self, folders=(), project_paths=None):
+        """yls を起動し、ワークスペースフォルダを渡して初期化する。"""
+        self.process = subprocess.Popen([find_yls()], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.identifier = 0
+        self.diagnostics = {}
+        self.messages = []
+        self.published = []
+        self.capabilities = self.request("initialize", {
+            "workspaceFolders": [{"uri": file_uri(path), "name": Path(path).name} for path in folders],
+            "initializationOptions": {"projectPaths": {file_uri(path): value for path, value in (project_paths or {}).items()}},
+        })["capabilities"]
+        self.notify("initialized")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, value, trace):
+        """正常に終了することを確認する。テストが失敗した場合は強制終了する。"""
+        try:
+            if kind is None:
+                assert self.request("shutdown") is None
+                notify(self.process, "exit")
+                self.process.stdin.close()
+                assert self.process.wait(timeout=5) == 0
+                errors = self.process.stderr.read()
+                assert errors == b"", errors.decode("utf-8")
+        finally:
+            if self.process.poll() is None:
+                self.process.kill()
+                self.process.wait()
+
+    def request(self, method, params=None):
+        """要求を送り、応答までに届いた通知を記録する。"""
+        self.identifier += 1
+        send(self.process, {"jsonrpc": "2.0", "id": self.identifier, "method": method, "params": params or {}})
+        while True:
+            message = receive(self.process)
+            if "id" in message:
+                assert message["id"] == self.identifier and "error" not in message, message
+                return message["result"]
+            if message["method"] == "window/showMessage":
+                self.messages.append(message["params"]["message"])
+            else:
+                assert message["method"] == "textDocument/publishDiagnostics", message
+                self.published.append(message["params"])
+                self.diagnostics[message["params"]["uri"]] = message["params"]["diagnostics"]
+
+    def notify(self, method, params=None):
+        """通知を送り、その処理で届いた通知をすべて記録する。"""
+        self.messages.clear()
+        self.published.clear()
+        notify(self.process, method, params)
+        # 後に送った要求の応答が届けば、通知の処理は終わっている
+        self.request("textDocument/semanticTokens/full", {"textDocument": {"uri": ""}})
+
+    def open(self, uri, text):
+        """文書を開く。"""
+        self.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "y-lang", "version": 1, "text": text}})
+
+    def change(self, uri, text, version=2):
+        """文書の全文を変更する。"""
+        self.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": text}]})
+
+    def save(self, uri):
+        """文書の保存を通知する。"""
+        self.notify("textDocument/didSave", {"textDocument": {"uri": uri}})
+
+    def close(self, uri):
+        """文書を閉じる。"""
+        self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+
+    def tokens(self, uri):
+        """セマンティックトークンを返す。"""
+        return self.request("textDocument/semanticTokens/full", {"textDocument": {"uri": uri}})["data"]
+
+    def codes(self, path):
+        """ファイルの診断コードを返す。通知が無い場合は空。"""
+        return [item["code"] for item in self.diagnostics.get(file_uri(path), [])]
+
+
+def write(path, text):
+    """親フォルダを作り、UTF-8 で書く。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8", newline="\n")
+    return path
+
+
+def project(path, **settings):
+    """プロジェクトファイルを書く。"""
+    return write(path, json.dumps({"version": 1, **settings}))
+
+
+MISSING_ENTRYPOINT = 0x00030002
+DEFINE_F = "package p; public func f() { }"
+CALL_F = "package p; public func g() { f(); }"
+MAIN = "package p; public func entrypoint(): int32 { f(); 0i32 }"
+
+
+def test_loose_documents(_):
+    """フォルダに含まれない文書は、1 件ずつ解析する。位置は UTF-16 で表す。"""
+    with Session() as session:
+        assert session.capabilities["textDocumentSync"] == 1
+        assert session.capabilities["positionEncoding"] == "utf-16"
         uri = "file:///sample.y"
-        notify(process, "textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "y-lang", "version": 1, "text": ""}})
-        published = receive(process)
-        assert published["method"] == "textDocument/publishDiagnostics"
-        assert len(published["params"]["diagnostics"]) == 1
-        notify(process, "textDocument/didChange", {"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": "package p; // 😀\n"}]})
-        published = receive(process)
-        assert published["params"]["diagnostics"] == []
-        data = request(process, 2, "textDocument/semanticTokens/full", {"textDocument": {"uri": uri}})["result"]["data"]
+        session.open(uri, "")
+        assert len(session.diagnostics[uri]) == 1
+        session.change(uri, "package p; // 😀\n")
+        assert session.diagnostics[uri] == [] and session.published[-1]["version"] == 2
+        data = session.tokens(uri)
         assert len(data) % 5 == 0 and data, data
         assert 5 in data[2::5], data  # emoji を含むコメントの UTF-16 長
-        second = "file:///second.y"
-        notify(process, "textDocument/didChange", {"textDocument": {"uri": uri, "version": 3}, "contentChanges": [{"text": "package p; public func f() { }"}]})
-        assert receive(process)["params"]["diagnostics"] == []
-        notify(process, "textDocument/didOpen", {"textDocument": {"uri": second, "languageId": "y-lang", "version": 1, "text": "package p; public func g() { f(); }"}})
-        assert receive(process)["params"]["diagnostics"] == []
-        assert receive(process)["params"]["diagnostics"] == []
-        notify(process, "textDocument/didClose", {"textDocument": {"uri": uri}})
-        assert receive(process)["params"]["diagnostics"] == []
-        assert receive(process)["params"]["diagnostics"]  # f の定義が閉じられた
+
+        # 別の文書の宣言は参照できない
+        session.change(uri, DEFINE_F, 3)
+        second = "untitled:Untitled-1"
+        session.open(second, CALL_F)
+        assert session.diagnostics[second]
+        assert [item["uri"] for item in session.published] == [second]
+
         invalid = '\ufeffpackage p; public func g() { "😀"; # }'
-        notify(process, "textDocument/didChange", {"textDocument": {"uri": second, "version": 2}, "contentChanges": [{"text": invalid}]})
-        diagnostics = receive(process)["params"]["diagnostics"]
+        session.change(second, invalid)
         hash_column = len(invalid[:invalid.index("#")].encode("utf-16-le")) // 2
-        assert any(d["range"]["start"]["character"] == hash_column for d in diagnostics), diagnostics
-        assert request(process, 3, "shutdown")["result"] is None
-        notify(process, "exit")
-        process.stdin.close()
-        assert process.wait(timeout=5) == 0, process.stderr.read()
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait()
+        found = session.diagnostics[second]
+        assert any(d["range"]["start"]["character"] == hash_column for d in found), found
+        session.close(second)
+        assert session.diagnostics[second] == []
+
+
+def test_folder_without_project(root):
+    """プロジェクトが無いフォルダは、開いていないファイルも含めて 1 つの単位で解析する。"""
+    first = write(root / "日本 語" / "f.y", DEFINE_F)
+    second = write(root / "g.y", CALL_F)
+    with Session([root]) as session:
+        assert session.published == [] and session.messages == []
+        # 未保存の内容を優先し、開いていないファイルにも診断を出す
+        session.open(file_uri(first), DEFINE_F)
+        session.change(file_uri(first), "package p; public func h() { }")
+        assert session.codes(second) and not session.codes(first)
+        assert session.tokens(file_uri(first))
+        # 閉じた後は、ディスクの内容を使う
+        session.close(file_uri(first))
+        assert not session.codes(second)
+        # 開いたままの文書も、ディスクから消えた後は 1 件ずつ解析する
+        session.open(file_uri(second), CALL_F)
+        second.unlink()
+        session.save(file_uri(second))
+        assert session.codes(second)
+    with Session([write(root / "empty" / "a.txt", "").parent]) as session:
+        assert session.messages == [] and session.published == []
+
+
+def test_project(root):
+    """プロジェクトの設定と入力を使い、入力に含まれない文書は別に解析する。"""
+    settings = {"sourceDirectories": ["src"]}
+    app = project(root / "app.yproj", **settings)
+    source = write(root / "src" / "f.y", DEFINE_F)
+    outside = write(root / "other.y", CALL_F)
+    with Session([root]) as session:
+        # entrypoint が無いエラーは、プロジェクトファイルの先頭に出す
+        assert session.codes(app) == [MISSING_ENTRYPOINT] and not session.codes(source)
+        assert session.diagnostics[file_uri(app)][0]["range"]["start"] == {"line": 0, "character": 0}
+        session.open(file_uri(outside), CALL_F)
+        assert session.codes(outside)
+        main = write(root / "src" / "main.y", MAIN)
+        session.open(file_uri(main), MAIN)
+        assert not session.codes(app) and not session.codes(main)
+        # DLL では entrypoint は要らない
+        main.unlink()
+        session.close(file_uri(main))
+        assert session.codes(app) == [MISSING_ENTRYPOINT]
+        project(app, target="dll", **settings)
+        session.open(file_uri(source), DEFINE_F)
+        assert not session.codes(app)
+
+
+def test_warnings(root):
+    """警告の設定を、診断の表示に反映する。"""
+    source = write(root / "src" / "a.y", "package p; public func f() { var a = if (true) 1 else 1i64; }")
+    app = root / "app.yproj"
+    for settings, expected in (({}, [2]), ({"warningsAsErrors": True}, [1]), ({"warningLevel": "none"}, []), ({"disabledWarnings": ["Y00040001"]}, [])):
+        project(app, sourceDirectories=["src"], target="dll", **settings)
+        with Session([root]) as session:
+            actual = [item["severity"] for item in session.diagnostics.get(file_uri(source), [])]
+            assert actual == expected, (settings, session.diagnostics)
+
+
+def test_settings_errors(root):
+    """設定エラーは内容が変わったときだけ通知し、前の設定で解析を続ける。"""
+    app = project(root / "app.yproj", sourceDirectories=["src"], target="dll")
+    source = write(root / "src" / "f.y", DEFINE_F)
+    user = write(root / "src" / "g.y", CALL_F)
+    with Session([root]) as session:
+        session.open(file_uri(user), CALL_F)
+        write(app, "{")
+        session.save(file_uri(user))
+        assert len(session.messages) == 1 and "app.yproj" in session.messages[0], session.messages
+        assert not session.codes(user)
+        session.save(file_uri(user))
+        assert session.messages == []
+        # エラーの間も、読めるソースの変更は反映する
+        write(source, "package p; public func changed() { }")
+        session.save(file_uri(user))
+        assert session.codes(user)
+        # 解消した後に再び起きた場合は、もう一度通知する
+        project(app, sourceDirectories=["src"], target="dll")
+        session.save(file_uri(user))
+        assert session.messages == []
+        write(app, "{")
+        session.save(file_uri(user))
+        assert len(session.messages) == 1
+    write(source, DEFINE_F)
+    # 一度も読み込めていない場合は、開いている文書だけを 1 つの単位として解析する
+    with Session([root]) as session:
+        assert len(session.messages) == 1 and session.published == []
+        session.open(file_uri(user), CALL_F)
+        assert session.codes(user)
+        session.open(file_uri(source), DEFINE_F)
+        assert not session.codes(user) and not session.codes(source)
+
+
+def test_project_selection(root):
+    """複数のプロジェクトはエラーにし、y-lang.projectPath で選べるようにする。"""
+    write(root / "a" / "a.y", "package p; public func a() { ")
+    write(root / "b" / "b.y", "package p; public func b() { ")
+    for name in ("a", "b"):
+        project(root / f"{name}.yproj", sourceDirectories=[name], target="dll")
+    with Session([root]) as session:
+        assert len(session.messages) == 1 and "projectPath" in session.messages[0], session.messages
+        for name, other in (("a", "b"), ("b", "a")):
+            session.notify("workspace/didChangeConfiguration", {"settings": {"projectPaths": {file_uri(root): f"{name}.yproj"}}})
+            assert session.messages == []
+            assert session.codes(root / name / f"{name}.y") and not session.codes(root / other / f"{other}.y")
+    with Session([root], {root: "b.yproj"}) as session:
+        assert session.messages == [] and session.codes(root / "b" / "b.y")
+    with Session([root], {root: "missing.yproj"}) as session:
+        assert len(session.messages) == 1
+
+
+def test_nested_folders(root):
+    """入れ子のフォルダでは内側の結果だけを使い、フォルダの増減を反映する。"""
+    inner = root / "inner"
+    write(root / "f.y", DEFINE_F)
+    source = write(inner / "g.y", CALL_F)
+    change = "workspace/didChangeWorkspaceFolders"
+    folder = {"uri": file_uri(inner), "name": "inner"}
+    for folders in ([root, inner], [inner, root]):
+        with Session(folders) as session:
+            assert session.codes(source)  # 外側の f は、内側の単位からは見えない
+            session.notify(change, {"event": {"added": [], "removed": [folder]}})
+            assert not session.codes(source)
+            session.notify(change, {"event": {"added": [folder], "removed": []}})
+            assert session.codes(source)
+            session.notify(change, {"event": {"added": [], "removed": [folder, {"uri": file_uri(root), "name": ""}]}})
+            assert not session.codes(source)
+
+
+def test_references(root):
+    """参照する DLL の宣言を使う。DLL の誤りは設定エラーにする。"""
+    yc = find_yc()
+    if yc is None:
+        print("SKIP test_references: yc.exe がありません（YC_EXE で指定できます）")
+        return
+    library = write(root / "lib" / "math.y", "package math; public func one(): int32 { 1i32 }")
+    subprocess.run([yc, "--target=dll", "-o", root / "math.dll", library], check=True)
+    text = "package p; public func entrypoint(): int32 { math.one() }"
+    source = write(root / "src" / "main.y", text)
+    project(root / "app.yproj", sourceDirectories=["src"], references=["math.dll"])
+    with Session([root]) as session:
+        assert session.messages == [] and session.published == [], (session.messages, session.diagnostics)
+        session.open(file_uri(source), text)
+        write(root / "math.dll", "broken")
+        session.save(file_uri(source))
+        assert len(session.messages) == 1 and "math.dll" in session.messages[0], session.messages
+        assert not session.codes(source)
+
+
+def main():
+    """すべてのテストを、それぞれ新しい一時フォルダで実行する。"""
+    sys.stdout.reconfigure(encoding="utf-8")
+    for name, test in list(globals().items()):
+        if name.startswith("test_"):
+            with tempfile.TemporaryDirectory() as directory:
+                test(Path(directory).resolve())
 
 
 if __name__ == "__main__":

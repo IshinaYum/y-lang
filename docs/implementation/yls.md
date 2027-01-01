@@ -5,22 +5,29 @@
 ## 対応する機能
 
 - `initialize`、`initialized`、`shutdown`、`exit`
-- `textDocument/didOpen`、`didChange`、`didClose`。変更は全文同期（`textDocumentSync: 1`）
+- `textDocument/didOpen`、`didChange`、`didSave`、`didClose`。変更は全文同期（`textDocumentSync: 1`）
 - `textDocument/publishDiagnostics`
 - `textDocument/semanticTokens/full`
+- `workspace/didChangeWorkspaceFolders`、`workspace/didChangeConfiguration`
+- `window/showMessage`
 
-開いている文書を 1 つのコンパイル単位として yca に渡します。内容が変わるたびに全体を再解析し、すべての開いている文書の診断を更新します。位置は yca のコードポイント列と UTF-8 バイト位置から LSP の UTF-16 列へ変換します。複数行のトークンは行ごとに分割します。
+位置は yca のコードポイント列と UTF-8 バイト位置から LSP の UTF-16 列へ変換します。複数行のトークンは行ごとに分割します。補完、定義への移動、ホバーは提供しません。
 
-現時点では、開かれていないワークスペース内のファイルと参照 DLL は解析対象に含めません。補完、定義への移動、ホバーも提供しません。
+## ワークスペース解析
 
-## ワークスペース解析（未実装）
+解析対象、解析条件、設定エラーの扱いは [project.md](../specs/project.md) の「3. `yls` のワークスペース解析」で決めます。ここでは実現方法を示します。ファイルの監視と解析用のスレッドは未実装です。
 
-解析対象、解析条件、設定エラーの扱いは [project.md](../specs/project.md) の「3. `yls` のワークスペース解析」で決めます。ここでは実現方法を示します。
+### コンパイル単位
+
+- ワークスペースフォルダごとに 1 つと、どのフォルダの解析対象でもない開いている文書ごとに 1 つのコンパイル単位を作り、別々の `IAnalyzer` で解析します。
+- 同じファイルかどうかは、URI を絶対パスに変換し、大文字と小文字の違いを無くして比べます。`file:` 以外の URI の文書は、常に 1 件ずつ解析します。
+- 文書の変更では、その文書を含むコンパイル単位だけを解析します。
+- 監視を実装するまでは、文書を開く・閉じる・保存したときに、その文書を含むフォルダの設定、入力、参照 DLL を読み直します。更新日時とサイズが変わっていないソースは読み直しません。
 
 ### `yc` との処理の共用
 
 - `.yproj` の読み込みは、`src/yc/project_file.cpp` の `readProject` で行います（実装済み）。コマンドラインと共通の値の検査は `option_value.h` に置き、`yls` が `command_line.cpp` を使わずに済むようにします。
-- `yls.vcxproj` でも、このファイルと、入力の列挙・参照 DLL の読み込みに必要な `src/yc` のソースをコンパイルします。`yls` から `yc.exe` は呼び出しません。
+- `yls.vcxproj` でも、このファイルと `reference_files.cpp`・`source_files.cpp`・`text.cpp` をコンパイルします。警告を表示するかどうかは、`command_line.h` の `isWarningEnabled` で判定します。`yls` から `yc.exe` は呼び出しません。
 - 不採用：共用の静的ライブラリを作る方法。共用するファイルが少なく、プロジェクトを増やす利点が小さい。
 
 ### 通知
@@ -32,7 +39,7 @@
 
 `yca` は `entrypoint` がないエラーにも `sourceIndex` を付けて返すので、`yls` が診断コード（`0x00030002`）で見分けます。
 
-### 再解析
+### 再解析（未実装）
 
 - 拡張機能がワークスペースフォルダ内の `.y`、`.yproj`、参照 DLL の変更を監視し、`workspace/didChangeWatchedFiles` で `yls` に送ります。`yls` は影響するコンパイル単位だけを再解析します。
 - フォルダの外にあるファイルは、再解析のときに更新日時を調べ、変わっていれば読み直します。
@@ -45,17 +52,16 @@
 
 ### VSCode 拡張機能
 
-- 現在は `initialize` に `rootUri: null` を渡しています。ワークスペースフォルダと `y-lang.projectPath` を `yls` に渡すように変更します。
-- フォルダの追加と削除、設定の変更、ファイルの変更も `yls` に通知します。
-- 現在は、開いていない文書の診断を捨てています。解析対象のファイルと `.yproj` の診断も表示するように変更します。
-- `window/showMessage` を受け取り、VSCode のメッセージとして表示します。
+- `initialize` の `workspaceFolders` でフォルダを、`initializationOptions.projectPaths` でフォルダの URI ごとの `y-lang.projectPath` を渡します。設定の変更は、`workspace/didChangeConfiguration` の `settings.projectPaths` に、同じ形ですべてのフォルダの値を入れて送ります。
+- フォルダの増減は、「削除、設定、追加」の順に通知します。削除するフォルダの設定エラーを出さず、追加するフォルダを正しい設定で解析するためです。
+- 開いていないファイルと `.yproj` の診断も表示します。文書を閉じても診断は消さず、不要になった診断は `yls` が空の一覧を送って消します。
 
 ### 実装順
 
 `yc --project` と、ビルドタスクの `--project` への対応は実装済みです。残りを次の順に実装します。
 
 1. `.yproj` の読み込みを `project_file.cpp` に分け、`yls` からも使えるようにする（実装済み）。
-2. `yls` で、開いていないファイルと参照 DLL を解析する。拡張機能からワークスペースフォルダを渡す。設定エラーの通知と、入れ子のフォルダの扱いを含む。
+2. `yls` で、開いていないファイルと参照 DLL を解析する。拡張機能からワークスペースフォルダを渡す。設定エラーの通知と、入れ子のフォルダの扱いを含む（実装済み）。
 3. ファイルの監視と、解析用のスレッドを追加する。
 
 ### テスト

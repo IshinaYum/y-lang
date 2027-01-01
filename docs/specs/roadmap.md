@@ -50,7 +50,7 @@
 
 | 項目 | 現状 |
 |------|------|
-| `yls` のワークスペース解析 | 開いている文書だけを解析する。設計は [project.md](project.md) の「3. `yls` のワークスペース解析」と [yls.md](../implementation/yls.md) を参照 |
+| `yls` のワークスペース解析 | ファイルの監視と、解析用のスレッドが未実装。設計は [project.md](project.md) の「3. `yls` のワークスペース解析」と [yls.md](../implementation/yls.md) を参照 |
 | 定義への移動、ホバー、補完 | 未対応 |
 | 再解析の高速化 | 変更のたびに、全ソースを解析し直す（[yca-api.md](../implementation/yca-api.md) の「10. 未確定事項」） |
 

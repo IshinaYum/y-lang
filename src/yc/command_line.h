@@ -69,6 +69,13 @@ struct CommandLine {
 	bool projectMode = false;
 };
 
+/// <summary>警告を表示するかどうかを返す。</summary>
+inline bool isWarningEnabled(const CommandLine& commandLine, uint32_t code)
+{
+	// 今ある警告は、すべて default で表示する。all だけの警告を追加するときは、ここで区別する
+	return commandLine.warningLevel != WarningLevel::None && !commandLine.disabledWarnings.contains(code);
+}
+
 /// <summary>コマンドラインを解析する。誤りがある場合は FatalError を投げる。</summary>
 /// <param name="arguments">引数（プログラム名を除く）。</param>
 CommandLine parseCommandLine(const std::vector<std::wstring>& arguments);

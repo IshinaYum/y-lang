@@ -52,13 +52,6 @@ void dumpAst(const yca::IResult& result, const std::vector<std::string>& names)
 	}
 }
 
-/// <summary>警告を表示するかどうかを返す。</summary>
-bool isWarningEnabled(const CommandLine& commandLine, uint32_t code)
-{
-	// 今ある警告は、すべて default で表示する。all だけの警告を追加するときは、ここで区別する
-	return commandLine.warningLevel != WarningLevel::None && !commandLine.disabledWarnings.contains(code);
-}
-
 /// <summary>診断を、警告のオプションに従って標準エラー出力に表示する。</summary>
 /// <returns>エラーがある場合は true。</returns>
 bool showDiagnostics(const yca::IResult& result, const CommandLine& commandLine, const std::vector<std::string>& names)
