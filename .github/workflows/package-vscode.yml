@@ -6,6 +6,8 @@ on:
       - main
     types:
       - closed
+    paths-ignore:
+      - '**/*.md'
   workflow_dispatch:
   workflow_call:
 
