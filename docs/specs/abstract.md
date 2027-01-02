@@ -193,4 +193,5 @@ public func myFunction100() {
 
 - パッケージ `system` には、コンパイラが例外クラス（`Exception` など）を用意します。一覧は `exception.md` の「2. 例外クラス」を参照してください。
 - `-r` の指定は不要です。使うときは、ほかのパッケージの定義と同じく `using system;` を書きます。`throw<型名>` と `catch` の型には、完全修飾名（例：`system.Exception`）も書けます。
+- パッケージ `system.io` と `system.text` には、標準ライブラリを用意します。規則は `library.md` を参照してください。
 - パッケージ `system` にも定義を追加できます。ただし、組み込みクラスと同じ名前の定義を書くとコンパイルエラーです。

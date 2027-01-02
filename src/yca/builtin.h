@@ -49,13 +49,22 @@ constexpr uint64_t builtinObjectSize = 16;
 constexpr std::string_view builtinClassNames[] = {
 	"system.Exception", "system.ArgumentException", "system.IndexOutOfRangeException",
 	"system.DivideByZeroException", "system.OverflowException", "system.OutOfMemoryException",
+	"system.io.IoException", "system.text.FormatException", // 標準ライブラリ（library.h）
 };
 
-/// <summary>組み込みの例外クラスの名前かどうかを返す。</summary>
+/// <summary>標準ライブラリのものを含む、組み込みの例外クラスの名前かどうかを返す。</summary>
 /// <param name="name">「パッケージ名.型名」。</param>
 constexpr bool isBuiltinClass(std::string_view name)
 {
 	return std::find(std::begin(builtinClassNames), std::end(builtinClassNames), name) != std::end(builtinClassNames);
+}
+
+/// <summary>DLL が同じ名前のクラスを宣言できない、組み込みの例外クラスの名前かどうかを返す。</summary>
+/// <remarks>標準ライブラリに対応する前の DLL には、標準ライブラリと同じ名前のクラスがあり得る。</remarks>
+/// <param name="name">「パッケージ名.型名」。</param>
+constexpr bool isReservedClass(std::string_view name)
+{
+	return isBuiltinClass(name) && name.rfind('.') == builtinPackage.size();
 }
 
 } // namespace yca

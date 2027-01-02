@@ -1812,6 +1812,105 @@ public:
 		assertStatus(yca::Status::InvalidArgument, result->getReferenceRoot(1, &root));
 	}
 
+	/// <summary>ABI ID のレコードを読み、正しくないものを拒否すること。</summary>
+	TEST_METHOD(AbiIds)
+	{
+		std::string id;
+		for (char c = 1; c <= 16; ++c) id += c;
+		const std::string own = metadataRecord(10, id);
+		const auto used = [&](std::string_view library) { return metadataRecord(11, metadataText(library) + id); };
+		const Analysis analysis({ "package a;" }, {}, { metadataOf({ packageRecord("p"), own, used("x.dll"), used("y.dll") }, 6, 4), metadataOf({ packageRecord("q") }) });
+		const yca::INode* root = nullptr;
+		uint32_t length = 0;
+		assertStatus(yca::Status::Ok, analysis.result().getReferenceRoot(0, &root));
+		const char* const text = root->getDetail(&length);
+		Assert::AreEqual(std::string("04030201-0605-0807-090a-0b0c0d0e0f10"), std::string(text, length));
+		assertStatus(yca::Status::Ok, analysis.result().getReferenceRoot(1, &root));
+		root->getDetail(&length);
+		Assert::AreEqual(0u, length);
+
+		const yca::Options options;
+		yca::IAnalyzer* created = nullptr;
+		assertStatus(yca::Status::Ok, ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
+		const std::unique_ptr<yca::IAnalyzer, Releaser> analyzer(created);
+		const auto invalid = [&](const std::vector<std::string>& records, uint16_t minor = 4) { assertStatus(yca::Status::InvalidMetadata, addReference(*analyzer, "a.dll", metadataOf(records, 6, minor))); };
+		for (const uint16_t minor : { uint16_t{ 0 }, uint16_t{ 3 } }) {
+			invalid({ own }, minor);
+			invalid({ used("x.dll") }, minor);
+		}
+		invalid({ own, own });
+		invalid({ metadataRecord(10, id.substr(1)) });
+		invalid({ metadataRecord(10, std::string(16, '\0')) });
+		invalid({ metadataRecord(10, id, 1) });
+		invalid({ used("") });
+		invalid({ used("x.dll"), used("X.DLL") });
+		invalid({ metadataRecord(11, metadataText("x.dll") + id.substr(1)) });
+		invalid({ metadataRecord(11, metadataText("x.dll") + std::string(16, '\0')) });
+	}
+
+	/// <summary>一緒に使えない ABI ID の DLL を、追加する順序によらず拒否すること。</summary>
+	TEST_METHOD(AbiConflicts)
+	{
+		const std::string first(16, '\x11');
+		const std::string second(16, '\x22');
+		const std::string firstText = "11111111-1111-1111-1111-111111111111";
+		const std::string secondText = "22222222-2222-2222-2222-222222222222";
+		const auto own = [](const std::string& id) { return metadataOf({ metadataRecord(10, id) }, 6, 4); };
+		const auto user = [](std::string_view library, const std::string& id) { return metadataOf({ metadataRecord(11, metadataText(library) + id) }, 6, 4); };
+		const std::string plain = metadataOf({});
+
+		using Library = std::pair<std::string, std::string>;
+		struct Case {
+			Library left;
+			Library right;
+			/// <summary>合わない DLL の名前。一緒に使える場合は空。</summary>
+			std::string library;
+			/// <summary>left と right の ABI ID。</summary>
+			std::string leftId;
+			std::string rightId;
+		};
+		const Case cases[] = {
+			{ { "std.dll", own(second) }, { "a.dll", user("STD.dll", first) }, "std.dll", secondText, firstText },
+			{ { "std.dll", plain }, { "a.dll", user("std.dll", first) }, "std.dll", "", firstText },
+			{ { "a.dll", user("std.dll", first) }, { "b.dll", user("std.dll", second) }, "std.dll", firstText, secondText },
+			{ { "std.dll", own(first) }, { "a.dll", user("std.dll", first) }, "", "", "" },
+			{ { "std.dll", own(first) }, { "a.dll", plain }, "", "", "" },
+			{ { "std.dll", own(first) }, { "a.dll", user("other.dll", second) }, "", "", "" },
+			{ { "a.dll", user("std.dll", first) }, { "b.dll", user("std.dll", first) }, "", "", "" },
+			{ { "a.dll", user("std.dll", first) }, { "b.dll", user("other.dll", second) }, "", "", "" },
+		};
+		for (const Case& item : cases) {
+			for (const bool isReversed : { false, true }) {
+				const yca::Options options;
+				yca::IAnalyzer* created = nullptr;
+				assertStatus(yca::Status::Ok, ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
+				const std::unique_ptr<yca::IAnalyzer, Releaser> analyzer(created);
+				const Library& before = isReversed ? item.right : item.left;
+				const Library& after = isReversed ? item.left : item.right;
+				yca::AbiConflict conflict{};
+				assertStatus(yca::Status::InvalidState, ycaGetAbiConflict(analyzer.get(), &conflict));
+				assertStatus(yca::Status::Ok, addReference(*analyzer, before.first, before.second));
+				if (item.library.empty()) {
+					assertStatus(yca::Status::Ok, addReference(*analyzer, after.first, after.second));
+					assertStatus(yca::Status::InvalidState, ycaGetAbiConflict(analyzer.get(), &conflict));
+					continue;
+				}
+				assertStatus(yca::Status::AbiMismatch, addReference(*analyzer, after.first, after.second));
+				assertStatus(yca::Status::Ok, ycaGetAbiConflict(analyzer.get(), &conflict));
+				Assert::AreEqual(item.library, std::string(conflict.library));
+				Assert::AreEqual(before.first, std::string(conflict.firstUser));
+				Assert::AreEqual(isReversed ? item.rightId : item.leftId, std::string(conflict.firstId));
+				Assert::AreEqual(after.first, std::string(conflict.secondUser));
+				Assert::AreEqual(isReversed ? item.leftId : item.rightId, std::string(conflict.secondId));
+				// 失敗した後も、続けて使えること
+				assertStatus(yca::Status::Ok, addReference(*analyzer, "last.dll", plain));
+				assertStatus(yca::Status::InvalidState, ycaGetAbiConflict(analyzer.get(), &conflict));
+			}
+		}
+		yca::AbiConflict conflict{};
+		assertStatus(yca::Status::InvalidArgument, ycaGetAbiConflict(nullptr, &conflict));
+	}
+
 	/// <summary>新しいマイナーバージョンでは、未知のレコードと、レコードの末尾のデータを読み飛ばすこと。</summary>
 	TEST_METHOD(NewerMinorVersion)
 	{
@@ -4358,6 +4457,121 @@ public:
 		// 継承元
 		check(yca::Status::InvalidMetadata, library({ classRecord(0, 1, "C", 16, {}, {}, {}, "string16") }));
 		check(yca::Status::InvalidMetadata, library({ interfaceRecord(0, 1, "I", { "string16" }, {}, {}) }));
+	}
+};
+
+/// <summary>標準ライブラリ（docs/specs/library.md）のテスト。</summary>
+TEST_CLASS(LibraryTests)
+{
+	static constexpr const char* usings = "package p; using system; using system.io; using system.text; ";
+
+public:
+	/// <summary>関数の型と所有権。完全修飾名でも使えること。</summary>
+	TEST_METHOD(Functions)
+	{
+		const std::string body = "public func f(h: handle) { Console.write(\"a\"u16); Console.writeLine(null); Console.writeError(\"a\"u16 + \"b\"u16); system.io.Console.writeErrorLine(\"\"u16); const $a: string16 = Console.$readLine();\n"
+			"const $b: string8 = Utf16.$toUtf8(a); const $c: string16 = system.text.Utf8.$toUtf16(b); var i: int32 = Utf16.toInt32(a) + Utf8.toInt32(b) + Utf16.toInt32Or(a, 1i32) + Utf8.toInt32Or(b, 1i32);\n"
+			"var j: int64 = Utf16.toInt64(a) + Utf8.toInt64(b) + Utf16.toInt64Or(a, 1i32) + Utf8.toInt64Or(b, 1i64); var k: uint64 = Utf16.toUInt64(a) + Utf8.toUInt64(b) + Utf16.toUInt64Or(a, 1u64) + Utf8.toUInt64Or(b, 1u8);\n"
+			"const $d: string16 = Utf16.$fromInt64(i); const $e: string16 = Utf16.$fromUInt64(k); const $g: string16 = Utf16.$fromHex(k, i); const $l: string8 = Utf8.$fromInt64(j); const $m: string8 = Utf8.$fromUInt64(1u8); const $n: string8 = Utf8.$fromHex(1u64, 1i32); }\n"
+			"public class E: IoException { public E(): base(\"\"u16) { } } public func g(e: IoException): string16 { try { throw<FormatException> new(); } catch (x: FormatException) { } e.message }";
+		assertCodes("", usings + body);
+		// エイリアスの指定によって、標準ライブラリの型は変わらない
+		for (const yca::IntType intType : { yca::IntType::Int32, yca::IntType::Int64 }) {
+			for (const yca::StringType stringType : { yca::StringType::String8, yca::StringType::String32 }) {
+				yca::Options options;
+				options.intType = intType;
+				options.stringType = stringType;
+				options.charType = stringType == yca::StringType::String8 ? yca::CharType::Char32 : yca::CharType::Char8;
+				options.stringNewline = yca::StringNewline::CrLf;
+				Assert::AreEqual(std::string(), Analysis({ usings + body }, options).errors());
+			}
+		}
+		assertCodes("3003d@2 3000d@3 3003e@4 30007@5", std::string(usings) + "public func f() {\nconst $a: string16 = Console.readLine();\nConsole.write(\"a\"u8);\nConsole.$write(null);\nUtf8.toUtf8(null); }");
+		// using が無い場合
+		assertCodes("30007@2", "package p; public func f() {\nConsole.write(null); }");
+	}
+
+	/// <summary>インスタンスを作れないことと、内部の関数を使えないこと。</summary>
+	TEST_METHOD(Internals)
+	{
+		assertCodes("30009@2 30009@3 30009@4 30007@5 30006@6 30007@7 30007@8", std::string(usings) + "using library; public func f() {\nconst $a: Console = new();\nConsole.writeTo(1u32, null);\nUtf16.parse(null, 1u64, 1u64);\nadvance(cast<handle>(0), 1i64);\nconst n: ParsedNumber = { status = 1 };\nGetStdHandle(1u32);\nlibrary.advance(cast<handle>(0), 1i64); }");
+		assertCodes("30009@2", std::string(usings) + "public class\nD: Utf8 { }");
+		// 内部で使う名前を、利用者が使える
+		assertCodes("", std::string(usings) + "using library; import \"kernel32.dll\" { internal func WriteFile(a: int32); } public func f() { WriteFile(1); }");
+	}
+
+	/// <summary>標準ライブラリと同じパッケージへの定義の追加と、名前の重複。</summary>
+	TEST_METHOD(SamePackage)
+	{
+		assertCodes("30005@2 30005@3", "package system.io;\npublic class Console { }\npublic func IoException() { }");
+		assertCodes("30005@2 30005@3 30005@4", "package system.text;\npublic struct Utf8 { a: int32; }\npublic class Utf16 { }\npublic class FormatException { }");
+		// 標準ライブラリの中の名前の意味は、利用者の定義では変わらない
+		assertCodes("", "package system.io; public func advance(a: int32) { } public class Utf16 { } public struct Exception { a: int32; } public func GetStdHandle() { } public func f() { Console.write(null); advance(1); }");
+		assertCodes("", "package library; public func advance(a: int32): int32 { a } public func f() { advance(1); }");
+		assertCodes("30008@2", "package p; using system.io; public class Console { } public func f(\nc: Console) { system.io.Console.write(null); }");
+	}
+
+	/// <summary>参照する DLL が、標準ライブラリの例外クラスを使う場合と、同じ名前のクラスを宣言している場合。</summary>
+	TEST_METHOD(References)
+	{
+		const std::string users = metadataOf({ packageRecord("a"), functionRecord(0, 1, "f", { "system.io.IoException" }), functionRecord(0, 1, "g", { "system.text.FormatException" }) });
+		Assert::AreEqual(std::string("3000d@2"), Analysis({ "package p; using a; using system.io; using system.text; public func h(e: IoException, x: FormatException) { f(e); g(x);\nf(x); }" }, {}, { users }).codes());
+
+		const std::string owners = metadataOf({ packageRecord("system.text"), classRecord(0, 1, "FormatException", 8, {}, { { 1, {} } }, {}), classRecord(0, 1, "Utf8", 8, {}, { { 1, {} } }, {}), functionRecord(0, 1, "f", { "system.text.FormatException" }) });
+		Assert::AreEqual(std::string(), Analysis({ "package p; using system.text; public func h() { Utf16.toInt32(\"1\"u16); }" }, {}, { owners }).codes());
+		Assert::AreEqual(std::string("30008@2 30008@3"), Analysis({ "package p; using system.text; public func h() {\nUtf8.toInt32(null); }\npublic func g(e: FormatException) { }" }, {}, { owners }).codes());
+
+		const yca::Options options;
+		yca::IAnalyzer* created = nullptr;
+		assertStatus(yca::Status::Ok, ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
+		const std::unique_ptr<yca::IAnalyzer, Releaser> analyzer(created);
+		for (const char* name : { "system.io.Exception", "system.text.IoException", "system.io.Console", "IoException" }) {
+			assertStatus(yca::Status::InvalidMetadata, addReference(*analyzer, "a.dll", metadataOf({ packageRecord("a"), functionRecord(0, 1, "f", { name }) })));
+		}
+	}
+
+	/// <summary>標準ライブラリの構文木と、使用箇所のトークン。</summary>
+	TEST_METHOD(Roots)
+	{
+		const Analysis analysis({ "package p; using system.io; public func f() { Console.write(null); }" });
+		const yca::IResult& result = analysis.result();
+		const yca::INode* root = nullptr;
+		Assert::AreEqual(3u, result.getLibraryCount());
+		assertStatus(yca::Status::InvalidArgument, result.getLibraryRoot(0, nullptr));
+		assertStatus(yca::Status::InvalidArgument, result.getLibraryRoot(3, &root));
+		for (uint32_t i = 0; i < 3; ++i) {
+			assertStatus(yca::Status::Ok, result.getLibraryRoot(i, &root));
+			Assert::IsTrue(root->getKind() == yca::NodeKind::CompilationUnit);
+			Assert::AreEqual(std::string(i == 0 ? "$library" : i == 1 ? "system.io" : "system.text"), textOf(root->getChild(0)));
+		}
+		assertStatus(yca::Status::InvalidState, Analysis({ "package p" }).result().getLibraryRoot(0, &root));
+		Assert::IsNull(root);
+		assertStatus(yca::Status::InvalidArgument, result.getRoot(1, &root));
+		Assert::IsTrue(analysis.token("Console").kind == yca::TokenKind::Class);
+		Assert::IsTrue(analysis.token("write").kind == yca::TokenKind::Function);
+	}
+
+	/// <summary>ソースを変えて解析し直しても、標準ライブラリを使えること。</summary>
+	TEST_METHOD(Reanalysis)
+	{
+		const yca::Options options;
+		yca::IAnalyzer* created = nullptr;
+		assertStatus(yca::Status::Ok, ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
+		const std::unique_ptr<yca::IAnalyzer, Releaser> analyzer(created);
+		auto& editable = static_cast<yca::IEditableAnalyzer&>(*analyzer);
+		const std::string valid = "package p; using system.io; public func f() { Console.write(null); }";
+		const std::string invalid = "package system.io; public class Console { } public func f() { }";
+		assertStatus(yca::Status::Ok, editable.addSource("a", 1, valid.data(), static_cast<uint32_t>(valid.size())));
+		for (int i = 0; i < 3; ++i) {
+			const std::string& text = i == 1 ? invalid : valid;
+			assertStatus(yca::Status::Ok, editable.updateSource(0, text.data(), static_cast<uint32_t>(text.size())));
+			const yca::IResult* result = nullptr;
+			assertStatus(yca::Status::Ok, editable.reanalyze(&result));
+			const yca::Diagnostic* diagnostics = nullptr;
+			uint32_t count = 0;
+			assertStatus(yca::Status::Ok, result->getDiagnostics(&diagnostics, &count));
+			Assert::AreEqual(i == 1 ? 1u : 0u, count);
+		}
 	}
 };
 

@@ -192,6 +192,7 @@ LLVM の `shl`・`lshr`・`ashr` は、シフト量がビット数以上の場�
 | `$yc.stringEquals`・`$yc.stringLength` | 文字列の比較と、長さの取得 |
 | `$yc.concatStrings`・`$yc.freeString` など | 文字列の作成と破棄（[string.md](string.md) の「3.1」参照）。必要な場合だけ作る |
 | `$yc.throw`・`$yc.terminate` など | 例外の送出、捕捉と、異常終了（[exception.md](exception.md) の「13.1」参照）。必要な場合だけ作る |
+| 標準ライブラリの関数など | 利用者のソースが使うものだけを作る（[library.md](library.md) の「4」参照） |
 
 - LLVM が、処理を CRT 関数の呼び出しに置き換えないように、`no-builtins` 属性を付けます。それでも大きな構造体の複製は `memcpy` などの呼び出しになるので、上の 3 つを用意します。
 - DLL は開始位置を持ちません（`/noentry`）。初期化が必要なものが、まだ無いためです。

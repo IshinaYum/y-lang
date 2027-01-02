@@ -49,7 +49,7 @@ std::wstring TemporaryDirectory::write(const std::wstring& name, std::string_vie
 	return file.wstring();
 }
 
-ProcessResult runProcess(const std::filesystem::path& executable, const std::wstring& arguments, const TemporaryDirectory& directory)
+ProcessResult runProcess(const std::filesystem::path& executable, const std::wstring& arguments, const TemporaryDirectory& directory, const std::wstring& input)
 {
 	Assert::IsTrue(std::filesystem::exists(executable), (executable.wstring() + L" が無い").c_str());
 	const std::filesystem::path outputPath = directory.path() / L"stdout.txt";
@@ -63,6 +63,9 @@ ProcessResult runProcess(const std::filesystem::path& executable, const std::wst
 	startup.dwFlags = STARTF_USESTDHANDLES;
 	startup.hStdOutput = create(outputPath);
 	startup.hStdError = create(errorPath);
+	if (!input.empty()) {
+		startup.hStdInput = CreateFileW((directory.path() / input).c_str(), GENERIC_READ, FILE_SHARE_READ, &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	}
 
 	std::wstring commandLine = L"\"" + executable.wstring() + L"\" " + arguments;
 	PROCESS_INFORMATION process{};
@@ -72,6 +75,7 @@ ProcessResult runProcess(const std::filesystem::path& executable, const std::wst
 		nullptr, directory.path().c_str(), &startup, &process);
 	CloseHandle(startup.hStdOutput);
 	CloseHandle(startup.hStdError);
+	if (startup.hStdInput) CloseHandle(startup.hStdInput);
 	Assert::IsTrue(started, L"プログラムを起動できない");
 
 	const DWORD wait = WaitForSingleObject(process.hProcess, 30000);
@@ -90,9 +94,14 @@ std::filesystem::path repositoryPath()
 	return moduleDirectory().parent_path().parent_path();
 }
 
+std::filesystem::path compilerPath()
+{
+	return moduleDirectory() / L"yc.exe";
+}
+
 ProcessResult runCompiler(const std::wstring& arguments, const TemporaryDirectory& directory)
 {
-	return runProcess(moduleDirectory() / L"yc.exe", arguments, directory);
+	return runProcess(compilerPath(), arguments, directory);
 }
 
 } // namespace yc_tests

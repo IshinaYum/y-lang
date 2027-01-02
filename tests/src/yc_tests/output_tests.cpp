@@ -137,6 +137,21 @@ public:
 			|| std::filesystem::exists(directory.path() / L"obj"));
 	}
 
+	/// <summary>ABI ID を指定した DLL だけが、それを表す変数をエクスポートすること。</summary>
+	TEST_METHOD(AbiIdExport)
+	{
+		for (const std::wstring option : { L"-O0", L"-O2", L"-g" }) {
+			const TemporaryDirectory directory;
+			directory.write(L"a.y", "package lib; public func f(): int32 { 1 }");
+			compile(option + L" --target=dll --id=12345678-90AB-CDEF-1234-567890ABCDEF a.y -o with.dll", directory);
+			compile(option + L" --target=dll a.y -o without.dll", directory);
+			const char* const name = "$abi.12345678-90ab-cdef-1234-567890abcdef";
+			Assert::IsTrue(LoadedLibrary(directory.path() / L"with.dll").find<char()>(name) != nullptr);
+			Assert::IsTrue(LoadedLibrary(directory.path() / L"without.dll").find<char()>(name) == nullptr);
+			Assert::IsTrue(yc::readSourceFile((directory.path() / L"without.dll").wstring()).find("$abi.") == std::string::npos);
+		}
+	}
+
 	/// <summary>DLL は、public の関数だけをエクスポートすること。</summary>
 	TEST_METHOD(DllExports)
 	{

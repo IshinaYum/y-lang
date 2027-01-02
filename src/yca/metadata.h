@@ -18,7 +18,7 @@ struct ExternalType {
 	Node* node = nullptr;
 	/// <summary>型を定義している DLL のファイル名。組み込みクラスの場合は空。</summary>
 	std::string library;
-	/// <summary>型のパッケージ名。組み込みクラスの場合は空。</summary>
+	/// <summary>型のパッケージ名。</summary>
 	std::string package;
 	/// <summary>型の名前。</summary>
 	std::string name;
@@ -30,6 +30,14 @@ struct ExternalType {
 	bool isOwnedElement = false;
 };
 
+/// <summary>参照する DLL を作ったときに使った、さらに別の DLL の ABI ID。</summary>
+struct UsedAbi {
+	/// <summary>使った DLL のファイル名。</summary>
+	std::string library;
+	/// <summary>小文字の UUID で表した ABI ID。</summary>
+	std::string id;
+};
+
 /// <summary>参照する DLL 1 つの宣言。</summary>
 struct Reference {
 	/// <summary>public な関数・構造体・列挙・クラスの宣言。根は NodeKind::Reference。</summary>
@@ -38,7 +46,12 @@ struct Reference {
 	std::map<std::string, std::set<std::string, std::less<>>, std::less<>> internals;
 	/// <summary>別の DLL の型を使っている箇所。</summary>
 	std::vector<ExternalType> externalTypes;
+	/// <summary>この DLL が使う DLL の ABI ID。この DLL 自身の ABI ID は、根の detail にある。</summary>
+	std::vector<UsedAbi> usedAbis;
 };
+
+/// <summary>DLL のファイル名が同じかどうかを返す。ASCII の大文字と小文字は区別しない。</summary>
+bool isSameLibrary(std::string_view left, std::string_view right);
 
 /// <summary>メタデータを検証し、宣言のノードを作る。</summary>
 /// <param name="name">DLL のファイル名。</param>

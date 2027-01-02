@@ -19,6 +19,7 @@ constexpr uint16_t minorVersion = 0;
 constexpr uint16_t comMinorVersion = 1; // COM インタフェースのレコードがある場合
 constexpr uint16_t functionPointerMinorVersion = 2; // 関数ポインタ型のレコードがある場合
 constexpr uint16_t ownedStringMinorVersion = 3; // 文字列型の所有者がある場合
+constexpr uint16_t abiMinorVersion = 4; // ABI ID のレコードがある場合
 constexpr size_t headerSize = 24;
 
 constexpr uint16_t packageKind = 1;
@@ -30,6 +31,8 @@ constexpr uint16_t classKind = 6;
 constexpr uint16_t interfaceKind = 7;
 constexpr uint16_t comInterfaceKind = 8;
 constexpr uint16_t functionPointerKind = 9;
+constexpr uint16_t abiKind = 10;
+constexpr uint16_t usedAbiKind = 11;
 
 // 引数のレコードの isConst
 constexpr uint8_t constParameter = 1;
@@ -443,7 +446,7 @@ std::map<std::string_view, Package> collectPackages(const std::vector<const yca:
 
 } // namespace
 
-std::string createMetadata(const Program& program)
+std::string createMetadata(const Program& program, std::string_view abiId, std::set<std::string> usedAbis)
 {
 	const std::map<std::string_view, Package> packages = collectPackages(program.sources());
 	uint32_t recordCount = 0;
@@ -482,13 +485,25 @@ std::string createMetadata(const Program& program)
 		appendString(payload, package);
 		appendString(payload, name);
 		add(externalRecords, externalTypeKind, payload);
+		// 関数を使わなくても、型の配置に依存する
+		for (const auto& [key, abi] : program.abis()) {
+			if (abi.library == library) usedAbis.insert(key);
+		}
+	}
+	std::string abiRecords;
+	if (!abiId.empty()) add(abiRecords, abiKind, guidBytes(abiId));
+	for (const std::string& key : usedAbis) {
+		const ReferencedAbi& abi = program.abis().at(key);
+		std::string payload;
+		appendString(payload, abi.library);
+		add(abiRecords, usedAbiKind, payload + guidBytes(abi.id));
 	}
 
-	const std::string records = packageRecords + externalRecords + structureRecords + enumerationRecords + interfaceRecords + comInterfaceRecords + functionPointerRecords + classRecords + functionRecords;
+	const std::string records = packageRecords + externalRecords + structureRecords + enumerationRecords + interfaceRecords + comInterfaceRecords + functionPointerRecords + classRecords + functionRecords + abiRecords;
 	std::string result(magic);
 	append(result, majorVersion);
 	// 追加した種類のレコードが無い場合は、以前のコンパイラでも読める
-	append(result, writer.usesOwnedString() ? ownedStringMinorVersion : !functionPointerRecords.empty() ? functionPointerMinorVersion : !comInterfaceRecords.empty() ? comMinorVersion : minorVersion);
+	append(result, !abiRecords.empty() ? abiMinorVersion : writer.usesOwnedString() ? ownedStringMinorVersion : !functionPointerRecords.empty() ? functionPointerMinorVersion : !comInterfaceRecords.empty() ? comMinorVersion : minorVersion);
 	append(result, checkedLength(headerSize + records.size()));
 	append(result, recordCount);
 	append(result, uint32_t{ 0 }); // reserved

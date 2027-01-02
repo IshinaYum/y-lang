@@ -19,6 +19,7 @@
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 
 #include "debug_info.h"
 #include "errors.h"
@@ -2853,12 +2854,24 @@ public:
 		if (!hasConstructor) generateConstructor(node_, yca::Access::Public);
 	}
 
+	/// <summary>標準ライブラリの、関数だけを持つクラスのうち、使う関数と静的プロパティだけを生成する。</summary>
+	void runUsed()
+	{
+		for (uint32_t i = 1; i < node_.getChildCount(); ++i) {
+			const INode& member = *node_.getChild(i);
+			if (!module_.program().usesLibrary(member)) continue;
+			if (isProperty(member)) generateProperty(member);
+			if (member.getKind() == NodeKind::ClassFunction) generateFunction(member, member, textOf(member), *member.getChild(2), false);
+		}
+	}
+
 private:
 	/// <summary>別のコンパイル単位から参照できるメンバーかどうかを返す。</summary>
 	bool isExposed(yca::Access access) const
 	{
-		// 組み込みクラスの実体は、EXE と DLL のそれぞれが持つ
-		return node_.getAccess() == yca::Access::Public && isVisibleOutside(access) && module_.program().builtinIdentifierOf(node_) == 0;
+		// 組み込みクラスと標準ライブラリの実体は、EXE と DLL のそれぞれが持つ
+		const Program& program = module_.program();
+		return node_.getAccess() == yca::Access::Public && isVisibleOutside(access) && program.builtinIdentifierOf(node_) == 0 && !program.isLibraryClass(node_);
 	}
 
 	/// <summary>クラスと基底クラスが実装した、すべてのインタフェースの表を生成する。</summary>
@@ -3483,6 +3496,26 @@ void generateStringFunctions(const ModuleGenerator& generator)
 	}
 }
 
+/// <summary>標準ライブラリのうち、利用者のソースが使うものを生成する。</summary>
+void generateLibrary(ModuleGenerator& generator)
+{
+	const Program& program = generator.program();
+	for (const INode* source : program.libraries()) {
+		for (uint32_t i = 0; i < source->getChildCount(); ++i) {
+			const INode& child = *source->getChild(i);
+			if (child.getKind() == NodeKind::Class) {
+				ClassGenerator definition(generator, child, nullptr);
+				if (program.builtinIdentifierOf(child) == 0) definition.runUsed();
+				else if (program.usesLibrary(child)) definition.run();
+			} else if (child.getKind() == NodeKind::Function && program.usesLibrary(child)) {
+				llvm::Function* const function = generator.functionOf(child);
+				generator.setVisibility(*function, false);
+				FunctionGenerator(generator, function, signatureOf(child), nullptr, nullptr).generate(child, function->getName().str(), *child.getChild(2));
+			}
+		}
+	}
+}
+
 // 大きなスタックを使う関数の先頭で、LLVM が呼び出す関数。
 // rax バイトの領域を 1 ページ（4096 バイト）ずつ順に触り、スタックを伸ばす。rax を含むすべてのレジスターを変えない
 constexpr const char* stackProbe = R"(
@@ -3602,11 +3635,36 @@ void generateRuntime(llvm::Module& module, const Program& program, const CodeOpt
 		}
 	}
 	if (program.usesArrays()) generateArrayFunctions(generator);
+	generateLibrary(generator);
+	if (!options.abiId.empty()) {
+		llvm::Type* const type = llvm::Type::getInt8Ty(module.getContext());
+		auto* const abi = new llvm::GlobalVariable(module, type, true, llvm::GlobalValue::ExternalLinkage, llvm::ConstantInt::get(type, 0), abiSymbolOf(options.abiId));
+		abi->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
+	}
 	module.appendModuleInlineAsm(llvm::StringRef(stackProbe));
 	module.appendModuleInlineAsm(llvm::StringRef(memoryFunctions));
 	// 浮動小数を使うと、LLVM が参照するシンボル
 	new llvm::GlobalVariable(module, llvm::Type::getInt32Ty(module.getContext()), true, llvm::GlobalValue::ExternalLinkage,
 		llvm::ConstantInt::get(llvm::Type::getInt32Ty(module.getContext()), 0), "_fltused");
+}
+
+std::set<std::string> importAbis(llvm::Module& module, const Program& program)
+{
+	std::set<std::string> result;
+	for (const auto& [library, abi] : program.abis()) {
+		const std::string prefix = Program::importSymbol(library, "");
+		const auto isUsed = [&](const llvm::GlobalValue& value) {
+			llvm::StringRef name = value.getName();
+			name.consume_front("__imp_");
+			return !value.use_empty() && name.starts_with(prefix);
+		};
+		if (std::none_of(module.begin(), module.end(), isUsed) && std::none_of(module.global_begin(), module.global_end(), isUsed)) continue;
+		auto* const address = new llvm::GlobalVariable(module, llvm::PointerType::getUnqual(module.getContext()), true, llvm::GlobalValue::ExternalLinkage, nullptr,
+			"__imp_" + Program::importSymbol(library, abiSymbolOf(abi.id)));
+		llvm::appendToUsed(module, { address });
+		result.insert(library);
+	}
+	return result;
 }
 
 } // namespace yc

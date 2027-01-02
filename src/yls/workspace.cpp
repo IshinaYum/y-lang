@@ -85,6 +85,7 @@ bool isSameSettings(const Settings& left, const Settings& right)
 	return left.project == right.project
 		&& a.target == b.target && a.warningLevel == b.warningLevel
 		&& a.warningsAsErrors == b.warningsAsErrors && a.disabledWarnings == b.disabledWarnings
+		&& left.isStandardLibraryMissing == right.isStandardLibraryMissing
 		&& a.analysis.intType == b.analysis.intType && a.analysis.charType == b.analysis.charType
 		&& a.analysis.stringType == b.analysis.stringType && a.analysis.stringNewline == b.analysis.stringNewline
 		&& std::equal(left.references.begin(), left.references.end(), right.references.begin(), right.references.end(),
@@ -92,36 +93,42 @@ bool isSameSettings(const Settings& left, const Settings& right)
 		&& isSameSources(left.sources, right.sources);
 }
 
-/// <summary>参照する DLL のメタデータを読み込み、yca が対応する形式であることを確認する。</summary>
-std::vector<Reference> readReferences(const yc::CommandLine& options)
+/// <summary>参照する DLL のメタデータを読み込んで設定に加え、yca が対応する形式であることを確認する。</summary>
+/// <param name="settings">解析の指定を読み込んだ設定。</param>
+void readReferences(Settings& settings)
 {
-	std::vector<Reference> result;
-	const std::vector<std::wstring> paths = yc::collectReferences(options);
-	if (paths.empty()) return result;
+	const yc::CommandLine& options = settings.options;
+	const yc::References references = yc::collectReferences(options);
+	settings.isStandardLibraryMissing = references.isStandardLibraryMissing;
+	if (references.paths.empty()) return;
 
 	yca::IAnalyzer* created = nullptr;
 	if (ycaCreateAnalyzer(YCA_API_VERSION, &options.analysis, &created) != yca::Status::Ok) {
 		throw yc::FatalError(yc::ExitCode::InternalError, "参照する DLL を検査できません");
 	}
 	const std::unique_ptr<yca::IAnalyzer, AnalyzerReleaser> analyzer(created);
-	for (const std::wstring& path : paths) {
+	for (const std::wstring& path : references.paths) {
 		Reference reference;
 		reference.path = yc::absolutePath(path);
 		// 読み込み中の変更を見落とさないように、内容より先に調べる
 		reference.stamp = readStamp(reference.path);
 		reference.name = yc::toUtf8(std::filesystem::path(path).filename().wstring());
-		reference.metadata = yc::readReferenceMetadata(path);
+		reference.metadata = yc::readReferenceMetadata(path, references.isAutomaticPath(path));
 		const yca::Status status = analyzer->addReference(reference.name.data(), static_cast<uint32_t>(reference.name.size()),
 			reference.metadata.data(), static_cast<uint32_t>(reference.metadata.size()));
 		if (status == yca::Status::UnsupportedMetadata) {
 			throw yc::FatalError(yc::ExitCode::InternalError, "参照する DLL '" + yc::toUtf8(path) + "' のメタデータの形式に、この yls は対応していません");
 		}
+		if (status == yca::Status::AbiMismatch) {
+			yca::AbiConflict conflict{};
+			if (ycaGetAbiConflict(analyzer.get(), &conflict) != yca::Status::Ok) throw yc::FatalError(yc::ExitCode::InternalError, "参照する DLL を検査できません");
+			throw yc::FatalError(yc::ExitCode::CommandLineError, yc::describeAbiConflict(conflict));
+		}
 		if (status != yca::Status::Ok) {
 			throw yc::FatalError(yc::ExitCode::InternalError, "参照する DLL '" + yc::toUtf8(path) + "' のメタデータが壊れています");
 		}
-		result.push_back(std::move(reference));
+		settings.references.push_back(std::move(reference));
 	}
-	return result;
 }
 
 } // namespace
@@ -194,6 +201,29 @@ bool isWithin(const std::wstring& key, const std::wstring& directoryKey)
 	return directoryKey.back() == L'\\' || key[directoryKey.size()] == L'\\';
 }
 
+const Settings& DefaultSettings::get()
+{
+	// 読み込み中の変更を見落とさないように、内容より先に調べる
+	const FileStamp stamp = readStamp(yc::automaticLibraryPath());
+	if (isLoaded_ && stamp == stamp_) return settings_;
+	isLoaded_ = true;
+	stamp_ = stamp;
+	error_.clear();
+	settings_ = {};
+	try {
+		readReferences(settings_);
+	} catch (const yc::FatalError& error) {
+		settings_ = {};
+		error_ = error.what();
+	}
+	return settings_;
+}
+
+const std::string& DefaultSettings::error() const
+{
+	return error_;
+}
+
 Folder::Folder(const std::wstring& path, std::wstring projectPath) : path_(path), projectPath_(std::move(projectPath))
 {
 	// ドライブの直下を表す区切り文字は残す
@@ -229,7 +259,7 @@ ReloadResult Folder::reload()
 			paths = yc::collectSourceFiles(next.options);
 		}
 		for (const std::wstring& path : paths) next.sources.push_back(readSource(path));
-		next.references = readReferences(next.options);
+		readReferences(next);
 		result.isChanged = !settings_ || !isSameSettings(*settings_, next);
 		settings_ = std::move(next);
 		hasFailed_ = false;
@@ -270,6 +300,7 @@ bool Folder::isStale() const
 {
 	if (hasFailed_) return true;
 	if (!settings_) return false;
+	if (settings_->isStandardLibraryMissing && !yc::isAutomaticLibraryMissing()) return true;
 	const auto isChanged = [&](const std::wstring& path, const FileStamp& stamp) { return !isWithin(pathKey(path), key_) && readStamp(path) != stamp; };
 	return (!settings_->project.empty() && isChanged(settings_->project, settings_->projectStamp))
 		|| std::any_of(settings_->sources.begin(), settings_->sources.end(), [&](const SourceFile& source) { return isChanged(source.path, source.stamp); })

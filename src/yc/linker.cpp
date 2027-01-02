@@ -5,6 +5,7 @@
 #include "errors.h"
 #include "handle.h"
 #include "object_cache.h"
+#include "source_files.h"
 #include "text.h"
 
 namespace yc {
@@ -40,21 +41,6 @@ std::string createArguments(const LinkRequest& request)
 		result += quoted(input) + "\n";
 	}
 	return result;
-}
-
-/// <summary>実行中の yc.exe のパスを返す。</summary>
-std::wstring executablePath()
-{
-	std::wstring path(MAX_PATH, L'\0');
-	for (;;) {
-		const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-		if (length == 0) failToStart();
-		if (length < path.size()) {
-			path.resize(length);
-			return path;
-		}
-		path.resize(path.size() * 2);
-	}
 }
 
 /// <summary>子プロセスに、指定したハンドルだけを引き継がせるための属性。</summary>

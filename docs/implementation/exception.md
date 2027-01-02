@@ -74,6 +74,8 @@ Windows x64 の構造化例外処理（SEH）を使います。LLVM の `invoke`
 | 4 | `system.DivideByZeroException` |
 | 5 | `system.OverflowException` |
 | 6 | `system.OutOfMemoryException` |
+| 7 | `system.io.IoException`（標準ライブラリ。[library.md](library.md) の「3.2」参照） |
+| 8 | `system.text.FormatException`（同上） |
 
 - `message` は、コンストラクタに渡された文字列の複製を所有します。`$` の付かないプロパティなので、`yc` が特別に扱います（[string.md](string.md) の「3.4」参照）。
 - 組み込みクラスの大きさとプロパティの位置は、DLL の互換性に関わります。公開した後は変えません。

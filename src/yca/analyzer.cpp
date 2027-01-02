@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 #include "builtin.h"
+#include "library.h"
 #include "lexer.h"
 #include "metadata.h"
 #include "parser.h"
@@ -53,9 +54,9 @@ struct Source {
 /// <summary>IResult の実装。</summary>
 class Result final : public IResult {
 public:
-	/// <summary>解析対象のソースと、参照する DLL と、組み込みの例外クラスを指定して作る。</summary>
-	Result(const std::vector<Source>& sources, const std::vector<Reference>& references, const Source& builtin)
-		: sources_(sources), references_(references), builtin_(builtin)
+	/// <summary>解析対象のソースと、参照する DLL と、組み込みの例外クラスと、標準ライブラリを指定して作る。</summary>
+	Result(const std::vector<Source>& sources, const std::vector<Reference>& references, const Source& builtin, const std::vector<Source>& libraries)
+		: sources_(sources), references_(references), builtin_(builtin), libraries_(libraries)
 	{
 	}
 
@@ -146,10 +147,27 @@ public:
 		return Status::Ok;
 	}
 
+	/// <summary>IResult::getLibraryCount の実装。</summary>
+	uint32_t getLibraryCount() const noexcept override
+	{
+		return static_cast<uint32_t>(libraries_.size());
+	}
+
+	/// <summary>IResult::getLibraryRoot の実装。</summary>
+	Status getLibraryRoot(uint32_t libraryIndex, const INode** root) const noexcept override
+	{
+		if (!root || libraryIndex >= libraries_.size()) return Status::InvalidArgument;
+		*root = nullptr;
+		if (stage_ != AnalysisStage::Semantic) return Status::InvalidState;
+		*root = libraries_[libraryIndex].ast.root;
+		return Status::Ok;
+	}
+
 private:
 	const std::vector<Source>& sources_;
 	const std::vector<Reference>& references_;
 	const Source& builtin_;
+	const std::vector<Source>& libraries_;
 	std::vector<Diagnostic> diagnostics_;
 	AnalysisStage stage_ = AnalysisStage::Syntax;
 };
@@ -158,9 +176,10 @@ private:
 class Analyzer final : public IEditableAnalyzer {
 public:
 	/// <summary>解析の指定を渡して作る。</summary>
-	explicit Analyzer(const Options& options) : options_(options), result_(sources_, references_, builtin_)
+	explicit Analyzer(const Options& options) : options_(options), result_(sources_, references_, builtin_, libraries_)
 	{
 		builtin_.text = builtinSource;
+		for (const std::string_view text : librarySources) libraries_.emplace_back().text = text;
 	}
 
 	/// <summary>IAnalyzer::release の実装。</summary>
@@ -250,6 +269,10 @@ public:
 			// 前の解析で書き込んだ型は、前のソースの宣言を指すことがある
 			builtin_.tokens.clear();
 			builtin_.ast = Ast{};
+			for (Source& library : libraries_) {
+				library.tokens.clear();
+				library.ast = Ast{};
+			}
 			result_.complete(analyzeAllSemantics());
 			*result = &result_;
 			return Status::Ok;
@@ -261,15 +284,69 @@ public:
 	{
 		if ((!name && nameLength != 0) || (!metadata && metadataLength != 0)) return Status::InvalidArgument;
 		if (analyzed_) return Status::InvalidState;
+		conflict_.reset();
 		return guarded([&] {
 			Reference reference;
 			const Status status = readMetadata({ name, nameLength }, { static_cast<const char*>(metadata), metadataLength }, reference);
-			if (status == Status::Ok) references_.push_back(std::move(reference));
-			return status;
+			if (status != Status::Ok) return status;
+			conflict_ = findConflict(reference);
+			if (conflict_) return Status::AbiMismatch;
+			references_.push_back(std::move(reference));
+			return Status::Ok;
 		});
 	}
 
+	/// <summary>ycaGetAbiConflict の実装。</summary>
+	Status getAbiConflict(AbiConflict& conflict) const noexcept
+	{
+		if (!conflict_) return Status::InvalidState;
+		conflict = { conflict_->library.c_str(), conflict_->firstUser.c_str(), conflict_->firstId.c_str(), conflict_->secondUser.c_str(), conflict_->secondId.c_str() };
+		return Status::Ok;
+	}
+
 private:
+	/// <summary>ABI ID が合わない DLL の組。項目の意味は AbiConflict と同じ。</summary>
+	struct Conflict {
+		/// <summary>ABI ID が合わない DLL のファイル名。</summary>
+		std::string library;
+		/// <summary>先に追加した側の DLL のファイル名。</summary>
+		std::string firstUser;
+		/// <summary>先に追加した側の ABI ID。</summary>
+		std::string firstId;
+		/// <summary>追加できなかった側の DLL のファイル名。</summary>
+		std::string secondUser;
+		/// <summary>追加できなかった側の ABI ID。</summary>
+		std::string secondId;
+	};
+
+	/// <summary>これから追加する DLL と、追加済みの DLL の ABI ID を比べる。合わない組が無い場合は空。</summary>
+	std::optional<Conflict> findConflict(const Reference& added) const
+	{
+		const Node& second = *added.ast.root;
+		for (const Reference& reference : references_) {
+			const Node& first = *reference.ast.root;
+			for (const UsedAbi& used : added.usedAbis) {
+				// 追加済みの DLL を、追加する DLL が使っている場合
+				if (isSameLibrary(used.library, first.text) && used.id != first.detail) {
+					return Conflict{ std::string(first.text), std::string(first.text), first.detail, std::string(second.text), used.id };
+				}
+				// 両方が、同じ DLL を使っている場合
+				for (const UsedAbi& other : reference.usedAbis) {
+					if (isSameLibrary(used.library, other.library) && used.id != other.id) {
+						return Conflict{ other.library, std::string(first.text), other.id, std::string(second.text), used.id };
+					}
+				}
+			}
+			// 追加する DLL を、追加済みの DLL が使っている場合
+			for (const UsedAbi& other : reference.usedAbis) {
+				if (isSameLibrary(other.library, second.text) && other.id != second.detail) {
+					return Conflict{ std::string(second.text), std::string(first.text), other.id, std::string(second.text), second.detail };
+				}
+			}
+		}
+		return std::nullopt;
+	}
+
 	/// <summary>1 つのソースの字句解析と構文解析を行う。</summary>
 	void analyzeSource(Source& source) const
 	{
@@ -278,6 +355,16 @@ private:
 		source.ast = parse(tokens, source.errors);
 		source.tokens = std::move(tokens.publicTokens);
 		sortErrors(source.errors);
+	}
+
+	/// <summary>標準ライブラリのソースの字句解析と構文解析を行い、内部で使うパッケージの名前を、利用者のソースに書けないものに変える。</summary>
+	void analyzeLibrary(Source& source) const
+	{
+		analyzeSource(source);
+		for (Node* node : source.ast.root->children) {
+			const bool isPackage = node->kind == NodeKind::PackageDeclaration || node->kind == NodeKind::UsingDeclaration;
+			if (isPackage && node->text == libraryPackageAlias) node->text = libraryPackage;
+		}
 	}
 
 	/// <summary>エラーと警告を位置の順に並べる。</summary>
@@ -300,6 +387,7 @@ private:
 		if (hasErrors && options_.continueOnSyntaxError == 0) return AnalysisStage::Syntax;
 
 		analyzeSource(builtin_);
+		for (Source& library : libraries_) analyzeLibrary(library);
 		// 誤った構文木から出た意味エラーは信頼できないので、別の場所に記録して捨てる
 		std::vector<SourceErrors> discarded(sources_.size());
 		std::vector<SemanticSource> targets;
@@ -307,10 +395,14 @@ private:
 			Source& source = sources_[i];
 			targets.push_back({ source.ast, source.tokens, hasErrors ? discarded[i] : source.errors });
 		}
+		for (Source& library : libraries_) targets.push_back({ library.ast, library.tokens, library.errors, true });
 		targets.push_back({ builtin_.ast, builtin_.tokens, builtin_.errors, true });
 		analyzeSemantics(targets, references_, options_);
 		// 組み込みクラスの誤りは、利用者には直せない
 		if (!builtin_.errors.empty()) throw std::logic_error("組み込みクラスの解析に失敗しました");
+		for (const Source& library : libraries_) {
+			if (!library.errors.empty()) throw std::logic_error("標準ライブラリの解析に失敗しました");
+		}
 		if (hasErrors) return AnalysisStage::Syntax;
 		for (Source& source : sources_) {
 			sortErrors(source.errors);
@@ -321,7 +413,9 @@ private:
 	Options options_;
 	std::vector<Source> sources_;
 	std::vector<Reference> references_;
+	std::optional<Conflict> conflict_; // 直前の addReference で見つかった、ABI ID が合わない組
 	Source builtin_; // 組み込みの例外クラス
+	std::vector<Source> libraries_; // 標準ライブラリ
 	Result result_;
 	bool analyzed_ = false;
 };
@@ -363,4 +457,10 @@ yca::Status ycaCreateEditableAnalyzer(uint32_t apiVersion, const yca::Options* o
 	const yca::Status status = ycaCreateAnalyzer(apiVersion, options, &created);
 	if (status == yca::Status::Ok) *analyzer = static_cast<yca::IEditableAnalyzer*>(created);
 	return status;
+}
+
+yca::Status ycaGetAbiConflict(const yca::IAnalyzer* analyzer, yca::AbiConflict* conflict) noexcept
+{
+	if (!analyzer || !conflict) return yca::Status::InvalidArgument;
+	return static_cast<const yca::Analyzer*>(analyzer)->getAbiConflict(*conflict);
 }

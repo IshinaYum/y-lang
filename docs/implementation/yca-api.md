@@ -96,6 +96,8 @@ protected:
 // IResult のメンバー
 virtual Status getRoot(uint32_t sourceIndex, const INode** root) const noexcept = 0;
 virtual Status getReferenceRoot(uint32_t referenceIndex, const INode** root) const noexcept = 0;  // 参照する DLL の宣言
+virtual uint32_t getLibraryCount() const noexcept = 0;  // 標準ライブラリのソースの数
+virtual Status getLibraryRoot(uint32_t libraryIndex, const INode** root) const noexcept = 0;  // 標準ライブラリの構文木
 ```
 
 - `NodeKind`・`ValueType`・`Access` の値は変えません。`NodeKind` ごとの子ノードの意味は、列挙型のコメントに書きます。

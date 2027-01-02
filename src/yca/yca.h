@@ -27,6 +27,7 @@ enum class Status : int32_t {
 	InternalError = 6,      // 内部エラー
 	InvalidMetadata = 7,    // 参照する DLL のメタデータが壊れている
 	UnsupportedMetadata = 8, // 参照する DLL のメタデータが、対応していないバージョンである
+	AbiMismatch = 9,        // 参照する DLL の間で、ABI ID が合わない
 };
 
 /// <summary>int がどの型のエイリアスになるか（--int-type）。</summary>
@@ -221,7 +222,7 @@ enum class NodeKind : uint32_t {
 	Member = 32, // メンバー名 [式]。配列と文字列の length・handle の場合、getDeclaration は nullptr
 	Cast = 33, // [型, 式]
 	Error = 34, // 解析できなかった部分
-	Reference = 35, // 参照する DLL のファイル名 [ReferencePackage...]
+	Reference = 35, // 参照する DLL のファイル名 [ReferencePackage...]。detail は、小文字の UUID で表した ABI ID（無い場合は空）
 	ReferencePackage = 36, // パッケージ名 [ReferenceFunction・ReferenceStruct・ReferenceEnum・ReferenceClass...]。public な定義だけを含む
 	ReferenceFunction = 37, // 関数名 [ParameterList, 戻り値の型?]
 	Struct = 38, // 構造体名 [継承元の型?, Field...]
@@ -399,6 +400,14 @@ public:
 	/// <param name="root">パッケージ system の宣言の根。</param>
 	virtual Status getBuiltinRoot(const INode** root) const noexcept = 0;
 
+	/// <summary>コンパイラに組み込まれた標準ライブラリの、ソースの数を返す。</summary>
+	virtual uint32_t getLibraryCount() const noexcept = 0;
+
+	/// <summary>標準ライブラリのソース 1 つの、構文木の根（NodeKind::CompilationUnit）を取得する。意味解析まで終わっていない場合は InvalidState。</summary>
+	/// <param name="libraryIndex">標準ライブラリのソースの番号（0 から）。</param>
+	/// <param name="root">構文木の根。</param>
+	virtual Status getLibraryRoot(uint32_t libraryIndex, const INode** root) const noexcept = 0;
+
 protected:
 	~IResult() = default;
 };
@@ -418,6 +427,7 @@ public:
 	/// <summary>参照する DLL を追加する。文字列とメタデータは yca がコピーする。analyze の後は呼び出せない。</summary>
 	/// <remarks>
 	/// メタデータを読めない場合は InvalidMetadata か UnsupportedMetadata を返し、その DLL は追加しない。
+	/// 追加済みの DLL と ABI ID が合わない場合は AbiMismatch を返し、その DLL は追加しない。内容は ycaGetAbiConflict で取得する。
 	/// 失敗した後も、IAnalyzer は使い続けられる。
 	/// </remarks>
 	/// <param name="name">DLL のファイル名。</param>
@@ -446,6 +456,16 @@ public:
 	virtual Status reanalyze(const IResult** result) noexcept = 0;
 };
 
+/// <summary>ABI ID が合わない DLL の組。</summary>
+/// <remarks>文字列は NUL で終わる UTF-8。次に addReference を呼ぶか、IAnalyzer を解放するまで有効。</remarks>
+struct AbiConflict {
+	const char* library;    // ABI ID が合わない DLL のファイル名
+	const char* firstUser;  // 先に追加した側の DLL のファイル名。library 自身の場合もある
+	const char* firstId;    // 先に追加した側の ABI ID。library 自身に無い場合は空文字列
+	const char* secondUser; // 追加できなかった側の DLL のファイル名。library 自身の場合もある
+	const char* secondId;   // 追加できなかった側の ABI ID。library 自身に無い場合は空文字列
+};
+
 } // namespace yca
 
 /// <summary>IAnalyzer を作る。</summary>
@@ -456,3 +476,9 @@ extern "C" YCA_API yca::Status ycaCreateAnalyzer(uint32_t apiVersion, const yca:
 
 /// <summary>編集後の再解析に対応する IEditableAnalyzer を作る。</summary>
 extern "C" YCA_API yca::Status ycaCreateEditableAnalyzer(uint32_t apiVersion, const yca::Options* options, yca::IEditableAnalyzer** analyzer) noexcept;
+
+/// <summary>直前の addReference が AbiMismatch を返した場合に、その内容を取得する。それ以外の場合は InvalidState。</summary>
+/// <remarks>IAnalyzer に仮想関数を追加すると、派生する IEditableAnalyzer の関数の位置が変わるので、関数にしている。</remarks>
+/// <param name="analyzer">ycaCreateAnalyzer か ycaCreateEditableAnalyzer で作ったもの。</param>
+/// <param name="conflict">ABI ID が合わない DLL の組。</param>
+extern "C" YCA_API yca::Status ycaGetAbiConflict(const yca::IAnalyzer* analyzer, yca::AbiConflict* conflict) noexcept;

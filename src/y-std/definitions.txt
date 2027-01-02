@@ -1,0 +1,10 @@
+package system.text
+class 0 1 StringBuilder16 size=16
+  prop impl 8 system.text.StringBuilder16Impl flags=1 set=8 at=8
+  prop length 1 int64 flags=8 set=1 at=0
+  new 1 ()
+  method 1 append(text:string16)
+  method 1 appendChar(c:char16)
+  method 1 clear()
+  method 1 toString():$string16
+abi 7b478ca078be9341953016735df18283

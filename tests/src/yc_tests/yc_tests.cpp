@@ -46,7 +46,7 @@ public:
 		Assert::IsTrue(result.analysis.stringNewline == yca::StringNewline::Lf);
 		Assert::AreEqual(size_t{ 1 }, result.sourceFiles.size());
 		Assert::IsTrue(result.target == yc::Target::Exe && result.subsystem == yc::Subsystem::Console && !result.optimize);
-		Assert::IsTrue(result.output.empty() && result.objectDirectory.empty());
+		Assert::IsTrue(result.output.empty() && result.objectDirectory.empty() && result.abiId.empty());
 	}
 
 	/// <summary>オプションとソースファイルを、順序によらず指定できること。</summary>
@@ -125,6 +125,19 @@ public:
 			{ L"a.y", L"--target=lib" },
 			{ L"a.y", L"--subsystem=native" },
 			{ L"a.y", L"--subsystem=console", L"--target=dll" },
+			{ L"a.y", L"--target=dll", L"--id" },
+			{ L"a.y", L"--target=dll", L"--id=" },
+			{ L"a.y", L"--target=dll", L"--id=00000000-0000-0000-0000-000000000000" },
+			{ L"a.y", L"--target=dll", L"--id=12345678-90ab-cdef-1234-567890abcde" },
+			{ L"a.y", L"--target=dll", L"--id=12345678-90ab-cdef-1234-567890abcdef0" },
+			{ L"a.y", L"--target=dll", L"--id=12345678-90ab-cdef-1234-567890abcdeg" },
+			{ L"a.y", L"--target=dll", L"--id=1234567890abcdef1234567890abcdef" },
+			{ L"a.y", L"--target=dll", L"--id=123456789-0ab-cdef-1234-567890abcdef" },
+			{ L"a.y", L"--target=dll", L"--id={12345678-90ab-cdef-1234-567890abcdef}" },
+			{ L"a.y", L"--target=dll", L"--id=12345678-90ab-cdef-1234-567890abcde\uff11" },
+			{ L"a.y", L"--target=dll", L"--id=12345678-90ab-cdef-1234-567890abcdef", L"--id=12345678-90ab-cdef-1234-567890abcdef" },
+			{ L"a.y", L"--id=12345678-90ab-cdef-1234-567890abcdef" },
+			{ L"a.y", L"--target=exe", L"--id=12345678-90ab-cdef-1234-567890abcdef" },
 			{ L"a.y", L"-O1" },
 			{ L"a.y", L"-O0", L"-O2" },
 			{ L"a.y", L"-O2", L"-O2" },
@@ -155,6 +168,46 @@ public:
 		}
 	}
 
+	/// <summary>ABI ID を小文字に揃えること。プロジェクトの値を上書きでき、EXE に変えた場合は無視すること。</summary>
+	TEST_METHOD(AbiId)
+	{
+		const std::string expected = "12345678-90ab-cdef-1234-567890abcdef";
+		Assert::AreEqual(expected, yc::parseCommandLine({ L"a.y", L"--id=12345678-90AB-cdef-1234-567890ABCDEF", L"--target=dll" }).abiId);
+
+		const TemporaryDirectory directory;
+		const std::wstring project = L"--project=" + directory.write(L"lib.yproj", R"({"version":2,"sourceFiles":["a.y"],"target":"dll","id":"12345678-90AB-CDEF-1234-567890abcdef","output":"a.dll"})");
+		const std::wstring other = L"--id=11111111-2222-3333-4444-555555555555";
+		Assert::AreEqual(expected, yc::parseCommandLine({ project }).abiId);
+		Assert::AreEqual(expected, yc::parseCommandLine({ project, L"--target=dll" }).abiId);
+		Assert::AreEqual(std::string("11111111-2222-3333-4444-555555555555"), yc::parseCommandLine({ project, other }).abiId);
+		Assert::IsTrue(yc::parseCommandLine({ project, L"--target=exe", L"-o", L"a.exe" }).abiId.empty());
+		assertFatal(yc::ExitCode::CommandLineError, [&] { yc::parseCommandLine({ project, L"--target=exe", L"-o", L"a.exe", other }); });
+
+		const std::wstring executable = L"--project=" + directory.write(L"app.yproj", R"({"version":1,"sourceFiles":["a.y"],"output":"a.exe"})");
+		assertFatal(yc::ExitCode::CommandLineError, [&] { yc::parseCommandLine({ executable, other }); });
+		Assert::IsFalse(yc::parseCommandLine({ executable, other, L"--target=dll", L"-o", L"a.dll" }).abiId.empty());
+	}
+
+	/// <summary>--no-std とプロジェクトの standardLibrary の、どちらかを指定すると自動参照しないこと。</summary>
+	TEST_METHOD(StandardLibrary)
+	{
+		Assert::IsTrue(yc::parseCommandLine({ L"a.y" }).standardLibrary);
+		Assert::IsFalse(yc::parseCommandLine({ L"a.y", L"--no-std" }).standardLibrary);
+		assertFatal(yc::ExitCode::CommandLineError, [] { yc::parseCommandLine({ L"a.y", L"--no-std=1" }); });
+		assertFatal(yc::ExitCode::CommandLineError, [] { yc::parseCommandLine({ L"a.y", L"--no-std", L"--no-std" }); });
+
+		const TemporaryDirectory directory;
+		const auto project = [&](const std::string& settings) {
+			return L"--project=" + directory.write(L"app.yproj", "{\"sourceFiles\":[\"a.y\"],\"output\":\"a.exe\"," + settings + "}");
+		};
+		Assert::IsTrue(yc::parseCommandLine({ project(R"("version":1)") }).standardLibrary);
+		Assert::IsFalse(yc::parseCommandLine({ project(R"("version":1)"), L"--no-std" }).standardLibrary);
+		Assert::IsTrue(yc::parseCommandLine({ project(R"("version":2,"standardLibrary":true)") }).standardLibrary);
+		Assert::IsFalse(yc::parseCommandLine({ project(R"("version":2,"standardLibrary":false)") }).standardLibrary);
+		assertFatal(yc::ExitCode::CommandLineError, [&] { yc::parseCommandLine({ project(R"("version":1,"standardLibrary":false)") }); });
+		assertFatal(yc::ExitCode::CommandLineError, [&] { yc::parseCommandLine({ project(R"("version":2,"standardLibrary":"false")") }); });
+	}
+
 	/// <summary>プロジェクトの設定を読み込み、明示したオプションで上書きする。</summary>
 	TEST_METHOD(ProjectOptions)
 	{
@@ -178,7 +231,14 @@ public:
 			R"({"version":2,"unknown":true})", R"({"version":1,"version":1,"sourceFiles":["main.y"]})",
 			R"({"version":1,"sourceFiles":["../outside.y"]})", R"({"version":1,"sourceFiles":["main.y"],})",
 			R"({"version":1,"sourceFiles":[]})", R"({"version":1,"sourceFiles":["main.y"],"unknown":1})",
-			R"({"version":1,"sourceFiles":["main.y"],"target":"dll","subsystem":"console"})"
+			R"({"version":1,"sourceFiles":["main.y"],"target":"dll","subsystem":"console"})",
+			R"({"version":0,"sourceFiles":["main.y"]})", R"({"version":3,"sourceFiles":["main.y"]})",
+			R"({"version":2,"sourceFiles":["main.y"],"unknown":1})",
+			R"({"version":1,"sourceFiles":["main.y"],"target":"dll","id":"12345678-90ab-cdef-1234-567890abcdef"})",
+			R"({"version":2,"sourceFiles":["main.y"],"id":"12345678-90ab-cdef-1234-567890abcdef"})",
+			R"({"version":2,"sourceFiles":["main.y"],"target":"dll","id":1})",
+			R"({"version":2,"sourceFiles":["main.y"],"target":"dll","id":""})",
+			R"({"version":2,"sourceFiles":["main.y"],"target":"dll","id":"00000000-0000-0000-0000-000000000000"})"
 		}) {
 			const std::wstring project = directory.write(L"bad.yproj", content);
 			assertFatal(yc::ExitCode::CommandLineError, [&] { yc::parseCommandLine({ L"--project=" + project, L"--check" }); });
