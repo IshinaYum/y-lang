@@ -213,7 +213,7 @@ async function activate(context) {
         output.appendLine("言語サーバーは Windows x64 で動作します。");
         return;
     }
-    context.subscriptions.push(vscode.tasks.registerTaskProvider("y-lang", createTaskProvider(vscode)));
+    context.subscriptions.push(vscode.tasks.registerTaskProvider("y-lang", createTaskProvider(vscode, context.extensionPath)));
 
     const opened = new Set();
     let refreshTimer;

@@ -322,6 +322,106 @@ public:
 		}
 	}
 
+	/// <summary>作成したときと ABI ID の違う DLL を、Windows が読み込まないこと。EXE からも、別の DLL からも確かめる。</summary>
+	TEST_METHOD(AbiIdAtRuntime)
+	{
+		const std::wstring first = L"--target=dll --id=11111111-2222-3333-4444-555555555555 ";
+		for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g " }) {
+			const TemporaryDirectory directory;
+			const std::string library = "package lib; public class C { public static prop count: int32 = 5; public prop size: int32 = 7; } public func f(): int32 { 3 }";
+			directory.write(L"lib.y", library);
+			directory.write(L"more.y", library + " public func g(): int32 { 4 }");
+			directory.write(L"middle.y", "package middle; public func twice(): int32 { lib.f() * 2 }");
+			compile(option + first + L"lib.y", directory);
+			compile(option + L"--target=dll -r lib.dll middle.y", directory);
+			// 関数、静的プロパティ、クラスのどれか 1 つだけを使う場合と、DLL を通して使う場合
+			const std::pair<std::wstring, std::string> programs[] = {
+				{ L"function", "f()" }, { L"property", "C.count" }, { L"class", "const $c: C = new(); c.size" }, { L"chain", "middle.twice()" },
+			};
+			const int results[] = { 3, 5, 7, 6 };
+			for (const auto& [name, body] : programs) {
+				directory.write(name + L".y", "package app; using lib; public func entrypoint(): int32 { " + body + " }");
+				compile(option + L"-r lib.dll -r middle.dll " + name + L".y", directory);
+			}
+			directory.write(L"unused.y", "package app; public func entrypoint(): int32 { 9 }");
+			compile(option + L"-r lib.dll unused.y", directory);
+
+			const auto check = [&](const wchar_t* description, bool isCompatible) {
+				for (size_t i = 0; i < std::size(programs); ++i) {
+					const int expected = isCompatible ? results[i] : static_cast<int>(0xC0000139); // STATUS_ENTRYPOINT_NOT_FOUND
+					Assert::AreEqual(expected, run(programs[i].first + L".exe", directory), (option + description + L" " + programs[i].first).c_str());
+				}
+				// 実行中に読み込む場合
+				const HMODULE module = LoadLibraryExW((directory.path() / L"middle.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+				const DWORD error = module ? ERROR_SUCCESS : GetLastError();
+				if (module) FreeLibrary(module);
+				Assert::AreEqual(static_cast<DWORD>(isCompatible ? ERROR_SUCCESS : ERROR_PROC_NOT_FOUND), error, (option + description).c_str());
+			};
+			check(L"same", true);
+			compile(option + first + L"more.y -o lib.dll", directory);
+			check(L"added", true);
+			compile(option + L"--target=dll --id=11111111-2222-3333-4444-555555555556 lib.y", directory);
+			check(L"different", false);
+			compile(option + L"--target=dll lib.y", directory);
+			check(L"none", false);
+			// 使わない DLL は、照合も読み込みもしない
+			std::filesystem::remove(directory.path() / L"lib.dll");
+			Assert::AreEqual(9, run(L"unused.exe", directory));
+		}
+	}
+
+	/// <summary>DLL の ABI ID が変わった場合に、それを使うソースだけを作り直すこと。</summary>
+	TEST_METHOD(AbiIdIncremental)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"lib.y", "package lib; public func f(): int32 { 3 }");
+		directory.write(L"main.y", "package app; public func entrypoint(): int32 { lib.f() + other() }");
+		directory.write(L"other.y", "package app; internal func other(): int32 { 1 }");
+		const std::wstring build = L"-r lib.dll main.y other.y";
+		compile(L"--target=dll --id=11111111-2222-3333-4444-555555555555 lib.y", directory);
+		compile(build, directory);
+		const auto before = objects(directory.path() / L"obj" / L"main.exe");
+		compile(L"--target=dll --id=11111111-2222-3333-4444-555555555556 lib.y", directory);
+		compile(build, directory);
+		Assert::AreEqual(4, run(L"main.exe", directory));
+		const auto after = objects(directory.path() / L"obj" / L"main.exe");
+		Assert::AreEqual(before.size(), after.size());
+		for (const auto& [name, time] : after) {
+			const auto found = before.find(name);
+			Assert::AreEqual(name.starts_with(L"main.y."), found == before.end() || found->second != time, name.c_str());
+		}
+	}
+
+	/// <summary>一緒に使えない ABI ID の DLL を指定した場合は、コンパイルに失敗すること。</summary>
+	TEST_METHOD(AbiIdMismatch)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"lib.y", "package lib; public func f(): int32 { 3 }");
+		directory.write(L"a.y", "package a; public func f(): int32 { lib.f() }");
+		directory.write(L"b.y", "package b; public func f(): int32 { lib.f() }");
+		directory.write(L"main.y", "package app; public func entrypoint(): int32 { 0 }");
+		const std::string first = "11111111-2222-3333-4444-555555555555";
+		const std::string second = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+		const auto library = [&](const std::string& id) { compile(L"--target=dll " + (id.empty() ? L"" : L"--id=" + std::wstring(id.begin(), id.end()) + L" ") + L"lib.y", directory); };
+		library(first);
+		compile(L"--target=dll -r lib.dll a.y", directory);
+		library(second);
+		compile(L"--target=dll -r lib.dll b.y", directory);
+		// 指定の順序によらず、同じ内容を表示する
+		for (const std::wstring references : { L"-r lib.dll -r a.dll ", L"-r a.dll -r lib.dll ", L"--check -r a.dll -r lib.dll " }) {
+			assertFailure(2, "'lib.dll' の ABI ID は " + second + " ですが、'a.dll' は ABI ID が " + first + " の 'lib.dll' を使って作られています", references + L"main.y", directory);
+		}
+		assertFailure(2, "'a.dll' は ABI ID が " + first + " の 'lib.dll' を使って作られていますが、'b.dll' は ABI ID が " + second + " の", L"-r a.dll -r b.dll main.y", directory);
+		compile(L"-r lib.dll -r b.dll main.y", directory);
+		compile(L"-r a.dll main.y", directory);
+		library("");
+		assertFailure(2, "'lib.dll' には ABI ID がありませんが、'a.dll' は", L"-r lib.dll -r a.dll main.y", directory);
+		// ABI ID のない DLL を使って作ったものは、照合しない
+		compile(L"--target=dll -r lib.dll a.y", directory);
+		library(first);
+		compile(L"-r lib.dll -r a.dll main.y", directory);
+	}
+
 	/// <summary>DLL の指定の誤り。失敗した場合は、前回の出力を残すこと。</summary>
 	TEST_METHOD(InvalidReferences)
 	{

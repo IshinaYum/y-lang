@@ -22,4 +22,7 @@ void checkReferenceOutput(const std::vector<std::wstring>& references, const std
 /// <summary>DLL からメタデータを取り出す。DLL のコードは実行しない。取り出せない場合は FatalError を投げる。</summary>
 std::string readReferenceMetadata(const std::wstring& path);
 
+/// <summary>参照する DLL の間で ABI ID が合わないことを表す、エラーの文を返す。</summary>
+std::string describeAbiConflict(const yca::AbiConflict& conflict);
+
 } // namespace yc

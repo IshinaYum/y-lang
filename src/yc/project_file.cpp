@@ -266,8 +266,8 @@ CommandLine readProject(const std::wstring& name)
 	catch (const FatalError& error) { throw FatalError(error.exitCode(), "プロジェクトファイル '" + toUtf8(path) + "': " + error.what()); }
 	if (root.kind != JsonValue::Kind::Object) fail("プロジェクトファイル '" + toUtf8(path) + "' は JSON オブジェクトにしてください");
 	const auto version = root.object.find("version");
-	if (version == root.object.end() || version->second.kind != JsonValue::Kind::Number || version->second.number != 1) {
-		fail("プロジェクトファイル '" + toUtf8(path) + "' の version に対応していません（対応: 1）");
+	if (version == root.object.end() || version->second.kind != JsonValue::Kind::Number || version->second.number < 1 || version->second.number > 2) {
+		fail("プロジェクトファイル '" + toUtf8(path) + "' の version に対応していません（対応: 1、2）");
 	}
 	const std::filesystem::path directory = std::filesystem::path(path).parent_path();
 	CommandLine result;
@@ -284,6 +284,8 @@ CommandLine readProject(const std::wstring& name)
 			}
 		} else if (key == "output") result.output = projectPath(projectString(value, key), directory, key, false);
 		else if (key == "objDirectory") result.objectDirectory = projectPath(projectString(value, key), directory, key, false);
+		// 形式 2 で追加した
+		else if (key == "id" && version->second.number >= 2) result.abiId = abiIdOf(Option{ L"--id", projectString(value, key) });
 		else if (key == "debug") result.debug = projectBoolean(value, key);
 		else if (key == "warningsAsErrors") result.warningsAsErrors = projectBoolean(value, key);
 		else if (key == "intType" || key == "charType" || key == "stringType" || key == "stringNewline"
@@ -300,6 +302,7 @@ CommandLine readProject(const std::wstring& name)
 		} else fail("プロジェクトファイル '" + toUtf8(path) + "' のキー '" + key + "' は不明です");
 	}
 	if (result.target == Target::Dll && hasSubsystem) fail("プロジェクトファイル '" + toUtf8(path) + "' では DLL に subsystem を指定できません");
+	if (result.target == Target::Exe && !result.abiId.empty()) fail("プロジェクトファイル '" + toUtf8(path) + "' では EXE に id を指定できません");
 	if (result.sourceFiles.empty() && result.sourceDirectories.empty()) fail("プロジェクトファイル '" + toUtf8(path) + "' に入力がありません");
 	return result;
 }

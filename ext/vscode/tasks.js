@@ -24,13 +24,22 @@ function projectForFolder(vscode, folder) {
     }
 }
 
-/** ワークスペースと現在のファイルを yc でビルドするタスクを作る。 */
-function createTaskProvider(vscode) {
+/** 設定で指定した yc、拡張機能に同梱した yc、PATH 上の yc の順に選ぶ。 */
+function resolveCompiler(vscode, folder, extensionPath) {
+    const configured = vscode.workspace.getConfiguration("y-lang", folder.uri).get("compilerPath", "");
+    if (configured) return configured;
+    const bundled = path.join(extensionPath, "bin", "yc.exe");
+    // 開発時は、同梱するファイルを用意していないことがある
+    return fs.existsSync(bundled) ? bundled : "yc";
+}
+
+/** ワークスペースと現在のファイルを yc でビルドするタスクを作る。extensionPath は拡張機能のフォルダ。 */
+function createTaskProvider(vscode, extensionPath) {
     /** タスク定義から実行内容を作る。 */
     function createTask(folder, definition) {
         if (!folder || folder.uri.scheme !== "file") return undefined;
         const root = folder.uri.fsPath;
-        const compiler = vscode.workspace.getConfiguration("y-lang", folder.uri).get("compilerPath", "yc");
+        const compiler = resolveCompiler(vscode, folder, extensionPath);
         let input;
         let output;
         let label;

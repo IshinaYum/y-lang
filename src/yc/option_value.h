@@ -109,4 +109,24 @@ inline uint32_t warningCode(const Option& option)
 	return code;
 }
 
+/// <summary>オプションの値を、ABI ID として返す。英字は小文字に揃える。</summary>
+inline std::string abiIdOf(const Option& option)
+{
+	constexpr std::wstring_view format = L"00000000-0000-0000-0000-000000000000";
+	const std::wstring& text = requireValue(option);
+	bool isValid = text.size() == format.size();
+	std::string result;
+	for (size_t i = 0; isValid && i < format.size(); ++i) {
+		const wchar_t c = text[i];
+		const bool isDigit = (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F');
+		isValid = format[i] == L'-' ? c == L'-' : isDigit;
+		if (isValid) result += static_cast<char>(c >= L'A' && c <= L'F' ? c - L'A' + L'a' : c);
+	}
+	if (!isValid) {
+		fail("オプション '" + toUtf8(option.name) + "' の値 '" + toUtf8(text) + "' は、UUID ではありません（16 進数を 8-4-4-4-12 桁で指定してください）");
+	}
+	if (text == format) fail("オプション '" + toUtf8(option.name) + "' に、すべての桁が 0 の UUID は指定できません。新しく作った UUID を指定してください");
+	return result;
+}
+
 } // namespace yc

@@ -9,7 +9,7 @@ VS Code で y-lang の `.y` ファイルを編集し、ビルドするための�
 ## 動作環境とインストール
 
 - Windows x64、VS Code 1.75 以降
-- [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)（言語サーバーの実行に必要）
+- [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)（言語サーバーとコンパイラの実行に必要）
 
 VSIX ファイルを入手したら、VS Code の拡張機能ビューで `…` →「VSIX からのインストール」を選び、ファイルを指定してください。インストール後、y-lang のソースがあるフォルダを VS Code で開きます。
 
@@ -29,7 +29,7 @@ VSIX ファイルを入手したら、VS Code の拡張機能ビューで `…` 
 
 ## ビルドする
 
-ビルドには別途 `yc.exe` が必要です。`yc.exe` を `PATH` に追加するか、VS Code の設定 `y-lang.compilerPath` に絶対パスを指定してください。VSIX に `yc.exe` は含まれません。
+コンパイラ `yc.exe` は拡張機能に含まれているので、別に用意する必要はありません。違う `yc.exe` を使う場合は、VS Code の設定 `y-lang.compilerPath` に絶対パスを指定してください。`PATH` 上のものを使う場合は、`yc` と指定します。
 
 ```json
 {

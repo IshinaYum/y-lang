@@ -30,8 +30,8 @@
       "properties": {
         "y-lang.compilerPath": {
           "type": "string",
-          "default": "yc",
-          "description": "ビルドタスクで使う yc.exe のパス。既定では PATH 上の yc を使います。"
+          "default": "",
+          "description": "ビルドタスクで使う yc.exe のパス。空の場合は、拡張機能に同梱した yc.exe を使います。PATH 上のものを使う場合は yc と指定します。"
         },
         "y-lang.projectPath": {
           "type": "string",

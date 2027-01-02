@@ -469,6 +469,37 @@ def test_changes_during_analysis(root):
         assert versions == sorted(versions) and versions[-1] == last, versions
 
 
+def test_abi_mismatch(root):
+    """一緒に使えない ABI ID の DLL は、設定エラーにする。形式 2 のプロジェクトも読める。"""
+    yc = find_yc()
+    if yc is None:
+        print("SKIP test_abi_mismatch: yc.exe がありません（YC_EXE で指定できます）")
+        return
+    library = write(root / "lib" / "lib.y", "package lib; public func one(): int32 { 1i32 }")
+    user = write(root / "lib" / "user.y", "package user; public func two(): int32 { lib.one() }")
+
+    def build(digit):
+        """ABI ID を指定して lib.dll を作る。"""
+        identifier = "-".join(digit * length for length in (8, 4, 4, 4, 12))
+        subprocess.run([yc, "--target=dll", f"--id={identifier}", "-o", root / "lib.dll", library], check=True)
+
+    build("1")
+    subprocess.run([yc, "--target=dll", "-r", root / "lib.dll", "-o", root / "user.dll", user], check=True)
+    text = "package p; public func f(): int32 { user.two() }"
+    source = write(root / "src" / "main.y", text)
+    project(root / "app.yproj", version=2, sourceDirectories=["src"], references=["lib.dll", "user.dll"],
+        target="dll", id="33333333-3333-3333-3333-333333333333")
+    with Session([root]) as session:
+        assert session.messages == [] and session.published == [], (session.messages, session.diagnostics)
+        session.open(file_uri(source), text)
+        build("2")
+        session.watch((root / "lib.dll", CHANGED))
+        assert len(session.messages) == 1 and "ABI ID" in session.messages[0] and "user.dll" in session.messages[0], session.messages
+        build("1")
+        session.watch((root / "lib.dll", CHANGED))
+        assert session.messages == [] and not session.codes(source), session.messages
+
+
 def test_shutdown_with_pending_work(_):
     """解析を待っている要求に応答してから終了する。shutdown が無い場合は、終了コードを 1 にする。"""
     uri = "untitled:Untitled-1"

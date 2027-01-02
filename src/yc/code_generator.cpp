@@ -19,6 +19,7 @@
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 
 #include "debug_info.h"
 #include "errors.h"
@@ -3635,11 +3636,35 @@ void generateRuntime(llvm::Module& module, const Program& program, const CodeOpt
 	}
 	if (program.usesArrays()) generateArrayFunctions(generator);
 	generateLibrary(generator);
+	if (!options.abiId.empty()) {
+		llvm::Type* const type = llvm::Type::getInt8Ty(module.getContext());
+		auto* const abi = new llvm::GlobalVariable(module, type, true, llvm::GlobalValue::ExternalLinkage, llvm::ConstantInt::get(type, 0), abiSymbolOf(options.abiId));
+		abi->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
+	}
 	module.appendModuleInlineAsm(llvm::StringRef(stackProbe));
 	module.appendModuleInlineAsm(llvm::StringRef(memoryFunctions));
 	// 浮動小数を使うと、LLVM が参照するシンボル
 	new llvm::GlobalVariable(module, llvm::Type::getInt32Ty(module.getContext()), true, llvm::GlobalValue::ExternalLinkage,
 		llvm::ConstantInt::get(llvm::Type::getInt32Ty(module.getContext()), 0), "_fltused");
+}
+
+std::set<std::string> importAbis(llvm::Module& module, const Program& program)
+{
+	std::set<std::string> result;
+	for (const auto& [library, abi] : program.abis()) {
+		const std::string prefix = Program::importSymbol(library, "");
+		const auto isUsed = [&](const llvm::GlobalValue& value) {
+			llvm::StringRef name = value.getName();
+			name.consume_front("__imp_");
+			return !value.use_empty() && name.starts_with(prefix);
+		};
+		if (std::none_of(module.begin(), module.end(), isUsed) && std::none_of(module.global_begin(), module.global_end(), isUsed)) continue;
+		auto* const address = new llvm::GlobalVariable(module, llvm::PointerType::getUnqual(module.getContext()), true, llvm::GlobalValue::ExternalLinkage, nullptr,
+			"__imp_" + Program::importSymbol(library, abiSymbolOf(abi.id)));
+		llvm::appendToUsed(module, { address });
+		result.insert(library);
+	}
+	return result;
 }
 
 } // namespace yc

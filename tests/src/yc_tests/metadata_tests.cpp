@@ -76,6 +76,18 @@ private:
 	std::string_view data_;
 };
 
+/// <summary>16 バイトを読み、16 進数の文字列にする。</summary>
+std::string describeBytes(Reader& payload)
+{
+	constexpr const char* digits = "0123456789abcdef";
+	std::string result;
+	for (const char c : payload.bytes(16)) {
+		result += digits[static_cast<uint8_t>(c) >> 4];
+		result += digits[c & 0x0F];
+	}
+	return result;
+}
+
 /// <summary>引数の列を読み、文字列にする。所有者には「$」を付ける。</summary>
 std::string describeParameters(Reader& payload, uint16_t count)
 {
@@ -212,12 +224,15 @@ std::string describe(const std::string& metadata, int majorVersion = 6)
 			result += "com " + std::to_string(payload.integer<uint32_t>());
 			const std::string name = payload.text();
 			result += " " + std::to_string(payload.integer<uint8_t>()) + " " + name + " ";
-			for (const char c : payload.bytes(16)) {
-				constexpr const char* digits = "0123456789abcdef";
-				result += digits[static_cast<uint8_t>(c) >> 4];
-				result += digits[c & 0x0F];
-			}
+			result += describeBytes(payload);
 			result += "\n" + describeMethods(payload);
+		} else if (kind == 10) {
+			expectedMinorVersion = 4;
+			result += "abi " + describeBytes(payload) + "\n";
+		} else if (kind == 11) {
+			expectedMinorVersion = 4;
+			result += "uses " + payload.text();
+			result += " " + describeBytes(payload) + "\n";
 		} else {
 			if (kind == 9) {
 				expectedMinorVersion = 2;
@@ -256,6 +271,31 @@ public:
 			"\0\0\0\0\x01\0\0\0f\x03\x01\x01\0\x04\0\0\0bool"s
 			"\x02\0\0\0ab\x01\x04\0\0\0int8"s;
 		Assert::IsTrue(expected == readMetadata(directory.path() / L"a.dll"));
+	}
+
+	/// <summary>自分の ABI ID と、関数か型を使った DLL の ABI ID を記録すること。</summary>
+	TEST_METHOD(AbiIds)
+	{
+		for (const std::wstring option : { L"-O0 ", L"-O2 " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"b.y", "package b; public func f(): int32 { 1 }");
+			directory.write(L"types.y", "package types; public struct S { x: int32; }");
+			directory.write(L"plain.y", "package plain; public func f(): int32 { 1 }");
+			directory.write(L"unused.y", "package unused; public func f(): int32 { 1 }");
+			compile(option + L"--target=dll --id=01234567-89ab-cdef-0123-456789abcdef b.y -o B.dll", directory);
+			compile(option + L"--target=dll --id=11111111-1111-1111-1111-111111111111 types.y -o a.dll", directory);
+			compile(option + L"--target=dll --id=22222222-2222-2222-2222-222222222222 unused.y", directory);
+			compile(option + L"--target=dll plain.y", directory);
+			directory.write(L"main.y", "package app; using types; public func g(s: S): int32 { s.x + b.f() + plain.f() } public func entrypoint(): int32 { 0 }");
+			const std::wstring references = L"-r unused.dll -r B.dll -r plain.dll -r a.dll main.y";
+			const std::string uses = "uses a.dll 11111111111111111111111111111111\nuses B.dll 67452301ab89efcd0123456789abcdef\n";
+			compile(option + references, directory);
+			const std::string executable = describe(readMetadata(directory.path() / L"main.exe"));
+			Assert::IsTrue(executable.ends_with("entrypoint():int32\n0 1 g(s:types.S):int32\n" + uses), std::wstring(executable.begin(), executable.end()).c_str());
+			compile(option + L"--target=dll --id=33333333-3333-3333-3333-333333333333 " + references, directory);
+			const std::string library = describe(readMetadata(directory.path() / L"main.dll"));
+			Assert::IsTrue(library.ends_with("int32\nabi 33333333333333333333333333333333\n" + uses), std::wstring(library.begin(), library.end()).c_str());
+		}
 	}
 
 	/// <summary>宣言をすべて記録し、EXE と DLL で、ファイルの順序や最適化によらず同じ内容になること。</summary>

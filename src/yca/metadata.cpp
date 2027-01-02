@@ -25,9 +25,11 @@ constexpr uint16_t classKind = 6;
 constexpr uint16_t interfaceKind = 7;
 constexpr uint16_t comInterfaceKind = 8;
 constexpr uint16_t functionPointerKind = 9;
+constexpr uint16_t abiKind = 10;
+constexpr uint16_t usedAbiKind = 11;
 
-// IID のバイト数
-constexpr size_t iidSize = 16;
+// IID と ABI ID のバイト数
+constexpr size_t guidSize = 16;
 
 // 引数のレコードの isConst
 constexpr uint8_t constParameter = 1;
@@ -188,6 +190,7 @@ public:
 		allowsUnknown_ = minorVersion >= 1;
 		allowsFunctionPointer_ = minorVersion >= 2;
 		allowsOwnedString_ = minorVersion >= 3;
+		allowsAbi_ = minorVersion >= 4;
 		require(reader.integer<uint32_t>() == metadata.size());
 		const uint32_t recordCount = reader.integer<uint32_t>();
 		require(reader.integer<uint32_t>() == 0); // reserved
@@ -196,7 +199,7 @@ public:
 			const uint16_t kind = reader.integer<uint16_t>();
 			const uint16_t flags = reader.integer<uint16_t>();
 			Reader payload(reader.bytes(reader.integer<uint32_t>()));
-			if (kind < packageKind || kind > functionPointerKind) {
+			if (kind < packageKind || kind > usedAbiKind) {
 				require(allowsUnknown_);
 				continue;
 			}
@@ -228,10 +231,19 @@ public:
 				require(allowsUnknown_);
 				readComInterface(payload);
 				break;
-			default:
+			case functionPointerKind:
 				// マイナーバージョン 2 で追加した
 				require(allowsFunctionPointer_);
 				readFunctionPointer(payload);
+				break;
+			case abiKind:
+				// マイナーバージョン 4 で追加した
+				require(allowsAbi_ && reference_.ast.root->detail.empty());
+				reference_.ast.root->detail = readAbiId(payload);
+				break;
+			default:
+				require(allowsAbi_);
+				readUsedAbi(payload);
 				break;
 			}
 			require(payload.atEnd() || allowsUnknown_);
@@ -514,12 +526,12 @@ private:
 	void readComInterface(Reader& payload)
 	{
 		const Declaration declaration = readDeclaration(payload);
-		const std::string_view iid = payload.bytes(iidSize);
+		const std::string_view iid = payload.bytes(guidSize);
 		std::vector<Node*> children{ nullptr };
 		std::set<std::string_view> names;
 		readMethods(payload, names, children, false);
 		Node* const node = add(declaration, NodeKind::ReferenceComInterface, std::move(children));
-		node->detail = iidText(iid);
+		node->detail = guidText(iid);
 		comInterfaces_.push_back(node);
 		addType(declaration, Type(ValueType::ComInterface, *node));
 	}
@@ -535,16 +547,16 @@ private:
 		addType(declaration, Type(ValueType::NamedFunctionPointer, *node));
 	}
 
-	/// <summary>Windows の GUID の配置の IID を、8-4-4-4-12 桁の表記にする。</summary>
-	static std::string iidText(std::string_view iid)
+	/// <summary>Windows の GUID の配置のバイト列を、小文字の 8-4-4-4-12 桁の表記にする。</summary>
+	static std::string guidText(std::string_view guid)
 	{
 		constexpr std::string_view digits = "0123456789abcdef";
 		// 先頭の 3 項目は、リトルエンディアンの整数
-		constexpr size_t order[iidSize] = { 3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15 };
+		constexpr size_t order[guidSize] = { 3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15 };
 		std::string result;
-		for (size_t i = 0; i < iidSize; ++i) {
+		for (size_t i = 0; i < guidSize; ++i) {
 			if (i == 4 || i == 6 || i == 8 || i == 10) result += '-';
-			const auto byte = static_cast<uint8_t>(iid[order[i]]);
+			const auto byte = static_cast<uint8_t>(guid[order[i]]);
 			result += digits[byte >> 4];
 			result += digits[byte & 0x0F];
 		}
@@ -614,6 +626,25 @@ private:
 		require(!type.library.empty() && isQualifiedName(type.package) && isIdentifierShape(type.name));
 		std::string name = type.package + "." + type.name;
 		require(!types_.contains(name) && !isReservedClass(name) && externalTypes_.emplace(std::move(name), std::move(type)).second);
+	}
+
+	/// <summary>ABI ID を読む。</summary>
+	static std::string readAbiId(Reader& payload)
+	{
+		const std::string_view id = payload.bytes(guidSize);
+		require(id.find_first_not_of('\0') != std::string_view::npos);
+		return guidText(id);
+	}
+
+	/// <summary>使用した DLL の ABI ID のレコードを読む。</summary>
+	void readUsedAbi(Reader& payload)
+	{
+		UsedAbi used;
+		used.library = payload.text();
+		used.id = readAbiId(payload);
+		require(!used.library.empty());
+		for (const UsedAbi& other : reference_.usedAbis) require(!isSameLibrary(other.library, used.library));
+		reference_.usedAbis.push_back(std::move(used));
 	}
 
 	/// <summary>この DLL の型を、型の名前から探せるようにする。</summary>
@@ -885,6 +916,7 @@ private:
 	bool allowsUnknown_ = false; // 未知の種類のレコードと、レコードの末尾の余分なデータを読み飛ばす
 	bool allowsFunctionPointer_ = false; // 関数ポインタ型のレコードを使える
 	bool allowsOwnedString_ = false; // 文字列型の所有者を使える
+	bool allowsAbi_ = false; // マイナーバージョンが 4 以上かどうか
 	std::unordered_map<uint32_t, Package> packages_; // キーはレコードの番号
 	std::set<std::string_view> packageNames_;
 	std::unordered_map<std::string, Type> types_; // キーは「パッケージ名.型名」
@@ -903,6 +935,12 @@ private:
 };
 
 } // namespace
+
+bool isSameLibrary(std::string_view left, std::string_view right)
+{
+	const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+	return std::equal(left.begin(), left.end(), right.begin(), right.end(), [&](char a, char b) { return lower(a) == lower(b); });
+}
 
 Status readMetadata(std::string_view name, std::string_view metadata, Reference& reference)
 {

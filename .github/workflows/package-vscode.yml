@@ -18,6 +18,8 @@ jobs:
   package:
     if: github.event_name != 'pull_request' || github.event.pull_request.merged == true
     runs-on: windows-2025
+    # LLVM のキャッシュがない場合は、ビルドに時間がかかる
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
 
@@ -30,20 +32,22 @@ jobs:
           vs-version: '[18.0,19.0)'
           msbuild-architecture: x64
 
-      - name: Build yls and yca (Release x64)
+      - name: Prepare the LLVM SDK
+        id: llvm
+        uses: ./.github/actions/llvm-sdk
+
+      - name: Build yc, yls and yca (Release x64)
         shell: pwsh
         run: |
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-          $vs = & $vswhere -latest -version '[18.0,19.0)' -requires Microsoft.Component.MSBuild -property installationPath
-          if (-not $vs) { throw 'Visual Studio 2026 was not found.' }
-          & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
-          msbuild src/yls/yls.vcxproj /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+          ./.github/scripts/enter-devshell.ps1
+          msbuild y-lang.slnx "/t:yc;yls" /p:Configuration=Release /p:Platform=x64 "/p:YcLLVMSdkDir=${{ steps.llvm.outputs.directory }}" /m /v:minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test LSP server
         shell: pwsh
         env:
-          YLS_EXE: ${{ github.workspace }}\src\yls\x64\Release\yls.exe
+          YLS_EXE: ${{ github.workspace }}\x64\Release\yls.exe
+          YC_EXE: ${{ github.workspace }}\x64\Release\yc.exe
         run: python tests/src/yls_lsp_test.py
 
       - name: Stage native binaries

@@ -88,6 +88,11 @@ void addReferences(yca::IAnalyzer& analyzer, const std::vector<std::wstring>& re
 		if (status == yca::Status::UnsupportedMetadata) {
 			throw FatalError(ExitCode::InternalError, "参照する DLL '" + toUtf8(path) + "' のメタデータの形式に、この yc は対応していません");
 		}
+		if (status == yca::Status::AbiMismatch) {
+			yca::AbiConflict conflict{};
+			check(ycaGetAbiConflict(&analyzer, &conflict));
+			throw FatalError(ExitCode::CommandLineError, describeAbiConflict(conflict));
+		}
 		check(status);
 	}
 }
@@ -205,7 +210,6 @@ void build(const CommandLine& commandLine, const std::vector<std::wstring>& sour
 		check(result.getLibraryRoot(static_cast<uint32_t>(i), &libraries[i]));
 	}
 	const Program program(std::move(roots), references, *builtin, std::move(libraries));
-	const std::string metadata = createMetadata(program);
 
 	const std::filesystem::path output = absolutePath(outputPath(commandLine));
 	const std::filesystem::path outputDirectory = output.parent_path();
@@ -214,23 +218,28 @@ void build(const CommandLine& commandLine, const std::vector<std::wstring>& sour
 		? (outputDirectory / L"obj" / output.filename()).wstring() : absolutePath(commandLine.objectDirectory));
 
 	const auto debugSourceOf = [&](size_t index) { return commandLine.debug ? &debugSources[index] : nullptr; };
-	const CodeOptions options{ .isDll = commandLine.target == Target::Dll, .isWholeProgram = commandLine.optimize };
+	const CodeOptions options{ .isDll = commandLine.target == Target::Dll, .isWholeProgram = commandLine.optimize, .abiId = commandLine.abiId };
+	std::set<std::string> usedAbis;
+	const auto compile = [&](ObjectModule& module, std::wstring_view name) {
+		usedAbis.merge(importAbis(module.module(), program));
+		compileModule(module, cache, name);
+	};
 	if (options.isWholeProgram) {
 		ObjectModule module(commandLine.optimize);
 		for (size_t i = 0; i < sources.size(); ++i) {
 			generateSource(module.module(), program, i, options, debugSourceOf(i));
 		}
 		generateRuntime(module.module(), program, options);
-		compileModule(module, cache, L"$program");
+		compile(module, L"$program");
 	} else {
 		for (size_t i = 0; i < sources.size(); ++i) {
 			ObjectModule module(commandLine.optimize);
 			generateSource(module.module(), program, i, options, debugSourceOf(i));
-			compileModule(module, cache, std::filesystem::path(sources[i]).filename().wstring());
+			compile(module, std::filesystem::path(sources[i]).filename().wstring());
 		}
 		ObjectModule module(commandLine.optimize);
 		generateRuntime(module.module(), program, options);
-		compileModule(module, cache, L"$runtime");
+		compile(module, L"$runtime");
 	}
 
 	LinkRequest request;
@@ -242,7 +251,7 @@ void build(const CommandLine& commandLine, const std::vector<std::wstring>& sour
 		request.inputs.push_back(path);
 	}
 	request.inputs.push_back(cache.pathOf(L"metadata.res"));
-	writeFile(request.inputs.back(), createMetadataResource(metadata));
+	writeFile(request.inputs.back(), createMetadataResource(createMetadata(program, commandLine.abiId, std::move(usedAbis))));
 	// 失敗したときに前回の出力を残すため、中間フォルダに出力してから移動する。
 	// 中間フォルダと出力先が同じ場合に備えて、さらに下のフォルダを使う
 	const std::filesystem::path linked = std::filesystem::path(cache.pathOf(L"link")) / output.filename();

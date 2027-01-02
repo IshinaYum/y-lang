@@ -1,0 +1,58 @@
+name: Prepare the LLVM SDK
+description: yc のビルドに必要な LLVM と LLD を用意する。キャッシュがない場合はビルドする。
+
+inputs:
+  revision:
+    description: llvm-project のコミット
+    # yc の開発に使っている C:\llvm-sdk と同じコミット（llvm/Support/VCSRevision.h の LLVM_REVISION）
+    default: 6cd72b33224f0c3002b41e0e356eb2ab94ab3545
+  directory:
+    description: SDK を置くフォルダ。キャッシュを共有するため、どのワークフローでも同じにする
+    default: ${{ github.workspace }}\llvm-sdk
+
+outputs:
+  directory:
+    description: yc.vcxproj の YcLLVMSdkDir に指定するフォルダ
+    value: ${{ inputs.directory }}
+
+runs:
+  using: composite
+  steps:
+    - name: Get the LLVM libraries used by yc
+      id: llvm
+      shell: pwsh
+      run: |
+        ./.github/scripts/enter-devshell.ps1
+        $json = msbuild src/yc/yc.vcxproj /p:Configuration=Release /p:Platform=x64 -getProperty:YcLLDLibs -getProperty:YcLLVMLibs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $properties = ($json | ConvertFrom-Json).Properties
+        $libraries = ("$($properties.YcLLDLibs);$($properties.YcLLVMLibs)" -split '[;\s]+' | Where-Object { $_ }) -join ';'
+        $script = Get-FileHash .github/scripts/build-llvm-sdk.ps1
+        $bytes = [Text.Encoding]::UTF8.GetBytes("$libraries $($script.Hash)")
+        $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).Substring(0, 16)
+        "libraries=$libraries" >> $env:GITHUB_OUTPUT
+        "key=llvm-sdk-${{ inputs.revision }}-$hash" >> $env:GITHUB_OUTPUT
+
+    - name: Restore LLVM SDK
+      id: cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ inputs.directory }}
+        key: ${{ steps.llvm.outputs.key }}
+
+    - name: Build LLVM SDK
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      env:
+        LIBRARIES: ${{ steps.llvm.outputs.libraries }}
+      run: |
+        ./.github/scripts/enter-devshell.ps1
+        ./.github/scripts/build-llvm-sdk.ps1 -Revision ${{ inputs.revision }} -Libraries $env:LIBRARIES -Destination ${{ inputs.directory }} -WorkDirectory (Join-Path $env:RUNNER_TEMP 'llvm')
+
+    # 後のステップが失敗しても、次の実行で LLVM をビルドし直さないように、ここで保存する
+    - name: Save LLVM SDK
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ inputs.directory }}
+        key: ${{ steps.llvm.outputs.key }}

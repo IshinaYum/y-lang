@@ -284,15 +284,69 @@ public:
 	{
 		if ((!name && nameLength != 0) || (!metadata && metadataLength != 0)) return Status::InvalidArgument;
 		if (analyzed_) return Status::InvalidState;
+		conflict_.reset();
 		return guarded([&] {
 			Reference reference;
 			const Status status = readMetadata({ name, nameLength }, { static_cast<const char*>(metadata), metadataLength }, reference);
-			if (status == Status::Ok) references_.push_back(std::move(reference));
-			return status;
+			if (status != Status::Ok) return status;
+			conflict_ = findConflict(reference);
+			if (conflict_) return Status::AbiMismatch;
+			references_.push_back(std::move(reference));
+			return Status::Ok;
 		});
 	}
 
+	/// <summary>ycaGetAbiConflict の実装。</summary>
+	Status getAbiConflict(AbiConflict& conflict) const noexcept
+	{
+		if (!conflict_) return Status::InvalidState;
+		conflict = { conflict_->library.c_str(), conflict_->firstUser.c_str(), conflict_->firstId.c_str(), conflict_->secondUser.c_str(), conflict_->secondId.c_str() };
+		return Status::Ok;
+	}
+
 private:
+	/// <summary>ABI ID が合わない DLL の組。項目の意味は AbiConflict と同じ。</summary>
+	struct Conflict {
+		/// <summary>ABI ID が合わない DLL のファイル名。</summary>
+		std::string library;
+		/// <summary>先に追加した側の DLL のファイル名。</summary>
+		std::string firstUser;
+		/// <summary>先に追加した側の ABI ID。</summary>
+		std::string firstId;
+		/// <summary>追加できなかった側の DLL のファイル名。</summary>
+		std::string secondUser;
+		/// <summary>追加できなかった側の ABI ID。</summary>
+		std::string secondId;
+	};
+
+	/// <summary>これから追加する DLL と、追加済みの DLL の ABI ID を比べる。合わない組が無い場合は空。</summary>
+	std::optional<Conflict> findConflict(const Reference& added) const
+	{
+		const Node& second = *added.ast.root;
+		for (const Reference& reference : references_) {
+			const Node& first = *reference.ast.root;
+			for (const UsedAbi& used : added.usedAbis) {
+				// 追加済みの DLL を、追加する DLL が使っている場合
+				if (isSameLibrary(used.library, first.text) && used.id != first.detail) {
+					return Conflict{ std::string(first.text), std::string(first.text), first.detail, std::string(second.text), used.id };
+				}
+				// 両方が、同じ DLL を使っている場合
+				for (const UsedAbi& other : reference.usedAbis) {
+					if (isSameLibrary(used.library, other.library) && used.id != other.id) {
+						return Conflict{ other.library, std::string(first.text), other.id, std::string(second.text), used.id };
+					}
+				}
+			}
+			// 追加する DLL を、追加済みの DLL が使っている場合
+			for (const UsedAbi& other : reference.usedAbis) {
+				if (isSameLibrary(other.library, second.text) && other.id != second.detail) {
+					return Conflict{ std::string(second.text), std::string(first.text), other.id, std::string(second.text), second.detail };
+				}
+			}
+		}
+		return std::nullopt;
+	}
+
 	/// <summary>1 つのソースの字句解析と構文解析を行う。</summary>
 	void analyzeSource(Source& source) const
 	{
@@ -359,6 +413,7 @@ private:
 	Options options_;
 	std::vector<Source> sources_;
 	std::vector<Reference> references_;
+	std::optional<Conflict> conflict_; // 直前の addReference で見つかった、ABI ID が合わない組
 	Source builtin_; // 組み込みの例外クラス
 	std::vector<Source> libraries_; // 標準ライブラリ
 	Result result_;
@@ -402,4 +457,10 @@ yca::Status ycaCreateEditableAnalyzer(uint32_t apiVersion, const yca::Options* o
 	const yca::Status status = ycaCreateAnalyzer(apiVersion, options, &created);
 	if (status == yca::Status::Ok) *analyzer = static_cast<yca::IEditableAnalyzer*>(created);
 	return status;
+}
+
+yca::Status ycaGetAbiConflict(const yca::IAnalyzer* analyzer, yca::AbiConflict* conflict) noexcept
+{
+	if (!analyzer || !conflict) return yca::Status::InvalidArgument;
+	return static_cast<const yca::Analyzer*>(analyzer)->getAbiConflict(*conflict);
 }

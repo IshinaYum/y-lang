@@ -1812,6 +1812,105 @@ public:
 		assertStatus(yca::Status::InvalidArgument, result->getReferenceRoot(1, &root));
 	}
 
+	/// <summary>ABI ID のレコードを読み、正しくないものを拒否すること。</summary>
+	TEST_METHOD(AbiIds)
+	{
+		std::string id;
+		for (char c = 1; c <= 16; ++c) id += c;
+		const std::string own = metadataRecord(10, id);
+		const auto used = [&](std::string_view library) { return metadataRecord(11, metadataText(library) + id); };
+		const Analysis analysis({ "package a;" }, {}, { metadataOf({ packageRecord("p"), own, used("x.dll"), used("y.dll") }, 6, 4), metadataOf({ packageRecord("q") }) });
+		const yca::INode* root = nullptr;
+		uint32_t length = 0;
+		assertStatus(yca::Status::Ok, analysis.result().getReferenceRoot(0, &root));
+		const char* const text = root->getDetail(&length);
+		Assert::AreEqual(std::string("04030201-0605-0807-090a-0b0c0d0e0f10"), std::string(text, length));
+		assertStatus(yca::Status::Ok, analysis.result().getReferenceRoot(1, &root));
+		root->getDetail(&length);
+		Assert::AreEqual(0u, length);
+
+		const yca::Options options;
+		yca::IAnalyzer* created = nullptr;
+		assertStatus(yca::Status::Ok, ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
+		const std::unique_ptr<yca::IAnalyzer, Releaser> analyzer(created);
+		const auto invalid = [&](const std::vector<std::string>& records, uint16_t minor = 4) { assertStatus(yca::Status::InvalidMetadata, addReference(*analyzer, "a.dll", metadataOf(records, 6, minor))); };
+		for (const uint16_t minor : { uint16_t{ 0 }, uint16_t{ 3 } }) {
+			invalid({ own }, minor);
+			invalid({ used("x.dll") }, minor);
+		}
+		invalid({ own, own });
+		invalid({ metadataRecord(10, id.substr(1)) });
+		invalid({ metadataRecord(10, std::string(16, '\0')) });
+		invalid({ metadataRecord(10, id, 1) });
+		invalid({ used("") });
+		invalid({ used("x.dll"), used("X.DLL") });
+		invalid({ metadataRecord(11, metadataText("x.dll") + id.substr(1)) });
+		invalid({ metadataRecord(11, metadataText("x.dll") + std::string(16, '\0')) });
+	}
+
+	/// <summary>一緒に使えない ABI ID の DLL を、追加する順序によらず拒否すること。</summary>
+	TEST_METHOD(AbiConflicts)
+	{
+		const std::string first(16, '\x11');
+		const std::string second(16, '\x22');
+		const std::string firstText = "11111111-1111-1111-1111-111111111111";
+		const std::string secondText = "22222222-2222-2222-2222-222222222222";
+		const auto own = [](const std::string& id) { return metadataOf({ metadataRecord(10, id) }, 6, 4); };
+		const auto user = [](std::string_view library, const std::string& id) { return metadataOf({ metadataRecord(11, metadataText(library) + id) }, 6, 4); };
+		const std::string plain = metadataOf({});
+
+		using Library = std::pair<std::string, std::string>;
+		struct Case {
+			Library left;
+			Library right;
+			/// <summary>合わない DLL の名前。一緒に使える場合は空。</summary>
+			std::string library;
+			/// <summary>left と right の ABI ID。</summary>
+			std::string leftId;
+			std::string rightId;
+		};
+		const Case cases[] = {
+			{ { "std.dll", own(second) }, { "a.dll", user("STD.dll", first) }, "std.dll", secondText, firstText },
+			{ { "std.dll", plain }, { "a.dll", user("std.dll", first) }, "std.dll", "", firstText },
+			{ { "a.dll", user("std.dll", first) }, { "b.dll", user("std.dll", second) }, "std.dll", firstText, secondText },
+			{ { "std.dll", own(first) }, { "a.dll", user("std.dll", first) }, "", "", "" },
+			{ { "std.dll", own(first) }, { "a.dll", plain }, "", "", "" },
+			{ { "std.dll", own(first) }, { "a.dll", user("other.dll", second) }, "", "", "" },
+			{ { "a.dll", user("std.dll", first) }, { "b.dll", user("std.dll", first) }, "", "", "" },
+			{ { "a.dll", user("std.dll", first) }, { "b.dll", user("other.dll", second) }, "", "", "" },
+		};
+		for (const Case& item : cases) {
+			for (const bool isReversed : { false, true }) {
+				const yca::Options options;
+				yca::IAnalyzer* created = nullptr;
+				assertStatus(yca::Status::Ok, ycaCreateAnalyzer(YCA_API_VERSION, &options, &created));
+				const std::unique_ptr<yca::IAnalyzer, Releaser> analyzer(created);
+				const Library& before = isReversed ? item.right : item.left;
+				const Library& after = isReversed ? item.left : item.right;
+				yca::AbiConflict conflict{};
+				assertStatus(yca::Status::InvalidState, ycaGetAbiConflict(analyzer.get(), &conflict));
+				assertStatus(yca::Status::Ok, addReference(*analyzer, before.first, before.second));
+				if (item.library.empty()) {
+					assertStatus(yca::Status::Ok, addReference(*analyzer, after.first, after.second));
+					assertStatus(yca::Status::InvalidState, ycaGetAbiConflict(analyzer.get(), &conflict));
+					continue;
+				}
+				assertStatus(yca::Status::AbiMismatch, addReference(*analyzer, after.first, after.second));
+				assertStatus(yca::Status::Ok, ycaGetAbiConflict(analyzer.get(), &conflict));
+				Assert::AreEqual(item.library, std::string(conflict.library));
+				Assert::AreEqual(before.first, std::string(conflict.firstUser));
+				Assert::AreEqual(isReversed ? item.rightId : item.leftId, std::string(conflict.firstId));
+				Assert::AreEqual(after.first, std::string(conflict.secondUser));
+				Assert::AreEqual(isReversed ? item.leftId : item.rightId, std::string(conflict.secondId));
+				// 失敗した後も、続けて使えること
+				assertStatus(yca::Status::Ok, addReference(*analyzer, "last.dll", plain));
+				assertStatus(yca::Status::InvalidState, ycaGetAbiConflict(analyzer.get(), &conflict));
+			}
+		}
+		yca::AbiConflict conflict{};
+		assertStatus(yca::Status::InvalidArgument, ycaGetAbiConflict(nullptr, &conflict));
+	}
+
 	/// <summary>新しいマイナーバージョンでは、未知のレコードと、レコードの末尾のデータを読み飛ばすこと。</summary>
 	TEST_METHOD(NewerMinorVersion)
 	{

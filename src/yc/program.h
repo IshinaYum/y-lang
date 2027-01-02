@@ -78,6 +78,13 @@ std::string_view primitiveTypeName(yca::ValueType type);
 /// <param name="declaration">COM インタフェースの宣言。</param>
 std::string iidOf(const yca::INode& declaration);
 
+/// <summary>小文字の 8-4-4-4-12 桁の表記の UUID を、Windows の GUID と同じ配置の 16 バイトで返す。</summary>
+std::string guidBytes(std::string_view text);
+
+/// <summary>DLL がエクスポートする、ABI ID を表す変数の名前を返す。</summary>
+/// <param name="id">小文字の UUID。</param>
+std::string abiSymbolOf(std::string_view id);
+
 /// <summary>Windows の構造化例外処理で、関数ごとの処理を選ぶ関数の名前。kernel32.dll にある。</summary>
 constexpr const char* exceptionHandlerName = "__C_specific_handler";
 
@@ -140,6 +147,14 @@ struct TypeOwner {
 
 /// <summary>1 つの DLL からインポートするものの、DLL 内の名前。値は、関数ではなく変数の場合に true。</summary>
 using ImportedNames = std::map<std::string, bool>;
+
+/// <summary>参照する DLL の ABI ID。</summary>
+struct ReferencedAbi {
+	/// <summary>DLL のファイル名。</summary>
+	std::string library;
+	/// <summary>小文字の UUID で表した ABI ID。</summary>
+	std::string id;
+};
 
 /// <summary>すべてのソースの構文木と、関数のシンボル名。</summary>
 class Program {
@@ -278,6 +293,12 @@ public:
 		return imports_;
 	}
 
+	/// <summary>参照する DLL のうち、ABI ID のあるものを返す。キーは imports と同じ。</summary>
+	const std::map<std::string, ReferencedAbi>& abis() const noexcept
+	{
+		return abis_;
+	}
+
 	/// <summary>別の DLL にある関数のシンボル名を返す。</summary>
 	static std::string importSymbol(std::string_view library, std::string_view name);
 
@@ -336,6 +357,7 @@ private:
 	std::unordered_map<const yca::INode*, uint32_t> tableIndexes_; // インタフェースのメンバーの、表の中での番号。COM メソッドの場合は、vtable の中での番号
 	std::unordered_set<const yca::INode*> implementations_; // インタフェースを実装した、クラスのメンバー
 	std::map<std::string, ImportedNames> imports_;
+	std::map<std::string, ReferencedAbi> abis_;
 	const yca::INode* entrypoint_ = nullptr;
 	const yca::INode& builtin_;
 	std::vector<const yca::INode*> libraries_;

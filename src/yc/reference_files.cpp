@@ -114,4 +114,25 @@ std::string readReferenceMetadata(const std::wstring& path)
 	return { static_cast<const char*>(data), size };
 }
 
+std::string describeAbiConflict(const yca::AbiConflict& conflict)
+{
+	const std::string library = conflict.library;
+	// DLL 自身の ABI ID を、先に書く
+	const bool isSecondOwn = library == conflict.secondUser;
+	const std::string firstUser = isSecondOwn ? conflict.secondUser : conflict.firstUser;
+	const std::string firstId = isSecondOwn ? conflict.secondId : conflict.firstId;
+	const std::string secondUser = isSecondOwn ? conflict.firstUser : conflict.secondUser;
+	const std::string secondId = isSecondOwn ? conflict.firstId : conflict.secondId;
+
+	std::string result = "参照する DLL の ABI ID が合いません。";
+	if (firstUser != library) {
+		result += "'" + firstUser + "' は ABI ID が " + firstId + " の '" + library + "' を使って作られていますが、";
+	} else if (firstId.empty()) {
+		result += "'" + library + "' には ABI ID がありませんが、";
+	} else {
+		result += "'" + library + "' の ABI ID は " + firstId + " ですが、";
+	}
+	return result + "'" + secondUser + "' は ABI ID が " + secondId + " の '" + library + "' を使って作られています";
+}
+
 } // namespace yc

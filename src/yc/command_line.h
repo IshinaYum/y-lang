@@ -43,6 +43,8 @@ struct CommandLine {
 	Target target = Target::Exe;
 	/// <summary>EXE のサブシステム。</summary>
 	Subsystem subsystem = Subsystem::Console;
+	/// <summary>DLL の ABI ID（--id）。小文字の UUID。指定が無い場合は空。</summary>
+	std::string abiId;
 	/// <summary>最適化する（-O2）。</summary>
 	bool optimize = false;
 	/// <summary>デバッグ情報を出力する（-g）。</summary>

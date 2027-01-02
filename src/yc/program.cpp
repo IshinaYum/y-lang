@@ -239,7 +239,12 @@ std::string_view primitiveTypeName(yca::ValueType type)
 std::string iidOf(const yca::INode& declaration)
 {
 	// 解析で、小文字の 8-4-4-4-12 桁の表記になっている
-	std::string digits(detailOf(declaration));
+	return guidBytes(detailOf(declaration));
+}
+
+std::string guidBytes(std::string_view text)
+{
+	std::string digits(text);
 	std::erase(digits, '-');
 	const auto valueOf = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
 	std::string result;
@@ -248,6 +253,11 @@ std::string iidOf(const yca::INode& declaration)
 		result += static_cast<char>(valueOf(digits.at(index * 2)) << 4 | valueOf(digits.at(index * 2 + 1)));
 	}
 	return result;
+}
+
+std::string abiSymbolOf(std::string_view id)
+{
+	return "$abi." + std::string(id);
 }
 
 Program::Program(std::vector<const yca::INode*> sources, const std::vector<const yca::INode*>& references, const yca::INode& builtin,
@@ -694,6 +704,10 @@ void Program::addReferencedTypes(const yca::INode& reference)
 void Program::addReference(const yca::INode& reference)
 {
 	const std::string library = toLower(textOf(reference));
+	if (const std::string_view id = detailOf(reference); !id.empty()) {
+		imports_[library].emplace(abiSymbolOf(id), true);
+		abis_.emplace(library, ReferencedAbi{ std::string(textOf(reference)), std::string(id) });
+	}
 	for (uint32_t i = 0; i < reference.getChildCount(); ++i) {
 		const yca::INode& package = *reference.getChild(i);
 		for (uint32_t j = 0; j < package.getChildCount(); ++j) {

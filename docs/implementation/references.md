@@ -57,7 +57,7 @@ public func entrypoint(): int32 { add(1, 2) }
 | ファイル名に ASCII 以外の文字がある、または拡張子が無い | `2` |
 | 出力ファイルや PDB が、参照する DLL と同じファイルである | `2` |
 | 出力ファイルの名前が、参照する DLL のファイル名と同じである（フォルダが違う場合を含む） | `2` |
-| 参照する DLL の間で、ABI ID が合わない（「2.3」参照。未実装） | `2` |
+| 参照する DLL の間で、ABI ID が合わない（「2.3」参照） | `2` |
 | ファイルが無い、または読めない | `3` |
 | メタデータが壊れている、または `yc` が対応していないバージョンである | `3` |
 
@@ -67,8 +67,6 @@ public func entrypoint(): int32 { add(1, 2) }
 - 出力に関する検査は、`--check` の場合は行いません。
 
 ### 2.3 ABI ID の照合
-
-> 状態：設計案。未実装。
 
 `-r` で指定した DLL のメタデータ（[meta-data.md](meta-data.md) の「4.8」）を比べ、一緒に使えない組み合わせをエラーにします。次の例では、`mid.dll` と `other.dll` が `y-std.dll` を使っています。
 
@@ -81,7 +79,7 @@ public func entrypoint(): int32 { add(1, 2) }
 | `mid.dll` だけを指定し、`y-std.dll` を指定しない | 照合しない。実行時には照合する |
 
 ```
-yc: error: 参照する DLL の ABI ID が合いません。'y-std.dll' の ABI ID は bbbbbbbb-… ですが、'mid.dll' は aaaaaaaa-… の 'y-std.dll' を使って作られています
+yc: error: 参照する DLL の ABI ID が合いません。'y-std.dll' の ABI ID は bbbbbbbb-… ですが、'mid.dll' は ABI ID が aaaaaaaa-… の 'y-std.dll' を使って作られています
 ```
 
 - DLL の指定の順序によらず、エラーになるかどうかは同じです。ファイル名の大文字と小文字は区別しません。
@@ -141,9 +139,8 @@ EXE / DLL
 
 ### 3.3 ABI ID の照合（`yca`）
 
-> 状態：設計案。未実装。
-
 - 照合は、`addReference` の中で、追加済みの DLL と比べて行います。`yls` でも同じ検査を使えます。
+- エラーの文は、`yc` と `yls` が共有する `describeAbiConflict`（`reference_files.cpp`）で作ります。
 - `yc` は、`getReferenceRoot` が返すノードの `getDetail` から ABI ID を読み、照合用のインポート（[library.md](library.md) の「7.1」）を作ります。
 
 公開 API には、次のものを末尾に追加します。`YCA_API_VERSION` は変えません。
@@ -152,7 +149,7 @@ EXE / DLL
 // Status に追加
 AbiMismatch = 9,          // 参照する DLL の間で、ABI ID が合わない
 
-/// ABI ID が合わない DLL の組。文字列は、次に addReference を呼ぶか IAnalyzer を解放するまで有効。
+/// ABI ID が合わない DLL の組。文字列は NUL で終わり、次に addReference を呼ぶか IAnalyzer を解放するまで有効。
 struct AbiConflict {
 	const char* library;     // ABI ID が合わない DLL のファイル名（例：y-std.dll）
 	const char* firstUser;   // 先に追加した側の DLL のファイル名。library 自身の場合もある
@@ -161,14 +158,15 @@ struct AbiConflict {
 	const char* secondId;    // 追加できなかった側の ABI ID。無い場合は空文字列
 };
 
-// IAnalyzer の末尾に追加
+// エクスポートする関数を追加
 /// 直前の addReference が AbiMismatch を返した場合に、その内容を取得する。それ以外の場合は InvalidState。
-virtual Status getAbiConflict(AbiConflict* conflict) const noexcept = 0;
+extern "C" YCA_API yca::Status ycaGetAbiConflict(const yca::IAnalyzer* analyzer, yca::AbiConflict* conflict) noexcept;
 ```
 
+- 不採用：`IAnalyzer` の末尾に仮想関数を追加する方法。`IEditableAnalyzer` が `IAnalyzer` を継承しているので、`IEditableAnalyzer` の仮想関数の位置が変わり、互換性が失われる。
 - `NodeKind::Reference` の `getDetail` は、DLL の ABI ID を小文字の UUID で返します。無い場合は空です。
 - `AbiMismatch` を返した DLL は追加しません。ほかの失敗と同じく、`IAnalyzer` は使い続けられます。
-- `yls` は、`Ok` と `UnsupportedMetadata` 以外をすべて「壊れています」と報告しています。`AbiMismatch` を区別し、`yc` と同じ内容を表示するように変えます。
+- `yls` は、`AbiMismatch` の場合に、`yc` と同じ内容を設定エラーとして表示します。
 
 ## 4. `yca` の公開 API
 
@@ -253,7 +251,7 @@ ReferenceFunction = 37,   // 関数名 [ParameterList, 戻り値の型?]
   - `getReferenceRoot` の内容と、`getDeclaration` が返すノード。
   - 壊れたメタデータ：正しい内容を途中のすべての位置で切ったもの、「3.2」と [meta-data.md](meta-data.md) の「4.3」の条件ごとの不正な値。
   - マイナーバージョンが新しい場合に、未知のレコードを読み飛ばすこと。
-  - 「2.3」の表のすべての場合。DLL を追加する順序を逆にした場合も含む（ABI ID の実装時）。
+  - 「2.3」の表のすべての場合。DLL を追加する順序を逆にした場合も含む。
 - `yc_tests`：DLL と EXE を作って実行します。`-O0` と `-O2` の両方で行います。
   - すべてのプリミティブ型の引数と戻り値。文字列の戻り値の比較を含む。
   - DLL を参照する DLL を、EXE から使う場合。

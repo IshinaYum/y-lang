@@ -116,6 +116,11 @@ std::vector<Reference> readReferences(const yc::CommandLine& options)
 		if (status == yca::Status::UnsupportedMetadata) {
 			throw yc::FatalError(yc::ExitCode::InternalError, "参照する DLL '" + yc::toUtf8(path) + "' のメタデータの形式に、この yls は対応していません");
 		}
+		if (status == yca::Status::AbiMismatch) {
+			yca::AbiConflict conflict{};
+			if (ycaGetAbiConflict(analyzer.get(), &conflict) != yca::Status::Ok) throw yc::FatalError(yc::ExitCode::InternalError, "参照する DLL を検査できません");
+			throw yc::FatalError(yc::ExitCode::CommandLineError, yc::describeAbiConflict(conflict));
+		}
 		if (status != yca::Status::Ok) {
 			throw yc::FatalError(yc::ExitCode::InternalError, "参照する DLL '" + yc::toUtf8(path) + "' のメタデータが壊れています");
 		}
