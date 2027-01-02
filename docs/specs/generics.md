@@ -79,20 +79,20 @@ constructed_type = identifier [ type_argument_list ] ;
 ```y
 public class Pair<KeyType, ValueType> {
     public prop $key: KeyType;
-    public prop $value: ValueType;
+    public prop $val: ValueType;
 
     public Pair($key: KeyType, $value: ValueType) {
         this.key = $key;
-        this.value = $value;
+        this.val = $value;
     }
 }
 
 public class Node<Item> {
-    public prop $value: Item;
+    public prop $item: Item;
     public prop $next: Node<Item>? = null;
 
     public Node($value: Item) {
-        this.value = $value;
+        this.item = $value;
     }
 }
 ```
@@ -169,7 +169,7 @@ public class Invalid<T> {
 class Item { }
 
 public class Holder<Item> {
-    public prop $value: Item;  // 外側の class Item ではなく、型パラメータ Item
+    public prop $item: Item;  // 外側の class Item ではなく、型パラメータ Item
 }
 ```
 
@@ -304,7 +304,7 @@ class Derived<T>: T { }  // エラー：T は構築済みクラス型ではな�
 ```y
 public interface IExample<T> {
     method example(value: T): T;
-    prop value: T;
+    prop item: T;
 }
 ```
 
@@ -462,22 +462,22 @@ increment<string>("x"); // エラー：string に + 数値の演算がない
 
 | 宣言 | `int32` | `string` | クラス `C` |
 |------|---------|----------|------------|
-| `prop $value: T` | 値 | 文字列を所有する | オブジェクトを所有する |
-| `prop value: T` | 値 | 所有しない参照 | エラー |
+| `prop $item: T` | 値 | 文字列を所有する | オブジェクトを所有する |
+| `prop item: T` | 値 | 所有しない参照 | エラー |
 | `array<$T>` | `array<int32>` と同じ型 | `array<$string>` と同じ型 | `array<$C>` と同じ型 |
 | `array<T>` | `array<int32>` と同じ型 | `array<string>` と同じ型 | エラー |
 | `$value: T`（引数） | 値 | 所有権を受け取る | 所有権を受け取る |
-| `prop $value: T?` | エラー | エラー | `null` を許す所有者 |
+| `prop $item: T?` | エラー | エラー | `null` を許す所有者 |
 
 - 値型にも所有できる型にも使うジェネリッククラスでは、プロパティと配列の要素に `$` を付けます。
 - `$` を無視するのは、宣言に書いた型が型パラメータの場合だけです。`var $x: int32` は、ジェネリック宣言の中でも今までどおりコンパイルエラーです。`var $x = ...` のように型を省略した場合も、無視しません。
 
 ```y
 public class Holder<T> {
-    internal prop $value: T;
+    internal prop $item: T;
 
     public Holder($value: T) {
-        this.value = $value;
+        this.item = $value;
     }
 }
 
