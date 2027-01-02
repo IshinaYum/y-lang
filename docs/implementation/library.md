@@ -139,6 +139,19 @@ StringBuilder（public）  --所有-->  StringBuilderImpl（internal）
 - エラーのダイアログは、`SetErrorMode` で抑止して実行しました。実際の表示は確認していません。自動テストでも、ダイアログで止まらないように同じ抑止が必要です。
 - 試作で確認していなかった、`llvm.used` を使って別の DLL を通す場合、ABI ID がない DLL の残りの場合、差分コンパイルでの作り直し、コンパイル時の照合は、`yc` に実装した後に `ReferenceTests` の `AbiId` で始まるテストで確認しました。
 
-### 7.5 未確定事項
+### 7.5 自動参照とコピー
+
+規則は [library.md](../specs/library.md) の「6.3」と「6.4」にあります。
+
+- `collectReferences` が、`-r` の DLL の末尾に、実行中のプログラムと同じフォルダの `y-std.dll` を加えます。`yc` と `yls` で同じ処理を使います。
+- `-r` の DLL がある場合は、使わなくても例外の処理のコードを加えます。自動参照した `y-std.dll` だけの場合は、その定義を使うときだけ加えます（`Program::usesExceptions`）。使わないプログラムの出力を変えないためです。
+- コピーが必要かどうかは、リンクした EXE または DLL と、それが使う DLL のインポートの表を読んで決めます（`findStandardLibraryUse`）。
+  - 理由：実行時に読み込むかどうかが、最適化の結果も含めて正確に分かる。
+  - 不採用：メタデータの、使用した DLL の記録を使う方法。型だけを使った場合も記録され、ABI ID のない DLL は記録されない。
+- コピーする `y-std.dll` は、中間フォルダに用意してから、PDB、`y-std.dll`、EXE または DLL の順に出力先へ移動します。途中で失敗した場合は、移動したものを元に戻します。
+- `import` で `y-std.dll` を直接宣言したプログラムでは、`y-std.dll` がなくてもエラーにしません。
+- テストでは、`yc.exe` または `yls.exe` を一時フォルダにコピーし、小さな `y-std.dll` を隣に置きます（`StandardLibraryDllTests`、`test_standard_library`）。
+
+### 7.6 未確定事項
 
 - DLL にリリース番号を記録する方法。Windows のバージョン情報（`VERSIONINFO`）を想定していますが、`yc` には出力する機能がまだありません。
