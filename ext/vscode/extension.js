@@ -221,7 +221,9 @@ async function activate(context) {
         connection = new LspConnection(resolveServerPath(context.extensionPath), output, (method, params) => {
             if (method === "window/showMessage") {
                 output.appendLine(params.message);
-                vscode.window.showErrorMessage(`y-lang: ${params.message}`);
+                // 3 は LSP の MessageType.Info
+                if (params.type === 3) vscode.window.showInformationMessage(`y-lang: ${params.message}`);
+                else vscode.window.showErrorMessage(`y-lang: ${params.message}`);
                 return;
             }
             if (method !== "textDocument/publishDiagnostics") return;
