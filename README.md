@@ -2,7 +2,7 @@
 
 ## 使い方
 
-yc.exe と yca.dll は同じフォルダーに置いてください。
+yc.exe と yca.dll、y-std.dll は同じフォルダーに置いてください。
 yc.exe --help でコマンドラインの使い方を確認できます。
 
 実行には x64 用 Microsoft Visual C++ 再頒布可能パッケージが必要です。

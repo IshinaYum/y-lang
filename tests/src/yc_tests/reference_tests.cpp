@@ -1112,4 +1112,60 @@ public:
 	}
 };
 
+/// <summary>ビルドした y-std.dll のクラスのテスト。</summary>
+TEST_CLASS(StandardLibraryClassTests)
+{
+public:
+	/// <summary>StringBuilder16 で組み立てた内容が正しいことと、EXE と DLL の間で受け渡せること。</summary>
+	TEST_METHOD(StringBuilder16)
+	{
+		for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g " }) {
+			const TemporaryDirectory directory;
+			directory.write(L"lib.y", "package lib; using system.text;\n"
+				"public func add(b: StringBuilder16, s: string16) { b.append(s); }\n"
+				"public func $make(s: string16): StringBuilder16 { const $b: StringBuilder16 = new(); b.append(s); $b }\n"
+				"public func drop($b: StringBuilder16): int64 { b.length }\n");
+			directory.write(L"main.y", "package app; using system.text; using lib;\n"
+				"internal class Line { public prop $text: StringBuilder16 = new(); }\n"
+				"public func entrypoint(): int32 {\n"
+				"	const $b: StringBuilder16 = new();\n"
+				"	const $empty: string16 = b.$toString(); if (b.length != 0i64 || empty != \"\") { return 1; }\n"
+				"	b.append(null); b.append(\"\"); if (b.length != 0i64) { return 2; }\n"
+				// 領域を広げる前後の長さ
+				"	var $expected: string16 = null;\n"
+				"	for (var i = 0; i < 70; ++i) {\n"
+				"		if (i % 3 == 0) { b.append(\"あ\\0b\"); expected += \"あ\\0b\"; } else { b.appendChar('c'u16); expected += \"c\"; }\n"
+				"		if (b.length != expected.length || b.toString() != expected) { return 3; }\n"
+				"	}\n"
+				// 作った文字列は、後の変更の影響を受けない
+				"	const $before: string16 = b.$toString(); b.append(before); if (b.length != before.length * 2i64 || b.toString() != before + before || before != expected) { return 4; }\n"
+				"	b.clear(); if (b.length != 0i64 || b.toString() != \"\") { return 5; }\n"
+				"	add(b, \"x\" + \"y\"); b.appendChar('z'u16); if (b.toString() != \"xyz\" || before != expected) { return 6; }\n"
+				// 一度に、今の大きさの 2 倍より長いものを加える
+				"	var $long: string16 = new(\"0123456789\"); for (var i = 0; i < 12; ++i) { long += long; }\n"
+				"	b.append(long); if (b.length != 40963i64 || b.toString() != \"xyz\" + long) { return 7; }\n"
+				"	const $made: StringBuilder16 = $make(\"m\"); made.append(\"n\"); if (made.toString() != \"mn\" || drop($made) != 2i64 || drop($make(null)) != 0i64) { return 8; }\n"
+				"	const $line: Line = new(); line.text.append(\"t\"); if (line.text.toString() != \"t\") { return 9; }\n"
+				"	0\n}\n");
+			compile(option + L"--target=dll lib.y", directory);
+			compile(option + L"-r lib.dll main.y", directory);
+			Assert::AreEqual(0, run(L"main.exe", directory), option.c_str());
+		}
+	}
+
+	/// <summary>文字列の型の指定によらず使えることと、実装のクラスは使えないこと。</summary>
+	TEST_METHOD(Visibility)
+	{
+		const TemporaryDirectory directory;
+		directory.write(L"main.y", "package app; using system.text; public func entrypoint(): int32 { const $b: StringBuilder16 = new(); b.append(\"a\"u16); cast<int32>(b.length) }");
+		compile(L"--string-type=string8 --char-type=char8 --int-type=int64 main.y", directory);
+		Assert::AreEqual(1, run(L"main.exe", directory));
+		directory.write(L"hidden.y", "package app; using system.text; public func entrypoint(): int32 { const $b: StringBuilder16Impl = new(); 0 }");
+		const ProcessResult result = runCompiler(L"--check hidden.y", directory);
+		Assert::AreEqual(1, result.exitCode);
+		Assert::IsTrue(result.error.find("Y00030009") != std::string::npos);
+		Assert::IsTrue(result.error.find("yc: note:") == std::string::npos);
+	}
+};
+
 } // namespace yc_tests

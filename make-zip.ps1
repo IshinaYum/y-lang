@@ -24,6 +24,7 @@ elseif (-not [System.IO.Path]::IsPathRooted($OutputPath)) {
 $files = @(
     @{ Name = 'yc.exe'; Source = Join-Path $buildDirectory 'yc.exe' },
     @{ Name = 'yca.dll'; Source = Join-Path $buildDirectory 'yca.dll' },
+    @{ Name = 'y-std.dll'; Source = Join-Path $buildDirectory 'y-std.dll' },
     @{ Name = 'LICENSE.txt'; Source = $licensePath },
     @{ Name = 'THIRD-PARTY-NOTICES.txt'; Source = Join-Path $repositoryRoot 'THIRD-PARTY-NOTICES.txt' }
 )
@@ -57,7 +58,8 @@ try {
     $readme = @'
 y-lang yc (Windows x64)
 
-yc.exe と yca.dll は同じフォルダーに置いてください。
+yc.exe と yca.dll、y-std.dll は同じフォルダーに置いてください。
+y-std.dll を使うプログラムをビルドすると、出力先に y-std.dll をコピーします。プログラムと一緒に配布してください。
 yc.exe --help でコマンドラインの使い方を確認できます。
 
 実行には x64 用 Microsoft Visual C++ 再頒布可能パッケージが必要です。

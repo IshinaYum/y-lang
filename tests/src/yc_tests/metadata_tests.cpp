@@ -2,9 +2,11 @@
 #include "pch.h"
 
 #include <cstring>
+#include <sstream>
 
 #include <CppUnitTest.h>
 
+#include "source_files.h"
 #include "test_support.h"
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -252,12 +254,45 @@ std::string describe(const std::string& metadata, int majorVersion = 6)
 	return result;
 }
 
+/// <summary>describe の結果から、DLL の外から使えない定義を除く。</summary>
+std::string publicDefinitions(const std::string& description)
+{
+	std::istringstream lines(description);
+	std::string result;
+	bool isPublic = true;
+	for (std::string line; std::getline(lines, line);) {
+		if (!line.starts_with("  ")) {
+			// 定義の行は「種類 パッケージの番号 可視性 名前」。関数には種類が無い
+			std::istringstream words(line);
+			std::string word;
+			words >> word;
+			const bool isOther = word == "package" || word == "external" || word == "abi" || word == "uses";
+			if (!isOther && word.find_first_not_of("0123456789") != std::string::npos) words >> word;
+			int visibility = 1;
+			if (!isOther) words >> visibility;
+			isPublic = visibility == 1;
+		}
+		if (isPublic) result += line + "\n";
+	}
+	return result;
+}
+
 } // namespace
 
 /// <summary>メタデータの埋め込みのテスト。</summary>
 TEST_CLASS(MetadataTests)
 {
 public:
+	/// <summary>y-std.dll の公開定義が、リポジトリに置いた一覧と同じであること。</summary>
+	/// <remarks>違う場合は docs/specs/library.md の「6.2」に従い、ABI ID を変えるかどうかを決めてから、一覧を更新する。</remarks>
+	TEST_METHOD(StandardLibraryDefinitions)
+	{
+		std::string expected = yc::readSourceFile((repositoryPath() / L"src\\y-std\\definitions.txt").wstring());
+		std::erase(expected, '\r');
+		const std::string actual = publicDefinitions(describe(readMetadata(compilerPath().replace_filename(L"y-std.dll"))));
+		Assert::AreEqual(expected, actual);
+	}
+
 	/// <summary>形式がバイト単位で仕様のとおりであること。</summary>
 	TEST_METHOD(Format)
 	{

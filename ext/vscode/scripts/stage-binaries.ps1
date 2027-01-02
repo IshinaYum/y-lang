@@ -14,6 +14,7 @@ $files = @(
     @{ Name = 'yc.exe'; Source = Join-Path $buildDirectory 'yc.exe' },
     @{ Name = 'yls.exe'; Source = Join-Path $buildDirectory 'yls.exe' },
     @{ Name = 'yca.dll'; Source = Join-Path $buildDirectory 'yca.dll' },
+    @{ Name = 'y-std.dll'; Source = Join-Path $buildDirectory 'y-std.dll' },
     @{ Name = 'THIRD-PARTY-NOTICES.txt'; Source = Join-Path $repositoryRoot 'THIRD-PARTY-NOTICES.txt' }
 )
 

@@ -1,6 +1,6 @@
 # 標準ライブラリの実装
 
-> 状態：組み込みの機能は実装済み。DLL で提供するクラスは未着手。DLL のバージョン管理（「7」参照）のうち、ABI ID の照合は実装済み。
+> 状態：組み込みの機能は実装済み。DLL で提供するクラスは、`StringBuilder16` を実装済み。DLL のバージョン管理（「7」参照）のうち、リリース番号の記録は未着手。
 
 ## 1. 目的と範囲
 
@@ -101,7 +101,7 @@ ABI ID は、メタデータの `majorVersion` とは別のものです。`major
 これを避けるため、DLL で提供する公開クラスは、次の形にします。
 
 ```
-StringBuilder（public）  --所有-->  StringBuilderImpl（internal）
+StringBuilder16（public）  --所有-->  StringBuilder16Impl（internal）
 ```
 
 - 公開クラスが持つプロパティは、`internal` な実装クラスへの `private` な所有者 1 つだけにします。状態はすべて実装クラスに置きます。
@@ -111,11 +111,12 @@ StringBuilder（public）  --所有-->  StringBuilderImpl（internal）
 
 ### 7.3 互換性の検査
 
-- DLL のメタデータから公開定義の一覧を作り、リポジトリに置いた一覧とテストで比べます。最初の DLL と同時に用意します。
+- DLL のメタデータから公開定義の一覧を作り、リポジトリに置いた一覧とテストで比べます。テストの結果の「実際の値」が、新しい一覧になります。
 - 一覧には、関数とメンバーの型と所有権、クラスの大きさ、`private` なものを含むプロパティの位置、継承元とインタフェース、構造体のフィールド、列挙の値、インタフェースのメンバーの順序を入れます。
+- 一覧は `src/y-std/definitions.txt`、テストは `MetadataTests::StandardLibraryDefinitions` です。`internal` な定義は含めないので、実装クラスの変更では差が出ません。ABI ID も入れ、変えたことが差に現れるようにします。
 - 差がある場合はテストを失敗させます。仕様の表に従って、新しい ABI ID を作るか、追加だけの変更として一覧を更新します。
 - 呼び出し規約、オブジェクトの配置、例外の仕組みの変更は、一覧の差に現れないことがあります。コンパイラでこれらを変えるときに、ABI ID を変えるかどうかを確認します。
-- 前のリリースの DLL で作った EXE が、新しい DLL で動くことも確認します。ABI ID が違う DLL では、EXE からの場合も DLL からの場合も、起動に失敗することを確認します。
+- 前のリリースの DLL で作った EXE が、新しい DLL で動くことも確認します。最初のリリースの後に、そのリリースの DLL で作った EXE をテストに加えます。ABI ID が違う DLL では、EXE からの場合も DLL からの場合も、起動に失敗することを確認します。
 
 ### 7.4 試作で確かめたこと
 
@@ -152,6 +153,16 @@ StringBuilder（public）  --所有-->  StringBuilderImpl（internal）
 - `import` で `y-std.dll` を直接宣言したプログラムでは、`y-std.dll` がなくてもエラーにしません。
 - テストでは、`yc.exe` または `yls.exe` を一時フォルダにコピーし、小さな `y-std.dll` を隣に置きます（`StandardLibraryDllTests`、`test_standard_library`）。
 
-### 7.6 未確定事項
+### 7.6 `y-std.dll` の作り方
+
+- ソースは `src/y-std` に、y-lang で書きます。設定は `y-std.yproj` にあり、ABI ID もここに書きます。
+- `yc.vcxproj` のビルドの最後に、できたばかりの `yc.exe` で `y-std.dll` を作り、`yc.exe` と同じフォルダに置きます（`BuildStandardLibrary`）。
+  - 理由：`yc` とメタデータの形式が必ず一致する。ビルドの手順も増えない。
+  - Debug でも `-O2` で作る。内容は構成によって変わらない。
+- `--no-std` に当たる `"standardLibrary": false` を指定します。前に作った `y-std.dll` を、自分自身で参照しないためです。
+- 組み込みの標準ライブラリの内部のパッケージ（「3.1」）は使えません。Windows の関数は `import` で宣言します。
+- VSIX と `make-zip.ps1` の zip に含めます。
+
+### 7.7 未確定事項
 
 - DLL にリリース番号を記録する方法。Windows のバージョン情報（`VERSIONINFO`）を想定していますが、`yc` には出力する機能がまだありません。

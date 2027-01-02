@@ -29,6 +29,7 @@ yls.exe  ---+      （構文解析・意味解析）
 
 - 依存の向きは `yc`・`yls` から `yca` への一方向です。`yca` は `yc` と `yls` に依存しません。`yc` と `yls` も互いの実行ファイルに依存しません。`.yproj` の読み込みなどの共通の処理は、`src/yc` の同じソースを両方でコンパイルします（[yls.md](yls.md) 参照）。
 - `yca.dll` は、ビルド時に `yc.exe` と同じフォルダへコピーします。`yls.exe` も同じ方法にします。
+- `y-std.dll` は、`src/y-std` の y-lang のソースから、`yc` のビルドの最後に作ります（[library.md](library.md) の「7.6」参照）。
 - VSCode 拡張機能は `yls.exe` を起動し、LSP で通信します。拡張機能側の起動処理は未実装です。`yca.dll` は直接使いません。
 - `yc`・`yca`・`yls` は C++20、x64 専用です。
 - ツールセットは ClangCL です。MSVC（`cl.exe`）は使いません。

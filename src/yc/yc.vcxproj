@@ -142,4 +142,11 @@
     </MSBuild>
     <Copy SourceFiles="@(_YcaRuntimeFiles)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>
+  <ItemGroup>
+    <YStdSource Include="..\y-std\**\*.y;..\y-std\y-std.yproj" />
+  </ItemGroup>
+  <Target Name="BuildStandardLibrary" AfterTargets="CopyYcaRuntime" Inputs="$(OutDir)yc.exe;$(OutDir)yca.dll;@(YStdSource)" Outputs="$(OutDir)y-std.dll">
+    <!-- y-std.dll is written in y-lang. Build it with the yc.exe that was just built, so that both have the same metadata format. -->
+    <Exec Command="&quot;$(OutDir)yc.exe&quot; --project=..\y-std\y-std.yproj -o &quot;$(OutDir)y-std.dll&quot; --obj-dir=&quot;$(IntDir)y-std&quot;" StdOutEncoding="utf-8" StdErrEncoding="utf-8" />
+  </Target>
 </Project>

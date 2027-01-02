@@ -1,0 +1,9 @@
+{
+  "version": 2,
+  "sourceDirectories": ["."],
+  "target": "dll",
+  "id": "a08c477b-be78-4193-9530-16735df18283",
+  "standardLibrary": false,
+  "output": "bin/y-std.dll",
+  "optimization": "O2"
+}

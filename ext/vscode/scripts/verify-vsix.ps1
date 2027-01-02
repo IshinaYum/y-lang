@@ -11,6 +11,7 @@ try {
         'extension/bin/yc.exe',
         'extension/bin/yls.exe',
         'extension/bin/yca.dll',
+        'extension/bin/y-std.dll',
         'extension/bin/THIRD-PARTY-NOTICES.txt'
     )
     $required = @(
