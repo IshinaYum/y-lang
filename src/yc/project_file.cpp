@@ -286,6 +286,7 @@ CommandLine readProject(const std::wstring& name)
 		else if (key == "objDirectory") result.objectDirectory = projectPath(projectString(value, key), directory, key, false);
 		// 形式 2 で追加した
 		else if (key == "id" && version->second.number >= 2) result.abiId = abiIdOf(Option{ L"--id", projectString(value, key) });
+		else if (key == "standardLibrary" && version->second.number >= 2) result.standardLibrary = projectBoolean(value, key);
 		else if (key == "debug") result.debug = projectBoolean(value, key);
 		else if (key == "warningsAsErrors") result.warningsAsErrors = projectBoolean(value, key);
 		else if (key == "intType" || key == "charType" || key == "stringType" || key == "stringNewline"

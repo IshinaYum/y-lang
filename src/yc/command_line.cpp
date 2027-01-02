@@ -101,6 +101,9 @@ CommandLine parseCommandLine(const std::vector<std::wstring>& arguments)
 			result.subsystem = choose(option, subsystems);
 		} else if (option.name == L"--id") {
 			result.abiId = abiIdOf(option);
+		} else if (option.name == L"--no-std") {
+			requireNoValue(option);
+			result.standardLibrary = false;
 		} else if (option.name == L"-O0" || option.name == L"-O2") {
 			result.optimize = option.name == L"-O2";
 		} else if (option.name == L"-g") {
@@ -153,6 +156,7 @@ CommandLine parseCommandLine(const std::vector<std::wstring>& arguments)
 		if (specified.contains(L"--warn")) combined.warningLevel = result.warningLevel;
 		combined.debug = combined.debug || result.debug;
 		combined.warningsAsErrors = combined.warningsAsErrors || result.warningsAsErrors;
+		combined.standardLibrary = combined.standardLibrary && result.standardLibrary;
 		combined.references.insert(combined.references.end(), result.references.begin(), result.references.end());
 		combined.disabledWarnings.insert(result.disabledWarnings.begin(), result.disabledWarnings.end());
 		result = std::move(combined);
@@ -189,6 +193,7 @@ std::string_view helpText()
 		"  --subsystem=<種類>        EXE のサブシステム: console（既定）、windows\n"
 		"  --id=<UUID>               DLL の ABI ID。作成済みの EXE や DLL が動かなくなる変更をしたときに変える\n"
 		"  -r <パス>                 参照する y-lang の DLL（複数指定可）\n"
+		"  --no-std                  標準ライブラリの y-std.dll を自動で参照せず、出力先にコピーもしない\n"
 		"  -O0、-O2                  最適化しない（既定）、最適化する\n"
 		"  -g                        デバッグ情報（PDB ファイル）を出力する\n"
 		"  --check                   エラーの検査だけを行う\n"

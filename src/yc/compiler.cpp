@@ -54,13 +54,14 @@ void dumpAst(const yca::IResult& result, const std::vector<std::string>& names)
 
 /// <summary>診断を、警告のオプションに従って標準エラー出力に表示する。</summary>
 /// <returns>エラーがある場合は true。</returns>
-bool showDiagnostics(const yca::IResult& result, const CommandLine& commandLine, const std::vector<std::string>& names)
+bool showDiagnostics(const yca::IResult& result, const CommandLine& commandLine, const References& references, const std::vector<std::string>& names)
 {
 	const yca::Diagnostic* diagnostics = nullptr;
 	uint32_t count = 0;
 	check(result.getDiagnostics(&diagnostics, &count));
 
 	bool hasError = false;
+	bool hasMissingName = false;
 	std::string output;
 	for (uint32_t i = 0; i < count; ++i) {
 		yca::Diagnostic diagnostic = diagnostics[i];
@@ -70,16 +71,18 @@ bool showDiagnostics(const yca::IResult& result, const CommandLine& commandLine,
 		}
 		output += formatDiagnostic(names.at(diagnostic.sourceIndex), diagnostic);
 		hasError = hasError || diagnostic.severity == yca::Severity::Error;
+		hasMissingName = hasMissingName || isMissingNameError(diagnostic.code);
 	}
+	if (hasMissingName && references.isStandardLibraryMissing) output += "yc: note: " + describeMissingStandardLibrary() + "\n";
 	writeError(output);
 	return hasError;
 }
 
 /// <summary>参照する DLL のメタデータを yca に渡す。読めない場合は FatalError を投げる。</summary>
-void addReferences(yca::IAnalyzer& analyzer, const std::vector<std::wstring>& references)
+void addReferences(yca::IAnalyzer& analyzer, const References& references)
 {
-	for (const std::wstring& path : references) {
-		const std::string metadata = readReferenceMetadata(path);
+	for (const std::wstring& path : references.paths) {
+		const std::string metadata = readReferenceMetadata(path, references.isAutomaticPath(path));
 		const std::string name = toUtf8(std::filesystem::path(absolutePath(path)).filename().wstring());
 		const yca::Status status = analyzer.addReference(name.data(), static_cast<uint32_t>(name.size()), metadata.data(), static_cast<uint32_t>(metadata.size()));
 		if (status == yca::Status::InvalidMetadata) {
@@ -157,51 +160,99 @@ void moveFile(const std::filesystem::path& from, const std::filesystem::path& to
 	throw FatalError(ExitCode::InternalError, "出力ファイル '" + toUtf8(output.wstring()) + "' に書き込めません。実行中またはデバッグ中の場合は終了してください");
 }
 
-/// <summary>リンクの結果を出力先へ移動する。一方でも書けない場合は、両方とも前回のものを残す。</summary>
+/// <summary>出力ファイルの実行に y-std.dll が必要な場合に、コピーするものを中間フォルダに用意する。</summary>
+/// <param name="commandLine">コマンドラインの指定。</param>
+/// <param name="references">参照する DLL。</param>
+/// <param name="linked">中間フォルダの EXE または DLL。</param>
+/// <param name="outputDirectory">出力先のフォルダ。</param>
+/// <returns>コピーが必要な場合は true。出力先に同じ内容のものがある場合は false。</returns>
+bool prepareStandardLibrary(const CommandLine& commandLine, const References& references, const std::filesystem::path& linked, const std::filesystem::path& outputDirectory)
+{
+	if (!commandLine.standardLibrary) return false;
+	const StandardLibraryUse use = findStandardLibraryUse(linked.wstring(), references);
+	if (use == StandardLibraryUse::None) return false;
+	if (references.standardLibrary.empty()) {
+		// import で宣言した場合は、y-lang の DLL とは限らないので調べない
+		if (use == StandardLibraryUse::Direct) return false;
+		throw FatalError(ExitCode::InternalError, "参照する DLL の実行に必要な y-std.dll がありません。" + describeMissingStandardLibrary());
+	}
+
+	const std::filesystem::path destination = outputDirectory / standardLibraryName;
+	std::error_code error;
+	if (std::filesystem::equivalent(references.standardLibrary, destination, error)) return false;
+	const std::string content = readSourceFile(references.standardLibrary);
+	if (std::filesystem::is_regular_file(destination, error) && std::filesystem::file_size(destination, error) == content.size()) {
+		try {
+			if (readSourceFile(destination.wstring()) == content) return false;
+		} catch (const FatalError&) {
+			// 読めない場合は、置き換えを試みる
+		}
+	}
+	writeFile((linked.parent_path() / standardLibraryName).wstring(), content);
+	return true;
+}
+
+/// <summary>リンクの結果を出力先へ移動する。1 つでも書けない場合は、すべて前回のものを残す。</summary>
 /// <param name="linked">中間フォルダの EXE または DLL。</param>
 /// <param name="output">EXE または DLL の出力先。</param>
-/// <param name="debug">PDB も移動する場合は true。</param>
-void moveOutputs(const std::filesystem::path& linked, const std::filesystem::path& output, bool debug)
+/// <param name="companions">一緒に移動するファイルの名前。linked と同じフォルダから、output と同じフォルダに移動する。</param>
+void moveOutputs(const std::filesystem::path& linked, const std::filesystem::path& output, const std::vector<std::wstring>& companions)
 {
-	if (!debug) {
-		moveFile(linked, output, output);
-		return;
-	}
-	const std::filesystem::path linkedPdb = pdbPath(linked.wstring());
-	const std::filesystem::path pdb = pdbPath(output.wstring());
-	const std::filesystem::path previous = linkedPdb.wstring() + L".previous";
+	/// <summary>元に戻すために残してある、移動先のファイル。</summary>
+	struct Backup {
+		/// <summary>移動先。</summary>
+		std::filesystem::path path;
+		/// <summary>移動先にあったものの、一時的な置き場所。無かった場合は空。</summary>
+		std::filesystem::path previous;
+	};
+	std::vector<Backup> backups;
 	std::error_code error;
-	if (std::filesystem::is_directory(pdb, error)) {
-		throw FatalError(ExitCode::InternalError, "出力ファイル '" + toUtf8(pdb.wstring()) + "' と同じ名前のディレクトリがあります");
-	}
-	const bool hasPrevious = std::filesystem::exists(pdb, error);
-	if (hasPrevious) moveFile(pdb, previous, pdb);
 	try {
-		moveFile(linkedPdb, pdb, pdb);
+		for (const std::wstring& name : companions) {
+			const std::filesystem::path path = output.parent_path() / name;
+			if (std::filesystem::is_directory(path, error)) {
+				throw FatalError(ExitCode::InternalError, "出力ファイル '" + toUtf8(path.wstring()) + "' と同じ名前のディレクトリがあります");
+			}
+			std::filesystem::path previous;
+			if (std::filesystem::exists(path, error)) {
+				previous = linked.parent_path() / (name + L".previous");
+				if (!tryMoveFile(path, previous)) {
+					// 同じフォルダに出力する別の yc が、先に移動していることがある
+					if (std::filesystem::exists(path, error)) moveFile(path, previous, path);
+					previous.clear();
+				}
+			}
+			backups.push_back({ path, previous });
+			moveFile(linked.parent_path() / name, path, path);
+		}
 		moveFile(linked, output, output);
 	} catch (const FatalError&) {
-		DeleteFileW(pdb.c_str());
-		if (hasPrevious) tryMoveFile(previous, pdb);
+		for (const Backup& backup : backups) {
+			DeleteFileW(backup.path.c_str());
+			if (!backup.previous.empty()) tryMoveFile(backup.previous, backup.path);
+		}
 		throw;
 	}
-	if (hasPrevious) DeleteFileW(previous.c_str());
+	for (const Backup& backup : backups) {
+		if (!backup.previous.empty()) DeleteFileW(backup.previous.c_str());
+	}
 }
 
 /// <summary>解析の終わったソースから、EXE または DLL を作る。</summary>
 /// <param name="commandLine">コマンドラインの指定。</param>
 /// <param name="sources">ソースファイルのパス。</param>
-/// <param name="referenceCount">参照する DLL の数。</param>
+/// <param name="references">参照する DLL。</param>
 /// <param name="debugSources">デバッグ情報に使う、ソースごとのパスと内容。-g が無い場合は空。</param>
 /// <param name="result">エラーの無い解析結果。</param>
-void build(const CommandLine& commandLine, const std::vector<std::wstring>& sources, size_t referenceCount, const std::vector<DebugSource>& debugSources, const yca::IResult& result)
+void build(const CommandLine& commandLine, const std::vector<std::wstring>& sources, const References& references, const std::vector<DebugSource>& debugSources, const yca::IResult& result)
 {
 	std::vector<const yca::INode*> roots(sources.size());
 	for (size_t i = 0; i < sources.size(); ++i) {
 		check(result.getRoot(static_cast<uint32_t>(i), &roots[i]));
 	}
-	std::vector<const yca::INode*> references(referenceCount);
-	for (size_t i = 0; i < referenceCount; ++i) {
-		check(result.getReferenceRoot(static_cast<uint32_t>(i), &references[i]));
+	std::vector<const yca::INode*> referenceRoots(references.paths.size());
+	for (size_t i = 0; i < referenceRoots.size(); ++i) {
+		check(result.getReferenceRoot(static_cast<uint32_t>(i), &referenceRoots[i]));
 	}
 	const yca::INode* builtin = nullptr;
 	check(result.getBuiltinRoot(&builtin));
@@ -209,7 +260,8 @@ void build(const CommandLine& commandLine, const std::vector<std::wstring>& sour
 	for (size_t i = 0; i < libraries.size(); ++i) {
 		check(result.getLibraryRoot(static_cast<uint32_t>(i), &libraries[i]));
 	}
-	const Program program(std::move(roots), references, *builtin, std::move(libraries));
+	const bool hasSpecifiedReferences = referenceRoots.size() > (references.isAutomatic ? 1u : 0u);
+	const Program program(std::move(roots), referenceRoots, hasSpecifiedReferences, *builtin, std::move(libraries));
 
 	const std::filesystem::path output = absolutePath(outputPath(commandLine));
 	const std::filesystem::path outputDirectory = output.parent_path();
@@ -265,7 +317,10 @@ void build(const CommandLine& commandLine, const std::vector<std::wstring>& sour
 	request.isDll = options.isDll;
 	request.isWindowsSubsystem = commandLine.subsystem == Subsystem::Windows;
 	link(request);
-	moveOutputs(linked, output, commandLine.debug);
+	std::vector<std::wstring> companions;
+	if (commandLine.debug) companions.push_back(std::filesystem::path(request.pdb).filename().wstring());
+	if (prepareStandardLibrary(commandLine, references, linked, outputDirectory)) companions.push_back(standardLibraryName);
+	moveOutputs(linked, output, companions);
 	cache.removeUnused();
 }
 
@@ -279,14 +334,14 @@ ExitCode compile(const CommandLine& commandLine)
 	const std::unique_ptr<yca::IAnalyzer, AnalyzerReleaser> analyzer(created);
 
 	const std::vector<std::wstring> sources = collectSourceFiles(commandLine);
-	const std::vector<std::wstring> references = collectReferences(commandLine);
+	const References references = collectReferences(commandLine);
 	const bool debug = commandLine.debug && !commandLine.checkOnly;
 	if (!commandLine.checkOnly) {
 		const std::wstring output = outputPath(commandLine);
 		checkOutputPath(output, sources);
-		checkReferenceOutput(references, output);
+		checkReferenceOutput(references.paths, output);
 		if (debug) {
-			checkReferenceOutput(references, pdbPath(output));
+			checkReferenceOutput(references.paths, pdbPath(output));
 			checkOutputPath(pdbPath(output), sources);
 			if (isSamePath(output, pdbPath(output))) {
 				throw FatalError(ExitCode::CommandLineError, "出力ファイル '" + toUtf8(output) + "' が、デバッグ情報の PDB ファイルと同じです");
@@ -307,9 +362,9 @@ ExitCode compile(const CommandLine& commandLine)
 	const yca::IResult* result = nullptr;
 	check(analyzer->analyze(&result));
 	if (commandLine.dumpAst) dumpAst(*result, names);
-	if (showDiagnostics(*result, commandLine, names)) return ExitCode::CompileError;
+	if (showDiagnostics(*result, commandLine, references, names)) return ExitCode::CompileError;
 
-	if (!commandLine.checkOnly) build(commandLine, sources, references.size(), debugSources, *result);
+	if (!commandLine.checkOnly) build(commandLine, sources, references, debugSources, *result);
 	return ExitCode::Success;
 }
 

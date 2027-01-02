@@ -1,5 +1,6 @@
 // main.cpp : yls の LSP 標準入出力サーバー
 #include "pch.h"
+#include "reference_files.h"
 #include "workspace.h"
 #include "yca.h"
 #include <algorithm>
@@ -299,6 +300,8 @@ struct Unit {
 	std::unique_ptr<yca::IAnalyzer, Releaser> analyzer;
 	/// <summary>解析結果。解析に失敗した場合は nullptr。</summary>
 	const yca::IResult* result = nullptr;
+	/// <summary>自動参照する y-std.dll が無いことが原因かもしれないエラーがあるかどうか。</summary>
+	bool needsStandardLibrary = false;
 	/// <summary>解析した後、まだ診断を通知していないかどうか。</summary>
 	bool isFresh = false;
 };
@@ -628,16 +631,52 @@ private:
 		schedule();
 	}
 
+	/// <summary>エディターに表示するメッセージの種類。値は LSP の MessageType と同じ。</summary>
+	enum class MessageType {
+		Error = 1,
+		Info = 3,
+	};
+
+	/// <summary>エディターにメッセージを表示する。</summary>
+	static void showMessage(MessageType type, const std::string& message)
+	{
+		Value params = Value::record();
+		params.object["type"] = Value::integer(static_cast<int64_t>(type));
+		params.object["message"] = Value::text(message);
+		notify("window/showMessage", std::move(params));
+	}
+
+	/// <summary>フォルダの設定を使わない解析の設定を返す。y-std.dll の設定エラーは、前に通知した内容と違う場合だけ通知する。</summary>
+	const yls::Settings& defaultSettings()
+	{
+		const yls::Settings& result = defaultSettings_.get();
+		const std::string& error = defaultSettings_.error();
+		const bool isNotified = error == notifiedDefaultError_
+			|| std::any_of(folders_.begin(), folders_.end(), [&](const auto& state) { return state->notifiedError == error; });
+		if (!error.empty() && !isNotified) showMessage(MessageType::Error, error);
+		notifiedDefaultError_ = error;
+		return result;
+	}
+
+	/// <summary>y-std.dll が無いことが原因かもしれないエラーがある場合に、そのことを通知する。</summary>
+	/// <remarks>名前の入力の途中でもエラーになるので、y-std.dll が見つかるまでは、もう一度通知しない。</remarks>
+	void notifyMissingStandardLibrary()
+	{
+		if (isMissingLibraryNotified_ && !yc::isAutomaticLibraryMissing()) isMissingLibraryNotified_ = false;
+		const bool isNeeded = std::any_of(folders_.begin(), folders_.end(), [](const auto& state) { return state->unit.needsStandardLibrary; })
+			|| std::any_of(looseUnits_.begin(), looseUnits_.end(), [](const auto& item) { return item.second.needsStandardLibrary; });
+		if (!isNeeded || isMissingLibraryNotified_) return;
+		showMessage(MessageType::Info, yc::describeMissingStandardLibrary());
+		isMissingLibraryNotified_ = true;
+	}
+
 	/// <summary>フォルダを読み直す。設定エラーは、前に通知した内容と違う場合だけ通知する。</summary>
 	/// <returns>解析結果に影響する変更があった場合は true。</returns>
 	static bool reload(FolderState& state)
 	{
 		auto [error, isChanged] = state.folder.reload();
 		if (!error.empty() && error != state.notifiedError) {
-			Value params = Value::record();
-			params.object["type"] = Value::integer(1);
-			params.object["message"] = Value::text(error);
-			notify("window/showMessage", std::move(params));
+			showMessage(MessageType::Error, error);
 		}
 		state.notifiedError = std::move(error);
 		return isChanged;
@@ -653,7 +692,7 @@ private:
 			for (const Document& document : documents_) {
 				if (document.isFile && yls::isWithin(document.key, state.folder.key())) inputs.push_back({ document.key, document.uri, document.text });
 			}
-			analyze(state.unit, inputs, yls::Settings{});
+			analyze(state.unit, inputs, defaultSettings());
 			return;
 		}
 		for (const yls::SourceFile& source : settings->sources) {
@@ -673,7 +712,7 @@ private:
 			const auto [it, isNew] = looseUnits_.try_emplace(document.key);
 			const bool isChanged = changedDocuments_.erase(document.key) != 0;
 			if (!isNew && !isChanged) continue;
-			analyze(it->second, { { document.key, document.uri, document.text } }, yls::Settings{});
+			analyze(it->second, { { document.key, document.uri, document.text } }, defaultSettings());
 			return true;
 		}
 		changedDocuments_.clear();
@@ -729,6 +768,7 @@ private:
 			bool isWarning = diagnostic.severity == yca::Severity::Warning;
 			if (isWarning && !yc::isWarningEnabled(settings.options, diagnostic.code)) continue;
 			if (settings.options.warningsAsErrors) isWarning = false;
+			if (settings.isStandardLibraryMissing && yc::isMissingNameError(diagnostic.code)) unit.needsStandardLibrary = true;
 			// entrypoint がないエラーには、ソース上の位置が無い
 			const bool isMissingEntrypoint = diagnostic.code == missingEntrypointCode;
 			const uint32_t line = isMissingEntrypoint || diagnostic.line == 0 ? 0 : diagnostic.line - 1;
@@ -794,6 +834,7 @@ private:
 		published_ = std::move(next);
 		for (const auto& state : folders_) state->unit.isFresh = false;
 		for (auto& [key, unit] : looseUnits_) unit.isFresh = false;
+		notifyMissingStandardLibrary();
 	}
 
 	/// <summary>診断を通知する。</summary>
@@ -843,6 +884,12 @@ private:
 	std::map<std::wstring, Unit> looseUnits_;
 	/// <summary>消していない診断。文書の key ごとに 1 つ。</summary>
 	std::map<std::wstring, Published> published_;
+	/// <summary>フォルダの設定を使わない解析の設定。</summary>
+	yls::DefaultSettings defaultSettings_;
+	/// <summary>最後に通知した、defaultSettings_ のエラー。エラーが無い場合は空。</summary>
+	std::string notifiedDefaultError_;
+	/// <summary>y-std.dll が無いことを通知したかどうか。</summary>
+	bool isMissingLibraryNotified_ = false;
 	/// <summary>フォルダの URI ごとの、設定 y-lang.projectPath の値。</summary>
 	Value projectPaths_;
 	/// <summary>開いた、または変更した後、まだ解析していない文書の key。</summary>

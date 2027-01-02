@@ -133,6 +133,20 @@ std::vector<std::wstring> collectSourceFiles(const CommandLine& commandLine)
 	return result;
 }
 
+std::wstring executablePath()
+{
+	std::wstring path(MAX_PATH, L'\0');
+	for (;;) {
+		const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+		if (length == 0) throw FatalError(ExitCode::InternalError, "実行中のプログラムのパスを取得できません");
+		if (length < path.size()) {
+			path.resize(length);
+			return path;
+		}
+		path.resize(path.size() * 2);
+	}
+}
+
 std::string readSourceFile(const std::wstring& path)
 {
 	const HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,

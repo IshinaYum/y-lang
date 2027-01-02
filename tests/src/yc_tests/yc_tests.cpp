@@ -188,6 +188,26 @@ public:
 		Assert::IsFalse(yc::parseCommandLine({ executable, other, L"--target=dll", L"-o", L"a.dll" }).abiId.empty());
 	}
 
+	/// <summary>--no-std とプロジェクトの standardLibrary の、どちらかを指定すると自動参照しないこと。</summary>
+	TEST_METHOD(StandardLibrary)
+	{
+		Assert::IsTrue(yc::parseCommandLine({ L"a.y" }).standardLibrary);
+		Assert::IsFalse(yc::parseCommandLine({ L"a.y", L"--no-std" }).standardLibrary);
+		assertFatal(yc::ExitCode::CommandLineError, [] { yc::parseCommandLine({ L"a.y", L"--no-std=1" }); });
+		assertFatal(yc::ExitCode::CommandLineError, [] { yc::parseCommandLine({ L"a.y", L"--no-std", L"--no-std" }); });
+
+		const TemporaryDirectory directory;
+		const auto project = [&](const std::string& settings) {
+			return L"--project=" + directory.write(L"app.yproj", "{\"sourceFiles\":[\"a.y\"],\"output\":\"a.exe\"," + settings + "}");
+		};
+		Assert::IsTrue(yc::parseCommandLine({ project(R"("version":1)") }).standardLibrary);
+		Assert::IsFalse(yc::parseCommandLine({ project(R"("version":1)"), L"--no-std" }).standardLibrary);
+		Assert::IsTrue(yc::parseCommandLine({ project(R"("version":2,"standardLibrary":true)") }).standardLibrary);
+		Assert::IsFalse(yc::parseCommandLine({ project(R"("version":2,"standardLibrary":false)") }).standardLibrary);
+		assertFatal(yc::ExitCode::CommandLineError, [&] { yc::parseCommandLine({ project(R"("version":1,"standardLibrary":false)") }); });
+		assertFatal(yc::ExitCode::CommandLineError, [&] { yc::parseCommandLine({ project(R"("version":2,"standardLibrary":"false")") }); });
+	}
+
 	/// <summary>プロジェクトの設定を読み込み、明示したオプションで上書きする。</summary>
 	TEST_METHOD(ProjectOptions)
 	{

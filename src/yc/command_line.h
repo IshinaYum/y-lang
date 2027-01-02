@@ -61,6 +61,8 @@ struct CommandLine {
 	std::wstring objectDirectory;
 	/// <summary>参照する y-lang の DLL（-r）。</summary>
 	std::vector<std::wstring> references;
+	/// <summary>y-std.dll の自動参照とコピーを行う。--no-std を指定した場合は false。</summary>
+	bool standardLibrary = true;
 	/// <summary>yca に渡す指定。</summary>
 	yca::Options analysis;
 	/// <summary>個別に指定されたソースファイル。</summary>

@@ -57,12 +57,13 @@ def file_uri(path):
 class Session:
     """yls の 1 つの LSP セッション。"""
 
-    def __init__(self, folders=(), project_paths=None):
+    def __init__(self, folders=(), project_paths=None, executable=None):
         """yls を起動し、ワークスペースフォルダを渡して初期化する。"""
-        self.process = subprocess.Popen([find_yls()], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.process = subprocess.Popen([executable or find_yls()], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.identifier = 0
         self.diagnostics = {}
         self.messages = []
+        self.notes = []
         self.published = []
         self.capabilities = self.request("initialize", {
             "workspaceFolders": [{"uri": file_uri(path), "name": Path(path).name} for path in folders],
@@ -106,7 +107,8 @@ class Session:
                 assert message["id"] == identifier and "error" not in message, message
                 return message["result"]
             if message["method"] == "window/showMessage":
-                self.messages.append(message["params"]["message"])
+                # 3 は MessageType.Info
+                (self.notes if message["params"]["type"] == 3 else self.messages).append(message["params"]["message"])
             else:
                 assert message["method"] == "textDocument/publishDiagnostics", message
                 self.published.append(message["params"])
@@ -115,6 +117,7 @@ class Session:
     def notify(self, method, params=None):
         """通知を送り、その処理で届いた通知をすべて記録する。"""
         self.messages.clear()
+        self.notes.clear()
         self.published.clear()
         notify(self.process, method, params)
         # トークンの要求には、それまでの変更の解析が終わってから応答する
@@ -498,6 +501,64 @@ def test_abi_mismatch(root):
         build("1")
         session.watch((root / "lib.dll", CHANGED))
         assert session.messages == [] and not session.codes(source), session.messages
+
+
+def test_standard_library(root):
+    """yls.exe と同じフォルダの y-std.dll を自動参照する。無い場合は、名前のエラーがあるときに 1 回だけ知らせる。"""
+    yc = find_yc()
+    if yc is None:
+        print("SKIP test_standard_library: yc.exe がありません（YC_EXE で指定できます）")
+        return
+    tools = root / "tools"
+    tools.mkdir()
+    yls = find_yls()
+    for name in ("yls.exe", "yca.dll"):
+        shutil.copy(yls.with_name(name), tools / name)
+    executable = tools / "yls.exe"
+    library = tools / "y-std.dll"
+    source = write(root / "std.y", "package std; public func value(): int32 { 3 }")
+    subprocess.run([yc, "--no-std", "--target=dll", "-o", root / "y-std.dll", source], check=True)
+
+    text = "package p; public func f(): int32 { std.value() }"
+    plain = root / "plain"
+    main = write(plain / "main.y", text)
+    disabled = root / "disabled"
+    other = write(disabled / "src" / "main.y", text)
+    project(disabled / "app.yproj", version=2, sourceDirectories=["src"], target="dll", standardLibrary=False)
+    loose = "untitled:Untitled-1"
+
+    # 無い場合。自動参照しないプロジェクトでは知らせない
+    with Session([disabled], executable=executable) as session:
+        session.open(file_uri(other), text)
+        assert session.codes(other) and session.messages == [] and session.notes == [], (session.messages, session.notes)
+    with Session([plain], executable=executable) as session:
+        assert len(session.notes) == 1 and "y-std.dll" in session.notes[0] and session.messages == [], (session.messages, session.notes)
+        session.open(file_uri(main), text)
+        session.change(file_uri(main), "package p;")
+        assert not session.codes(main)
+        session.change(file_uri(main), text, 3)
+        assert session.codes(main) and session.notes == [], session.notes
+        # 後から置いた場合は、次の解析で使う
+        shutil.copy(root / "y-std.dll", library)
+        session.change(file_uri(main), text + " ", 4)
+        assert not session.codes(main) and session.messages == [] and session.notes == [], (session.messages, session.notes)
+
+    with Session([plain, disabled], executable=executable) as session:
+        session.open(file_uri(main), text)
+        session.open(file_uri(other), text)
+        session.open(loose, text)
+        assert not session.codes(main) and session.codes(other) and session.messages == [], session.messages
+        assert session.diagnostics.get(loose) == [], session.diagnostics
+
+    # 壊れている場合は設定エラー
+    library.write_bytes(b"text")
+    with Session([plain], executable=executable) as session:
+        assert len(session.messages) == 1 and "y-std.dll" in session.messages[0], session.messages
+        session.open(loose, text)
+        assert session.messages == [], session.messages
+    with Session(executable=executable) as session:
+        session.open(loose, text)
+        assert len(session.messages) == 1 and "y-std.dll" in session.messages[0], session.messages
 
 
 def test_shutdown_with_pending_work(_):

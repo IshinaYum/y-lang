@@ -912,4 +912,204 @@ public:
 	}
 };
 
+/// <summary>y-std.dll の自動参照とコピーのテスト。yc.exe をコピーしたフォルダに、テスト用の y-std.dll を置く。</summary>
+TEST_CLASS(StandardLibraryDllTests)
+{
+	/// <summary>yc.exe のコピーと、テスト用の y-std.dll の置き場所。</summary>
+	class Toolchain {
+	public:
+		/// <summary>yc.exe をコピーする。y-std.dll は作らない。</summary>
+		Toolchain()
+		{
+			std::filesystem::create_directories(directory.path() / L"tools");
+			for (const wchar_t* const name : { L"yc.exe", L"yca.dll" }) std::filesystem::copy_file(compilerPath().replace_filename(name), directory.path() / L"tools" / name);
+			writeProgram(L"main", "std.value()");
+			writeProgram(L"unused", "5");
+		}
+
+		/// <summary>コンパイラを実行する。</summary>
+		ProcessResult run(const std::wstring& arguments) const
+		{
+			return runProcess(directory.path() / L"tools\\yc.exe", arguments, directory);
+		}
+
+		/// <summary>コンパイルし、何も表示せずに成功することを確認する。</summary>
+		void compile(const std::wstring& arguments) const
+		{
+			const ProcessResult result = run(arguments);
+			Assert::AreEqual(std::string(), result.error, arguments.c_str());
+			Assert::AreEqual(0, result.exitCode, arguments.c_str());
+		}
+
+		/// <summary>コンパイルが失敗し、指定した文字列を含むメッセージを表示することを確認する。</summary>
+		void fail(int exitCode, std::string_view message, const std::wstring& arguments) const
+		{
+			const ProcessResult result = run(arguments);
+			Assert::AreEqual(exitCode, result.exitCode, arguments.c_str());
+			Assert::IsTrue(result.error.find(message) != std::string::npos, arguments.c_str());
+		}
+
+		/// <summary>std.value が指定した値を返す y-std.dll を作る。</summary>
+		void writeLibrary(int value, const std::wstring& path = L"tools\\y-std.dll") const
+		{
+			directory.write(L"std.y", "package std; public func value(): int32 { " + std::to_string(value) + " } public func fail() { throw<system.Exception> new(\"x\"u16); }");
+			// 作る途中のファイルを、次の自動参照の対象にしない
+			compile(L"--no-std --target=dll --id=11111111-2222-3333-4444-555555555555 std.y -o build\\y-std.dll");
+			std::filesystem::create_directories((directory.path() / path).parent_path());
+			std::filesystem::copy_file(directory.path() / L"build\\y-std.dll", directory.path() / path, std::filesystem::copy_options::overwrite_existing);
+		}
+
+		/// <summary>式の値を返すプログラムのソースを書く。</summary>
+		void writeProgram(const std::wstring& name, const std::string& body) const
+		{
+			directory.write(name + L".y", "package app; public func entrypoint(): int32 { " + body + " }");
+		}
+
+		/// <summary>ファイルがあるかどうかを返す。</summary>
+		bool exists(const std::wstring& name) const
+		{
+			return std::filesystem::exists(directory.path() / name);
+		}
+
+		/// <summary>作業フォルダ。</summary>
+		TemporaryDirectory directory;
+	};
+
+	/// <summary>EXE の内容から、作成時刻を除いたものを返す。</summary>
+	static std::string withoutTime(std::string content)
+	{
+		IMAGE_DOS_HEADER header;
+		std::memcpy(&header, content.data(), sizeof(header));
+		return content.replace(header.e_lfanew + offsetof(IMAGE_NT_HEADERS64, FileHeader.TimeDateStamp), sizeof(DWORD), sizeof(DWORD), '\0');
+	}
+
+public:
+	/// <summary>指定しなくても使え、使う場合だけ出力先にコピーすること。使わない場合は、出力が変わらないこと。</summary>
+	TEST_METHOD(AutomaticReference)
+	{
+		const Toolchain tools;
+		tools.writeLibrary(3);
+		tools.writeProgram(L"catch", "try { std.fail(); } catch (e: system.Exception) { return 4; } 0");
+		for (const std::wstring option : { L"-O0 ", L"-O2 ", L"-g " }) {
+			tools.compile(option + L"main.y --check -o out\\main.exe");
+			Assert::IsFalse(tools.exists(L"out"));
+			tools.compile(option + L"unused.y -o out\\unused.exe");
+			Assert::IsFalse(tools.exists(L"out\\y-std.dll"));
+			Assert::AreEqual(5, run(L"out\\unused.exe", tools.directory));
+			tools.compile(option + L"--no-std unused.y -o none\\unused.exe");
+			Assert::IsTrue(withoutTime(read(L"out\\unused.exe", tools.directory)) == withoutTime(read(L"none\\unused.exe", tools.directory)) || option == L"-g ", option.c_str());
+
+			tools.compile(option + L"main.y -o out\\main.exe");
+			Assert::IsTrue(read(L"out\\y-std.dll", tools.directory) == read(L"tools\\y-std.dll", tools.directory));
+			Assert::AreEqual(3, run(L"out\\main.exe", tools.directory), option.c_str());
+			// 自動参照だけの場合も、DLL から伝わる例外を捕捉できる
+			tools.compile(option + L"catch.y -o out\\catch.exe");
+			Assert::AreEqual(4, run(L"out\\catch.exe", tools.directory), option.c_str());
+			std::filesystem::remove_all(tools.directory.path() / L"out");
+		}
+		// y-std.dll 自身は、自動参照するものと同じ名前になる
+		tools.fail(2, "と同じです", L"--target=dll std.y -o new\\y-std.dll");
+	}
+
+	/// <summary>-r で指定した y-std.dll を優先することと、--no-std では参照もコピーもしないこと。</summary>
+	TEST_METHOD(SpecifiedReference)
+	{
+		const Toolchain tools;
+		tools.writeLibrary(3);
+		tools.writeLibrary(6, L"other\\y-std.dll");
+		tools.compile(L"-r other\\Y-STD.dll main.y -o a\\main.exe");
+		Assert::AreEqual(6, run(L"a\\main.exe", tools.directory));
+		tools.compile(L"--no-std -r other\\y-std.dll main.y -o b\\main.exe");
+		Assert::IsFalse(tools.exists(L"b\\y-std.dll"));
+		const ProcessResult result = tools.run(L"--no-std main.y");
+		Assert::AreEqual(1, result.exitCode);
+		Assert::IsTrue(result.error.find("yc: note:") == std::string::npos);
+		tools.fail(3, "を開けません", L"-r missing\\y-std.dll unused.y");
+
+		tools.directory.write(L"app.yproj", R"({"version":2,"sourceFiles":["main.y"],"references":["other/y-std.dll"],"standardLibrary":false,"output":"c/main.exe"})");
+		tools.compile(L"--project=app.yproj");
+		Assert::IsFalse(tools.exists(L"c\\y-std.dll"));
+	}
+
+	/// <summary>y-std.dll が無い場合と壊れている場合の動作。</summary>
+	TEST_METHOD(MissingLibrary)
+	{
+		const Toolchain tools;
+		tools.compile(L"unused.y");
+		Assert::AreEqual(5, run(L"unused.exe", tools.directory));
+		const ProcessResult result = tools.run(L"main.y");
+		Assert::AreEqual(1, result.exitCode);
+		const size_t note = result.error.find("yc: note: 標準ライブラリ 'y-std.dll' が '");
+		Assert::IsTrue(note != std::string::npos && note > result.error.find("error Y0003000"));
+		Assert::IsTrue(result.error.find("yc: note:", note + 1) == std::string::npos);
+		// 名前に関係のないエラーの場合
+		tools.writeProgram(L"type", "true");
+		const ProcessResult other = tools.run(L"type.y");
+		Assert::AreEqual(1, other.exitCode);
+		Assert::IsTrue(other.error.find("yc: note:") == std::string::npos);
+
+		// 別の DLL を通して使う場合
+		tools.writeLibrary(3);
+		tools.directory.write(L"middle.y", "package middle; public func twice(): int32 { std.value() * 2 }");
+		tools.compile(L"--target=dll middle.y -o lib\\middle.dll");
+		tools.writeProgram(L"chain", "middle.twice()");
+		tools.compile(L"-r lib\\middle.dll chain.y -o out\\chain.exe");
+		Assert::IsTrue(tools.exists(L"out\\y-std.dll"));
+		std::filesystem::copy_file(tools.directory.path() / L"lib\\middle.dll", tools.directory.path() / L"out\\middle.dll");
+		Assert::AreEqual(6, run(L"out\\chain.exe", tools.directory));
+		std::filesystem::remove(tools.directory.path() / L"tools\\y-std.dll");
+		tools.fail(3, "yc: error: ", L"-r lib\\middle.dll chain.y -o new\\chain.exe");
+		Assert::IsFalse(tools.exists(L"new\\chain.exe"));
+		tools.compile(L"--check -r lib\\middle.dll chain.y");
+		tools.compile(L"-r lib\\middle.dll unused.y");
+		tools.compile(L"--no-std -r lib\\middle.dll chain.y -o new\\chain.exe");
+
+		tools.directory.write(L"tools\\y-std.dll", "text");
+		tools.fail(3, "x64 の DLL ではありません", L"--check unused.y");
+		tools.compile(L"--no-std unused.y");
+		tools.fail(2, "x64 の DLL ではありません", L"-r tools\\y-std.dll unused.y");
+		std::filesystem::remove(tools.directory.path() / L"tools\\y-std.dll");
+		std::filesystem::create_directories(tools.directory.path() / L"tools\\y-std.dll");
+		tools.fail(3, "を開けません", L"unused.y");
+	}
+
+	/// <summary>内容が違う場合だけ置き換えること。失敗した場合は、すべて前回のものを残すこと。</summary>
+	TEST_METHOD(CopyLibrary)
+	{
+		for (const std::wstring option : { L"", L"-g " }) {
+			const Toolchain tools;
+			tools.writeLibrary(3);
+			const std::wstring build = option + L"main.y -o out\\main.exe";
+			const std::filesystem::path copied = tools.directory.path() / L"out\\y-std.dll";
+			tools.compile(build);
+			const auto time = std::filesystem::last_write_time(copied);
+			tools.compile(build);
+			Assert::IsTrue(time == std::filesystem::last_write_time(copied));
+
+			tools.writeLibrary(8);
+			tools.writeProgram(L"main", "std.value() + 1");
+			const std::string previous = read(L"out\\y-std.dll", tools.directory);
+			const auto failWhileLocked = [&](const std::wstring& name) {
+				const HANDLE handle = CreateFileW((tools.directory.path() / name).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+				Assert::IsTrue(handle != INVALID_HANDLE_VALUE);
+				const ProcessResult result = tools.run(build);
+				CloseHandle(handle);
+				Assert::AreEqual(3, result.exitCode, name.c_str());
+				Assert::IsTrue(previous == read(L"out\\y-std.dll", tools.directory), name.c_str());
+				Assert::AreEqual(3, run(L"out\\main.exe", tools.directory), name.c_str());
+			};
+			failWhileLocked(L"out\\y-std.dll");
+			failWhileLocked(L"out\\main.exe");
+			tools.compile(build);
+			Assert::AreEqual(9, run(L"out\\main.exe", tools.directory));
+
+			// 使わなくなっても削除しない。yc.exe と同じフォルダに出力する場合は、自分自身にコピーしない
+			tools.compile(option + L"unused.y -o out\\main.exe");
+			Assert::IsTrue(tools.exists(L"out\\y-std.dll"));
+			tools.compile(option + L"main.y -o tools\\main.exe");
+			Assert::AreEqual(9, run(L"tools\\main.exe", tools.directory));
+		}
+	}
+};
+
 } // namespace yc_tests

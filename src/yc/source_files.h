@@ -10,6 +10,9 @@ namespace yc {
 /// <summary>絶対パスを返す。失敗した場合は FatalError を投げる。</summary>
 std::wstring absolutePath(const std::wstring& path);
 
+/// <summary>実行中のプログラム（yc.exe または yls.exe）のパスを返す。失敗した場合は FatalError を投げる。</summary>
+std::wstring executablePath();
+
 /// <summary>同じファイルを指すパスかどうかを、絶対パスで判定する。大文字と小文字は区別しない。</summary>
 bool isSamePath(const std::wstring& left, const std::wstring& right);
 

@@ -50,6 +50,9 @@ ProcessResult runProcess(const std::filesystem::path& executable, const std::wst
 /// <summary>リポジトリの最上位のフォルダを返す。</summary>
 std::filesystem::path repositoryPath();
 
+/// <summary>テストの DLL と同じフォルダにある、ビルドした yc.exe のパスを返す。</summary>
+std::filesystem::path compilerPath();
+
 /// <summary>テストの DLL と同じフォルダにある yc.exe を実行する。</summary>
 ProcessResult runCompiler(const std::wstring& arguments, const TemporaryDirectory& directory);
 

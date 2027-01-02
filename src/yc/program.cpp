@@ -107,6 +107,26 @@ bool isComInterface(const yca::INode& node)
 	return node.getKind() == yca::NodeKind::ComInterface || node.getKind() == yca::NodeKind::ReferenceComInterface;
 }
 
+bool isReferenced(const yca::INode& declaration)
+{
+	using yca::NodeKind;
+	switch (declaration.getKind()) {
+	case NodeKind::ReferenceFunction:
+	case NodeKind::ReferenceStruct:
+	case NodeKind::ReferenceEnum:
+	case NodeKind::ReferenceClass:
+	case NodeKind::ReferenceInterface:
+	case NodeKind::ReferenceProperty:
+	case NodeKind::ReferenceConstructor:
+	case NodeKind::ReferenceMethod:
+	case NodeKind::ReferenceComInterface:
+	case NodeKind::ReferenceFunctionPointer:
+		return true;
+	default:
+		return false;
+	}
+}
+
 bool isObject(yca::ValueType type)
 {
 	return isClassOrInterface(type) || type == yca::ValueType::Array || type == yca::ValueType::ComInterface;
@@ -260,7 +280,7 @@ std::string abiSymbolOf(std::string_view id)
 	return "$abi." + std::string(id);
 }
 
-Program::Program(std::vector<const yca::INode*> sources, const std::vector<const yca::INode*>& references, const yca::INode& builtin,
+Program::Program(std::vector<const yca::INode*> sources, const std::vector<const yca::INode*>& references, bool hasSpecifiedReferences, const yca::INode& builtin,
 	std::vector<const yca::INode*> libraries)
 	: sources_(std::move(sources)), builtin_(builtin), libraries_(std::move(libraries))
 {
@@ -324,8 +344,8 @@ Program::Program(std::vector<const yca::INode*> sources, const std::vector<const
 	for (const yca::INode* reference : references) addReference(*reference);
 	for (const yca::INode* declaration : classes) addClass(*declaration, {});
 	scanSources();
-	// 別の DLL の関数からは、例外が伝わることがある
-	usesExceptions_ = usesExceptions_ || usesArrays_ || !references.empty();
+	// 別の DLL の関数からは、例外が伝わることがある。自動参照した y-std.dll は、使わなければ出力を変えない
+	usesExceptions_ = usesExceptions_ || usesArrays_ || hasSpecifiedReferences || usesReferences_;
 	if (usesExceptions_) {
 		for (const char* name : { "GetProcessHeap", "HeapAlloc", "HeapFree", "RaiseException", "RaiseFailFastException", exceptionHandlerName }) imports_["kernel32.dll"].emplace(name, false);
 	}
@@ -437,6 +457,7 @@ void Program::scanSources()
 		for (const yca::INode* declaration : { node.getDeclaration(), node.getTypeDeclaration() }) {
 			const yca::INode* const used = declaration ? useLibrary(*declaration) : nullptr;
 			if (used) stack.push_back(used);
+			if (declaration && isReferenced(*declaration)) usesReferences_ = true;
 		}
 		if (node.getType() == yca::ValueType::Array) usesArrays_ = true;
 		if (canThrow(node)) usesExceptions_ = true;

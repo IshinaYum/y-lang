@@ -76,6 +76,24 @@ struct Settings {
 	std::vector<SourceFile> sources;
 	/// <summary>参照する DLL。</summary>
 	std::vector<Reference> references;
+	/// <summary>自動参照する y-std.dll が無かったかどうか。</summary>
+	bool isStandardLibraryMissing = false;
+};
+
+/// <summary>プロジェクトもフォルダの設定も使わない場合の、既定値の設定。y-std.dll は自動参照する。</summary>
+class DefaultSettings {
+public:
+	/// <summary>y-std.dll が変わっていれば読み直し、設定を返す。読めない場合は、参照する DLL の無い設定を返す。</summary>
+	const Settings& get();
+
+	/// <summary>y-std.dll が壊れている、または読めない場合のメッセージを返す。エラーが無い場合は空。</summary>
+	const std::string& error() const;
+
+private:
+	Settings settings_;
+	std::string error_;
+	FileStamp stamp_;
+	bool isLoaded_ = false;
 };
 
 /// <summary>読み直しの結果。</summary>

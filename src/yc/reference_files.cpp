@@ -1,4 +1,4 @@
-﻿// reference_files.cpp : 参照する y-lang の DLL（-r）の検査と、メタデータの取り出し
+﻿// reference_files.cpp : 参照する y-lang の DLL（-r と、自動参照する y-std.dll）の検査と、メタデータの取り出し
 #include "pch.h"
 #include "reference_files.h"
 
@@ -56,22 +56,46 @@ struct LibraryReleaser {
 	}
 };
 
+/// <summary>データとして読み込んだファイルの、先頭のアドレスを返す。</summary>
+const uint8_t* baseOf(HMODULE module)
+{
+	// データとして読み込んだ場合は、下位 2 ビットに目印が入っている
+	return reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(module) & ~uintptr_t{ 3 });
+}
+
+/// <summary>データとして読み込んだファイルの、PE ヘッダーを返す。</summary>
+const IMAGE_NT_HEADERS64& headersOf(HMODULE module)
+{
+	const uint8_t* const base = baseOf(module);
+	return *reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+}
+
 /// <summary>x64 の DLL かどうかを返す。</summary>
 /// <param name="module">データとして読み込んだファイル。</param>
 bool isX64Dll(HMODULE module)
 {
-	// データとして読み込んだ場合は、下位 2 ビットに目印が入っている
-	const auto* const base = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(module) & ~uintptr_t{ 3 });
-	const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-	const auto* const headers = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-	return headers->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 && (headers->FileHeader.Characteristics & IMAGE_FILE_DLL) != 0;
+	const IMAGE_FILE_HEADER& header = headersOf(module).FileHeader;
+	return header.Machine == IMAGE_FILE_MACHINE_AMD64 && (header.Characteristics & IMAGE_FILE_DLL) != 0;
 }
 
 } // namespace
 
-std::vector<std::wstring> collectReferences(const CommandLine& commandLine)
+std::wstring automaticLibraryPath()
 {
-	std::vector<std::wstring> result;
+	return std::filesystem::path(executablePath()).replace_filename(standardLibraryName).wstring();
+}
+
+bool isAutomaticLibraryMissing()
+{
+	if (GetFileAttributesW(automaticLibraryPath().c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+	const DWORD error = GetLastError();
+	return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
+
+References collectReferences(const CommandLine& commandLine)
+{
+	References references;
+	std::vector<std::wstring>& result = references.paths;
 	for (const std::wstring& path : commandLine.references) {
 		checkFileName(path);
 		const auto same = std::find_if(result.begin(), result.end(),
@@ -82,7 +106,18 @@ std::vector<std::wstring> collectReferences(const CommandLine& commandLine)
 			fail(ExitCode::CommandLineError, path, "と同じファイル名の DLL '" + toUtf8(*same) + "' が、既に指定されています");
 		}
 	}
-	return result;
+	const auto specified = std::find_if(result.begin(), result.end(), [](const std::wstring& path) { return isSameName(fileName(path), standardLibraryName); });
+	if (specified != result.end()) {
+		references.standardLibrary = *specified;
+	} else if (commandLine.standardLibrary) {
+		references.isStandardLibraryMissing = isAutomaticLibraryMissing();
+		if (!references.isStandardLibraryMissing) {
+			references.isAutomatic = true;
+			references.standardLibrary = automaticLibraryPath();
+			result.push_back(references.standardLibrary);
+		}
+	}
+	return references;
 }
 
 void checkReferenceOutput(const std::vector<std::wstring>& references, const std::wstring& output)
@@ -94,24 +129,72 @@ void checkReferenceOutput(const std::vector<std::wstring>& references, const std
 	}
 }
 
-std::string readReferenceMetadata(const std::wstring& path)
+std::string readReferenceMetadata(const std::wstring& path, bool isAutomatic)
 {
+	const ExitCode invalid = isAutomatic ? ExitCode::InternalError : ExitCode::CommandLineError;
 	const std::unique_ptr<HMODULE, LibraryReleaser> module(LoadLibraryExW(absolutePath(path).c_str(), nullptr,
 		LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE));
 	if (!module) {
 		const DWORD error = GetLastError();
 		if (error != ERROR_BAD_EXE_FORMAT && error != ERROR_FILE_INVALID) fail(ExitCode::InternalError, path, "を開けません");
 	}
-	if (!module || !isX64Dll(module.get())) fail(ExitCode::CommandLineError, path, "は、x64 の DLL ではありません");
+	if (!module || !isX64Dll(module.get())) fail(invalid, path, "は、x64 の DLL ではありません");
 
 	// 名前と種類、言語は createMetadataResource と同じ。10 は RT_RCDATA
 	const HRSRC resource = FindResourceExW(module.get(), MAKEINTRESOURCEW(10), L"YLANG_METADATA", MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL));
-	if (!resource) fail(ExitCode::CommandLineError, path, "は、y-lang で作成した DLL ではありません（メタデータがありません）");
+	if (!resource) fail(invalid, path, "は、y-lang で作成した DLL ではありません（メタデータがありません）");
 	const DWORD size = SizeofResource(module.get(), resource);
 	const HGLOBAL loaded = LoadResource(module.get(), resource);
 	const void* const data = loaded ? LockResource(loaded) : nullptr;
 	if (!data) fail(ExitCode::InternalError, path, "のメタデータを読み込めません");
 	return { static_cast<const char*>(data), size };
+}
+
+std::vector<std::wstring> importedLibraries(const std::wstring& path)
+{
+	// 実行時と同じ配置で読み込み、RVA をそのまま使う。コードは実行しない
+	const std::unique_ptr<HMODULE, LibraryReleaser> module(LoadLibraryExW(absolutePath(path).c_str(), nullptr, LOAD_LIBRARY_AS_IMAGE_RESOURCE));
+	if (!module) throw FatalError(ExitCode::InternalError, "ファイル '" + toUtf8(path) + "' を読み込めません");
+	const IMAGE_NT_HEADERS64& headers = headersOf(module.get());
+	const IMAGE_DATA_DIRECTORY& directory = headers.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+	const uint32_t imageSize = headers.OptionalHeader.SizeOfImage;
+	const auto* const base = reinterpret_cast<const char*>(baseOf(module.get()));
+
+	std::vector<std::wstring> result;
+	if (directory.VirtualAddress == 0) return result;
+	for (uint64_t position = directory.VirtualAddress; position + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= imageSize; position += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
+		const auto* const descriptor = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + position);
+		if (descriptor->Name == 0) return result;
+		if (descriptor->Name >= imageSize) break;
+		const char* const name = base + descriptor->Name;
+		// 参照する DLL の名前は ASCII だけ
+		result.emplace_back(name, name + strnlen(name, imageSize - descriptor->Name));
+	}
+	throw FatalError(ExitCode::InternalError, "ファイル '" + toUtf8(path) + "' のインポートの情報が壊れています");
+}
+
+StandardLibraryUse findStandardLibraryUse(const std::wstring& output, const References& references)
+{
+	const auto contains = [](const std::vector<std::wstring>& names, const std::wstring& name) {
+		return std::any_of(names.begin(), names.end(), [&](const std::wstring& item) { return isSameName(item, name); });
+	};
+	const std::vector<std::wstring> used = importedLibraries(output);
+	if (contains(used, standardLibraryName)) return StandardLibraryUse::Direct;
+	const bool isIndirect = std::any_of(references.paths.begin(), references.paths.end(),
+		[&](const std::wstring& path) { return contains(used, fileName(path)) && contains(importedLibraries(path), standardLibraryName); });
+	return isIndirect ? StandardLibraryUse::Indirect : StandardLibraryUse::None;
+}
+
+bool isMissingNameError(uint32_t code)
+{
+	constexpr uint32_t typeNotFound = 0x00030006;
+	constexpr uint32_t nameNotFound = 0x00030007;
+	return code == typeNotFound || code == nameNotFound;
+}
+
+std::string describeMissingStandardLibrary()
+{
+	return "標準ライブラリ '" + toUtf8(standardLibraryName) + "' が '" + toUtf8(executablePath()) + "' と同じフォルダにないため、参照していません";
 }
 
 std::string describeAbiConflict(const yca::AbiConflict& conflict)

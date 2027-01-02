@@ -94,9 +94,14 @@ std::filesystem::path repositoryPath()
 	return moduleDirectory().parent_path().parent_path();
 }
 
+std::filesystem::path compilerPath()
+{
+	return moduleDirectory() / L"yc.exe";
+}
+
 ProcessResult runCompiler(const std::wstring& arguments, const TemporaryDirectory& directory)
 {
-	return runProcess(moduleDirectory() / L"yc.exe", arguments, directory);
+	return runProcess(compilerPath(), arguments, directory);
 }
 
 } // namespace yc_tests

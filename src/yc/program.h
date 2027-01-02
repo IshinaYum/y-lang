@@ -30,6 +30,9 @@ bool isInterface(const yca::INode& node);
 /// <summary>COM インタフェースの宣言かどうかを返す。通常のインタフェースの場合は false。</summary>
 bool isComInterface(const yca::INode& node);
 
+/// <summary>参照する DLL の定義、またはそのメンバーかどうかを返す。</summary>
+bool isReferenced(const yca::INode& declaration);
+
 /// <summary>オブジェクトを指す型（クラス・インタフェース・配列・COM インタフェース）かどうかを返す。</summary>
 bool isObject(yca::ValueType type);
 
@@ -162,9 +165,10 @@ public:
 	/// <summary>関数のシンボル名を決め、インポートする DLL を集める。DLL の指定が扱えない場合は FatalError を投げる。</summary>
 	/// <param name="sources">ソースごとの構文木の根。意味解析でエラーが無いもの。</param>
 	/// <param name="references">参照する DLL ごとの宣言の根。</param>
+	/// <param name="hasSpecifiedReferences">利用者が指定した DLL があるかどうか。自動参照した y-std.dll だけの場合は false。</param>
 	/// <param name="builtin">組み込みの例外クラスの構文木の根。</param>
 	/// <param name="libraries">標準ライブラリのソースごとの構文木の根。</param>
-	Program(std::vector<const yca::INode*> sources, const std::vector<const yca::INode*>& references, const yca::INode& builtin, std::vector<const yca::INode*> libraries);
+	Program(std::vector<const yca::INode*> sources, const std::vector<const yca::INode*>& references, bool hasSpecifiedReferences, const yca::INode& builtin, std::vector<const yca::INode*> libraries);
 
 	/// <summary>ソースごとの構文木の根を返す。</summary>
 	const std::vector<const yca::INode*>& sources() const noexcept
@@ -311,7 +315,7 @@ private:
 	/// <returns>初めて使う場合に、続けて調べるノード。無い場合は nullptr。</returns>
 	const yca::INode* useLibrary(const yca::INode& declaration);
 
-	/// <summary>配列と例外と標準ライブラリを使うかどうかを調べ、catch に書いた別の DLL のクラスの、型の情報をインポートする。</summary>
+	/// <summary>配列と例外と標準ライブラリ、参照する DLL を使うかどうかを調べ、catch に書いた別の DLL のクラスの、型の情報をインポートする。</summary>
 	void scanSources();
 
 	/// <summary>別の DLL のクラスの、型の情報をインポートする。</summary>
@@ -366,6 +370,7 @@ private:
 	std::unordered_map<const yca::INode*, std::pair<std::string, std::string>> libraryImports_; // 標準ライブラリの外部関数の、DLL の名前と DLL 内の名前
 	std::vector<const yca::INode*> builtinClasses_; // BuiltinException の値の順
 	bool usesExceptions_ = false;
+	bool usesReferences_ = false; // 参照する DLL の定義を使うかどうか
 	bool usesArrays_ = false;
 };
 
